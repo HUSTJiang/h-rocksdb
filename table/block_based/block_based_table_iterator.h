@@ -15,7 +15,7 @@
 
 namespace ROCKSDB_NAMESPACE {
 // Iterates over the contents of BlockBasedTable.
-class BlockBasedTableIterator : public InternalIteratorBase<Slice> {
+class BlockBasedTableIterator final : public InternalIteratorBase<Slice> {
   // compaction_readahead_size: its value will only be used if for_compaction =
   // true
   // @param read_options Must outlive this iterator.
@@ -145,6 +145,16 @@ class BlockBasedTableIterator : public InternalIteratorBase<Slice> {
     }
     block_upper_bound_check_ = BlockUpperBound::kUnknown;
   }
+  void BeginInternalAsyncSeek() { internal_async_seek_ = true; }
+  bool PendingBlockBefore(const Slice& bound) const {
+    return index_iter_->Valid() &&
+           user_comparator_.Compare(index_iter_->user_key(),
+                                    ExtractUserKey(bound)) < 0;
+  }
+  void FinishInternalAsyncSeek() {
+    block_prefetcher_.ResetPrefetchBuffer();
+    internal_async_seek_ = false;
+  }
 
   void SavePrevIndexValue() {
     if (block_iter_points_to_real_block_) {
@@ -258,6 +268,7 @@ class BlockBasedTableIterator : public InternalIteratorBase<Slice> {
   bool need_upper_bound_check_;
 
   bool async_read_in_progress_;
+  bool internal_async_seek_ = false;
 
   // If `target` is null, seek to first.
   void SeekImpl(const Slice* target, bool async_prefetch);

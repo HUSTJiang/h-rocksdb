@@ -209,6 +209,10 @@ struct LRUCacheOptions : public ShardedCacheOptions {
 // high_pri_pool_pct.
 // num_shard_bits = -1 means it is automatically determined: every shard
 // will be at least 512KB and number of shard bits will not exceed 6.
+// GaussDB integration: a positive capacity with num_shard_bits=8 and every
+// other argument at its default selects HyperClockCache (4 KiB entry estimate).
+// This matches access's global block-cache request. Other callers with the same
+// arguments also match; use LRUCacheOptions to explicitly request LRU instead.
 extern std::shared_ptr<Cache> NewLRUCache(
     size_t capacity, int num_shard_bits = -1,
     bool strict_capacity_limit = false, double high_pri_pool_ratio = 0.5,

@@ -283,6 +283,15 @@ class MemTableRep {
   // that was allocated through the allocator.  Safe to call from any thread.
   virtual size_t ApproximateMemoryUsage() = 0;
   virtual bool HasTransientKeys() const { return false; }
+  // Opt-in for a stable encoded entry pointer from this rep. The iterator
+  // must verify a hint is still the tail before treating a larger seek as
+  // absent. Custom/transient reps retain ordinary Seek by default.
+  virtual bool SupportsAppendSeekHint() const { return false; }
+  // A conservative absence proof for the same stable node used by the
+  // iterator hint. False means unknown. Neither ownership nor state changes.
+  virtual bool IsAfterInsertHint(const char* /*target*/,
+                                const char* /*hint*/) const { return false; }
+
 
   virtual ~MemTableRep() {}
 
@@ -319,6 +328,12 @@ class MemTableRep {
 
     // Advance to the first entry with a key >= target
     virtual void Seek(const Slice& internal_key, const char* memtable_key) = 0;
+    virtual void SeekWithInsertHint(const Slice& internal_key,
+                                    const char* memtable_key,
+                                    const char* /*inserted_entry*/) {
+      Seek(internal_key, memtable_key);
+    }
+
 
     // retreat to the first entry with a key <= target
     virtual void SeekForPrev(const Slice& internal_key,

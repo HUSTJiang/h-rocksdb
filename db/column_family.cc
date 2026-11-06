@@ -511,25 +511,6 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
                  : (is_cudesc
                         ? db_options.cudesc_cf_cache_index_and_filter_blocks
                         : db_options.delta_cf_cache_index_and_filter_blocks);
-    const size_t cache_size =
-        is_index ? db_options.index_cf_block_cache_size
-                 : (is_cudesc ? db_options.cudesc_cf_block_cache_size
-                              : db_options.delta_cf_block_cache_size);
-    const auto cache_type =
-        is_index ? db_options.index_cf_block_cache_type
-                 : (is_cudesc ? db_options.cudesc_cf_block_cache_type
-                              : db_options.delta_cf_block_cache_type);
-    if (cache_size != 0) {
-      if (cache_type == DBOptions::IndexCFBlockCacheType::kHyperClock) {
-        HyperClockCacheOptions cache_options(
-            cache_size, static_cast<size_t>(table_options.block_size), -1,
-            false);
-        table_options.block_cache = cache_options.MakeSharedCache();
-      } else {
-        table_options.block_cache = NewLRUCache(cache_size);
-      }
-      table_options.no_block_cache = false;
-    }
   }
   result.table_factory.reset(NewBlockBasedTableFactory(table_options));
   return result;
@@ -1211,7 +1192,12 @@ MemTable* ColumnFamilyData::ConstructNewMemtable(
                       (GetName() == "cudesc" &&
                        ioptions_.enable_cudesc_cf_acceleration) ||
                       (GetName() == "delta" &&
-                       ioptions_.enable_delta_cf_acceleration));
+                       ioptions_.enable_delta_cf_acceleration),
+                      internal_comparator_.user_comparator()->timestamp_size() == 0 &&
+                      ((GetName() == "index" &&
+                        ioptions_.enable_index_cf_acceleration) ||
+                       (GetName() == "cudesc" &&
+                        ioptions_.enable_cudesc_cf_acceleration)));
 }
 
 void ColumnFamilyData::CreateNewMemtable(

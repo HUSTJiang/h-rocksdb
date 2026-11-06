@@ -696,8 +696,8 @@ size_t ComparatorPointIndex::DirectLowerBound(const Slice& user_key) const {
     prefix = padded;
   }
   const uint64_t metadata = EndianSwapValue(DecodeFixed64(prefix));
-  const uint64_t suffix[2] = {EndianSwapValue(DecodeFixed64(prefix + 8)),
-                              EndianSwapValue(DecodeFixed64(prefix + 16))};
+  uint64_t suffix[2] = {EndianSwapValue(DecodeFixed64(prefix + 8)),
+                        EndianSwapValue(DecodeFixed64(prefix + 16))};
   if (segment_count == 0) {
     return descending ? PointFullBound<true>(direct_entries, metadata, suffix)
                       : PointFullBound<false>(direct_entries, metadata, suffix);
@@ -726,6 +726,15 @@ size_t ComparatorPointIndex::DirectLowerBound(const Slice& user_key) const {
   TEST_SYNC_POINT("IndexBlockIter::Seek:ComparatorPointSegments");
   size_t lo = segment.begin, hi = lo + segment.count;
   if (metadata != segment.metadata) return lo;
+  if (segment.suffix_skip != 0) {
+    const size_t skip = std::min<size_t>(8ULL + segment.suffix_skip,
+                                       normalized.size());
+    Slice varying(normalized.data() + skip, normalized.size() - skip);
+    char code[16] = {};
+    memcpy(code, varying.data(), std::min(varying.size(), sizeof(code)));
+    suffix[0] = EndianSwapValue(DecodeFixed64(code));
+    suffix[1] = EndianSwapValue(DecodeFixed64(code + 8));
+  }
   if (segment.radix_buckets != 0) {
     const uint64_t flip = segment.descending ? UINT64_MAX : 0;
     if (segment.radix_word == 1 && suffix[0] != direct_entries[lo].suffix[0]) {
@@ -1721,6 +1730,76 @@ void Block_kIndex::BuildComparatorPointIndex(const Comparator* comparator,
     directory->segments =
         std::make_unique<ComparatorPointSegment[]>(group_count);
     std::copy_n(groups.begin(), group_count, directory->segments.get());
+    if (direct) {
+      // Composite keys can vary only AFTER the fixed candidate prefix (e.g.
+      // warehouse/district/order/line). Measure each group's shared bytes
+      // rather than relying on a comparator name or a field's wire offset.
+      const auto suffix = [&](uint32_t n) {
+        const auto& entry = directory->direct_entries[n];
+        Slice key(data_ + entry.key_offset, entry.key_size);
+        if (key_includes_seq) key = ExtractUserKey(key);
+        key.remove_prefix(directory->bytewise_prefix_bytes + 8);
+        return key;
+      };
+      for (uint32_t n = 0; n < group_count; ++n) {
+        auto& group = directory->segments[n];
+        // Already-distinct codes need no normalization. In particular, retain
+        // the cheap original probe for stock/item keys with a full numeric ID
+        // inside the existing two words.
+        const uint32_t end = group.begin + group.count;
+        bool collision = false;
+        for (uint32_t i = group.begin + 1; i < end; ++i) {
+          const auto& a = directory->direct_entries[i - 1];
+          const auto& b = directory->direct_entries[i];
+          if (a.suffix[0] == b.suffix[0] && a.suffix[1] == b.suffix[1]) {
+            collision = true;
+            break;
+          }
+        }
+        if (!collision) continue;
+        const Slice first = suffix(group.begin);
+        size_t common = first.size();
+        for (uint32_t i = group.begin + 1; i < end && common != 0; ++i) {
+          const Slice next = suffix(i);
+          common = std::min(common, next.size());
+          size_t p = 0;
+          while (p < common && first[p] == next[p]) ++p;
+          common = p;
+        }
+        if (common == 0) continue;
+        const auto code = [&](uint32_t i, uint64_t* words) {
+          Slice key = suffix(i);
+          key.remove_prefix(common);
+          char bytes[16] = {};
+          memcpy(bytes, key.data(), std::min(key.size(), sizeof(bytes)));
+          words[0] = EndianSwapValue(DecodeFixed64(bytes));
+          words[1] = EndianSwapValue(DecodeFixed64(bytes + 8));
+        };
+        uint64_t previous_code[2];
+        code(group.begin, previous_code);
+        int order = 0;
+        bool monotonic = true;
+        for (uint32_t i = group.begin + 1; i < end; ++i) {
+          uint64_t next[2];
+          code(i, next);
+          const int direction = PointSuffixBefore<false>(previous_code, next)
+                                    ? 1
+                                    : (PointSuffixBefore<true>(previous_code,
+                                                               next) ? -1 : 0);
+          if (direction != 0 && order != 0 && direction != order) {
+            monotonic = false;
+            break;
+          }
+          if (direction != 0) order = direction;
+          std::copy_n(next, 2, previous_code);
+        }
+        if (!monotonic || order == 0) continue;
+        group.suffix_skip = static_cast<uint32_t>(common);
+        group.descending = order < 0;
+        for (uint32_t i = group.begin; i < end; ++i)
+          code(i, directory->direct_entries[i].suffix);
+      }
+    }
   }
   if (!groups_valid && (!global_valid || prefix_order == 0)) return;
   directory->descending = prefix_order < 0;

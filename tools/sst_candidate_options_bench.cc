@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
 #include "rocksdb/filter_policy.h"
@@ -125,9 +126,6 @@ int main(int argc, char** argv) {
   options.write_manifest_to_xlog = false;
   // Candidate-only differences requested for this comparison.
   options.enable_index_cf_acceleration = true;
-  options.index_cf_block_cache_size = size_t{4} << 30;
-  options.index_cf_block_cache_type =
-      DBOptions::IndexCFBlockCacheType::kHyperClock;
   options.index_cf_cache_index_and_filter_blocks = false;
   // Relocate deployment-specific paths into this cohort's own DB directory.
   options.db_log_dir = path;
@@ -145,8 +143,16 @@ int main(int argc, char** argv) {
     return 2;
   }
   for (auto& cf : descriptors) {
-    if (!cf.options.table_factory->GetOptions<BlockBasedTableOptions>())
-      return 2;
+    const auto* configured =
+        cf.options.table_factory->GetOptions<BlockBasedTableOptions>();
+    if (!configured) return 2;
+    if (cf.name == "index") {
+      auto table = *configured;
+      table.block_cache =
+          HyperClockCacheOptions(size_t{4} << 30, table.block_size, -1, false)
+              .MakeSharedCache();
+      cf.options.table_factory.reset(NewBlockBasedTableFactory(table));
+    }
   }
   std::cout << "mode=" << mode << " db=" << path << " keys=" << count
             << " key_bytes=72 value_bytes=24 threads=" << threads
@@ -162,7 +168,7 @@ int main(int argc, char** argv) {
             << CompressionTypeToString(descriptors[1].options.compression)
             << " cache_index_filter_in_reader=1 point_index_in_reader=1"
             << " cache_type=HyperClock cache_bytes="
-            << options.index_cf_block_cache_size << std::endl;
+            << (size_t{4} << 30) << std::endl;
   auto begin = Clock::now();
   DB* raw = nullptr;
   std::vector<ColumnFamilyHandle*> handles;

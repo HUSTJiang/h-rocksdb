@@ -502,6 +502,7 @@ Status DeltaCuConsumeIndex::Verify(const Span& span) const {
 }
 
 Status DeltaCuConsumeIndex::Snapshot(std::vector<Span>* spans) const {
+  TEST_SYNC_POINT("DeltaCuConsumeIndex::Snapshot:Begin");
   spans->clear();
   {
     std::lock_guard<SpinMutex> lock(*writer_);

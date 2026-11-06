@@ -75,6 +75,9 @@ struct ComparatorPointSegment {
   uint8_t radix_shift = 0;
   uint16_t radix_buckets = 0;
   uint32_t radix_offset = 0;
+  // Measured common suffix bytes, skipped only in candidate codes. Complete
+  // native-comparator bounds still certify every lookup, including outsiders.
+  uint32_t suffix_skip = 0;
   uint64_t radix_base = 0;
 };
 

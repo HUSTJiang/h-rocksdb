@@ -1707,9 +1707,16 @@ MergeIteratorBuilder::~MergeIteratorBuilder() {
   }
 }
 
-void MergeIteratorBuilder::ReserveChildren(size_t count) {
+void MergeIteratorBuilder::ReserveChildren(size_t count,
+                                           size_t level_iterators) {
   assert(!use_merging_iter && first_iter == nullptr);
   merge_iter->children_.reserve(count);
+  if (level_iterators != 0) {
+    // Reserve the parallel slot array once, including gaps for memtables.
+    // LevelIterator's slot pointers are still published only by Finish().
+    merge_iter->range_tombstone_iters_.reserve(count);
+    range_del_iter_ptrs_.reserve(level_iterators);
+  }
 }
 
 void MergeIteratorBuilder::AddIterator(InternalIterator* iter) {

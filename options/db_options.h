@@ -118,17 +118,11 @@ struct ImmutableDBOptions {
   bool enable_sst_tiering;
   std::shared_ptr<FileSystem> sst_local_file_system;
   std::shared_ptr<Env> sst_tiering_env_guard;
-  size_t index_cf_block_cache_size;
-  DBOptions::IndexCFBlockCacheType index_cf_block_cache_type;
   bool index_cf_cache_index_and_filter_blocks;
   bool enable_delta_cf_acceleration;
   bool delta_cf_use_cu_memtable;
-  size_t delta_cf_block_cache_size;
-  DBOptions::IndexCFBlockCacheType delta_cf_block_cache_type;
   bool delta_cf_cache_index_and_filter_blocks;
   bool enable_cudesc_cf_acceleration;
-  size_t cudesc_cf_block_cache_size;
-  DBOptions::IndexCFBlockCacheType cudesc_cf_block_cache_type;
   bool cudesc_cf_cache_index_and_filter_blocks;
 
   bool IsWalDirSameAsDBPath() const;

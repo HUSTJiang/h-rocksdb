@@ -139,6 +139,7 @@ class InlineSkipList {
 
   // Returns true iff an entry that compares equal to key is in the list.
   bool Contains(const char* key) const;
+  bool IsAfterInsertHint(const char* target, const char* hint) const;
 
   // Return estimated number of entries smaller than `key`.
   uint64_t EstimateCount(const char* key) const;
@@ -175,6 +176,12 @@ class InlineSkipList {
 
     // Advance to the first entry with a key >= target
     void Seek(const char* target);
+
+    // hint must be a fully published node allocated by this same list, or
+    // nullptr. Nodes remain alive as long as the list. A stale/non-tail hint
+    // is harmless: verify Next(0), otherwise use the normal head search.
+    void SeekWithInsertHint(const char* target, const char* hint);
+
 
     // Retreat to the last entry with a key <= target
     void SeekForPrev(const char* target);
@@ -406,6 +413,26 @@ inline void InlineSkipList<Comparator>::Iterator::Prev() {
 template <class Comparator>
 inline void InlineSkipList<Comparator>::Iterator::Seek(const char* target) {
   node_ = list_->FindGreaterOrEqual(target);
+}
+
+template <class Comparator>
+inline bool InlineSkipList<Comparator>::IsAfterInsertHint(
+    const char* target, const char* hint) const {
+  if (hint == nullptr) return false;
+  auto* last = reinterpret_cast<Node*>(const_cast<char*>(hint)) - 1;
+  return last->Next(0) == nullptr && compare_(hint, target) < 0;
+}
+
+template <class Comparator>
+inline void InlineSkipList<Comparator>::Iterator::SeekWithInsertHint(
+    const char* target, const char* hint) {
+  // Never infer absence merely from insertion order. Validate the shared
+  // proof also used by bounded CF reads before omitting their iterator graph.
+  if (list_->IsAfterInsertHint(target, hint)) {
+    node_ = nullptr;
+    return;
+  }
+  Seek(target);
 }
 
 template <class Comparator>

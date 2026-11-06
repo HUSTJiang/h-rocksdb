@@ -110,7 +110,8 @@ class MemTable {
                     const MutableCFOptions& mutable_cf_options,
                     WriteBufferManager* write_buffer_manager,
                     SequenceNumber earliest_seq, uint32_t column_family_id,
-                    bool cf_accelerated = false);
+                    bool cf_accelerated = false,
+                    bool cf_append_seek_hint = false);
   // No copying allowed
   MemTable(const MemTable&) = delete;
   MemTable& operator=(const MemTable&) = delete;
@@ -203,7 +204,16 @@ class MemTable {
   // arena: If not null, the arena needs to be used to allocate the Iterator.
   //        Calling ~Iterator of the iterator will destroy all the states but
   //        those allocated in arena.
-  InternalIterator* NewIterator(const ReadOptions& read_options, Arena* arena);
+  InternalIterator* NewIterator(const ReadOptions& read_options, Arena* arena,
+                                bool append_seek_hint = false);
+  // Only a validated stable tail can prove absence. A stale/non-tail hint,
+  // unsupported rep, or disabled CF optimization conservatively returns false.
+  bool IsAfterLastKey(const LookupKey& key) const {
+    return cf_append_seek_hint_ &&
+           table_->IsAfterInsertHint(
+               key.memtable_key().data(),
+               cf_last_inserted_.load(std::memory_order_acquire));
+  }
 
   // Data-only iterator and exact Delta consume units used by direct flush.
   InternalIterator* NewDataIterator(const ReadOptions& read_options,
@@ -623,6 +633,10 @@ class MemTable {
 
   const SliceTransform* const prefix_extractor_;
   const bool cf_accelerated_;
+  const bool cf_append_seek_hint_;
+  // Encoded entry in table_, published only after insertion succeeds. The
+  // owning memtable pins its lifetime. This is a hint, never a maximum key.
+  std::atomic<const char*> cf_last_inserted_{nullptr};
   std::unique_ptr<DynamicBloom> bloom_filter_;
 
   std::atomic<FlushStateEnum> flush_state_;

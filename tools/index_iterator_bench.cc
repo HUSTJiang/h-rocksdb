@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/gaussdb/all_versions_iterator.h"
 #include "rocksdb/listener.h"
@@ -203,6 +204,9 @@ struct Config {
   uint64_t keys = 40000000, reads = 40000000, seeks = 200000;
   unsigned threads = 8, clients = 16, batches = 100, guard_batches = 20;
   bool warm = false, cached = false, pin_workers = false, hardware = false;
+  bool accelerate = true, long_scans = true;
+  unsigned scan_rows = 128;
+  unsigned short_queries = 10000, stock_queries = 1000;
 };
 uint64_t ThreadCPU();
 struct Maintenance : EventListener {
@@ -266,10 +270,9 @@ class Bench {
     options_.comparator = &cmp_;
     options_.write_wal_to_xlog = false;
     options_.write_manifest_to_xlog = false;
-    options_.enable_index_cf_acceleration = true;
-    options_.index_cf_block_cache_size = uint64_t{4} << 30;
-    options_.index_cf_block_cache_type =
-        DBOptions::IndexCFBlockCacheType::kHyperClock;
+    options_.enable_index_cf_acceleration = c_.accelerate;
+    options_.enable_delta_cf_acceleration = c_.accelerate;
+    options_.enable_cudesc_cf_acceleration = c_.accelerate;
     options_.index_cf_cache_index_and_filter_blocks = c_.cached;
     options_.write_buffer_size = 64U << 20;
     options_.max_write_buffer_number = 2;
@@ -294,6 +297,9 @@ class Bench {
     options_.prefix_extractor.reset(NewNoopTransform());
     BlockBasedTableOptions table;
     table.block_size = 4096;
+    table.block_cache =
+        HyperClockCacheOptions(size_t{4} << 30, table.block_size, -1, false)
+            .MakeSharedCache();
     table.metadata_block_size = 16384;
     table.checksum = kXXH3;
     table.format_version = 5;
@@ -1013,7 +1019,7 @@ class Bench {
   void ShortRanges() {
     Parallel("order_line_short_range", c_.threads, [&](unsigned t, Result& r) {
       auto txn = Begin(t);
-      for (unsigned q = t; q < 10000; q += c_.threads) {
+      for (unsigned q = t; q < c_.short_queries; q += c_.threads) {
         const uint64_t o = 1 + q % 2000;
         auto lo = Key(Line, 1, 1, o, 1), hi = Key(Line, 1, 1, o, 11);
         Slice lower(lo), upper(hi);
@@ -1106,7 +1112,7 @@ class Bench {
     Parallel(
         "stock_level_index_projection", c_.threads, [&](unsigned t, Result& r) {
           auto txn = Begin(t);
-          for (unsigned q = t; q < 1000; q += c_.threads) {
+          for (unsigned q = t; q < c_.stock_queries; q += c_.threads) {
             Require(Locate(txn.get(), Key(District, 1, 1), r),
                     "district lookup");
             auto lo = Key(Line, 1, 1, 100, 1), hi = Key(Line, 1, 1, 120, 1);
@@ -1133,6 +1139,60 @@ class Bench {
             r.examined += rows;
           }
         });
+  }
+  void ConcurrentRanges(bool reverse) {
+    Require(c_.scan_rows > 0 && c_.scan_rows < 100000, "invalid scan rows");
+    Parallel(reverse ? "concurrent_reverse" : "concurrent_forward", c_.threads,
+             [&](unsigned t, Result& r) {
+      auto txn = Begin(t);
+      for (uint64_t q = t; q < c_.seeks; q += c_.threads) {
+        const uint64_t hash = Mix(q + 91);
+        const unsigned w = 1 + hash % 100;
+        const unsigned first = 1 + (hash / 100) % (100000 - c_.scan_rows);
+        auto lo = Key(Stock, w, 0, first);
+        auto hi = Key(Stock, w, 0, first + c_.scan_rows);
+        Slice lower(lo), upper(hi);
+        auto ro = Read();
+        ro.iterate_lower_bound = &lower; ro.iterate_upper_bound = &upper;
+        std::unique_ptr<Iterator> it(txn->GetIterator(ro, CF()));
+        if (reverse) it->SeekForPrev(hi); else it->Seek(lo);
+        unsigned rows = 0;
+        for (; it->Valid(); reverse ? it->Prev() : it->Next()) {
+          const auto expected = Key(Stock, w, 0,
+              reverse ? first + c_.scan_rows - 1 - rows : first + rows);
+          Require(it->key() == Slice(expected) &&
+                      it->value() == Slice(Value(expected)), "range mismatch");
+          ++rows;
+        }
+        Check(it->status());
+        Require(rows == c_.scan_rows, "bounded range count mismatch");
+        ++r.operations; r.examined += rows;
+      }
+    });
+  }
+  // Read-only phases use the same immutable SST fixture for both acceleration
+  // settings. There is no write/drain timing difference to change the layout.
+  void ReadStress() {
+    Require(c_.keys >= 20000000, "read stress requires full stock fixture");
+    ValidateBloom(); State("start");
+    Seeks(true, "allversions_cold");
+    Seeks(false, "iterator_cold");
+    if (c_.warm) PointReads("directory_warmup", c_.keys, true);
+    PointReads("txn_get_empty", c_.reads);
+    PointReads("txn_get_buffered", c_.reads, false, true);
+    Seeks(true, "allversions_warm");
+    Seeks(false, "iterator_warm");
+    ConcurrentRanges(false); ConcurrentRanges(true);
+    ShortRanges(); StockLevel();
+    if (c_.long_scans) { Ranges(false); Ranges(true); }
+    State("finish");
+  }
+  void SqlReadStress() {
+    ValidateBloom(); State("start");
+    PointReads("cache_pressure", c_.reads);
+    Seeks(false, "iterator_warm");
+    ShortRanges(); StockLevel();
+    State("finish");
   }
   void Suite() {
     ValidateBloom();
@@ -1463,6 +1523,16 @@ int main(int argc, char** argv) {
         c.guard_batches = std::stoul(val);
       else if (name == "warm")
         c.warm = val == "1";
+      else if (name == "accelerate")
+        c.accelerate = val == "1";
+      else if (name == "long-scans")
+        c.long_scans = val == "1";
+      else if (name == "scan-rows")
+        c.scan_rows = std::stoul(val);
+      else if (name == "short-queries")
+        c.short_queries = std::stoul(val);
+      else if (name == "stock-queries")
+        c.stock_queries = std::stoul(val);
       else if (name == "cached")
         c.cached = val == "1";
       else
@@ -1475,7 +1545,11 @@ int main(int argc, char** argv) {
               << "\",\"keys\":" << c.keys
               << ",\"metadata\":64,\"key_bytes\":72,\"value_bytes\":24,\"cache_"
                  "bytes\":4294967296,\"cache\":\"HyperClock\",\"cached_index\":"
-              << c.cached << ",\"warm\":" << c.warm
+              << c.cached << ",\"accelerate\":" << c.accelerate
+              << ",\"scan_rows\":" << c.scan_rows
+              << ",\"short_queries\":" << c.short_queries
+              << ",\"stock_queries\":" << c.stock_queries
+              << ",\"long_scans\":" << c.long_scans << ",\"warm\":" << c.warm
               << ",\"XLOG\":false,\"WAL\":true,\"locate\":\"" << c.locate
               << "\"}" << std::endl;
     Bench b(c);
@@ -1500,6 +1574,10 @@ int main(int argc, char** argv) {
       b.LatestPointSuite();
     else if (c.mode == "point_cpu")
       b.PointCpuSuite();
+    else if (c.mode == "read_stress")
+      b.ReadStress();
+    else if (c.mode == "sql_read_stress")
+      b.SqlReadStress();
     else if (c.mode == "suite")
       b.Suite();
     else if (c.mode == "prepare_delete") {

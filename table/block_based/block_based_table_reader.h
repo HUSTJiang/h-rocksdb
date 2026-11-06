@@ -305,6 +305,10 @@ class BlockBasedTable : public TableReader {
   Rep* rep_;
   explicit BlockBasedTable(Rep* rep, BlockCacheTracer* const block_cache_tracer)
       : rep_(rep), block_cache_tracer_(block_cache_tracer) {}
+  // Filter the native data region independently of an auxiliary consume
+  // region. A negative result says nothing about Deletes in that region.
+  bool DataKeyMayMatch(const ReadOptions&, const Slice&, const SliceTransform*,
+                       bool skip_filters, GetContext*) const;
   // No copying allowed
   explicit BlockBasedTable(const TableReader&) = delete;
   void operator=(const TableReader&) = delete;

@@ -119,51 +119,30 @@ TEST_F(OptionsSettableTest, IndexCFIndependentOptionsRoundTrip) {
   ConfigOptions config;
   ASSERT_OK(GetDBOptionsFromString(
       config, input,
-      "enable_index_cf_acceleration=false;index_cf_block_cache_size=8388608;"
-      "index_cf_block_cache_type=kLRU;index_cf_cache_index_and_filter_blocks="
+      "enable_index_cf_acceleration=false;"
+      "index_cf_cache_index_and_filter_blocks="
       "true;enable_delta_cf_acceleration=false;delta_cf_use_cu_memtable=false;"
-      "delta_cf_block_cache_size=16777216;delta_cf_block_cache_type=kLRU;"
       "delta_cf_cache_index_and_filter_blocks=true;"
       "enable_cudesc_cf_acceleration=false;"
-      "cudesc_cf_block_cache_size=0;cudesc_cf_block_cache_type=kLRU;"
       "cudesc_cf_cache_index_and_filter_blocks=true",
       &parsed));
   ASSERT_FALSE(parsed.enable_index_cf_acceleration);
-  ASSERT_EQ(8388608U, parsed.index_cf_block_cache_size);
-  ASSERT_EQ(DBOptions::IndexCFBlockCacheType::kLRU,
-            parsed.index_cf_block_cache_type);
   ASSERT_TRUE(parsed.index_cf_cache_index_and_filter_blocks);
   ASSERT_FALSE(parsed.enable_delta_cf_acceleration);
   ASSERT_FALSE(parsed.delta_cf_use_cu_memtable);
-  ASSERT_EQ(16777216U, parsed.delta_cf_block_cache_size);
-  ASSERT_EQ(DBOptions::IndexCFBlockCacheType::kLRU,
-            parsed.delta_cf_block_cache_type);
   ASSERT_TRUE(parsed.delta_cf_cache_index_and_filter_blocks);
   ASSERT_FALSE(parsed.enable_cudesc_cf_acceleration);
-  ASSERT_EQ(0U, parsed.cudesc_cf_block_cache_size);
-  ASSERT_EQ(DBOptions::IndexCFBlockCacheType::kLRU,
-            parsed.cudesc_cf_block_cache_type);
   ASSERT_TRUE(parsed.cudesc_cf_cache_index_and_filter_blocks);
   std::string serialized;
   ASSERT_OK(GetStringFromDBOptions(config, parsed, &serialized));
   DBOptions roundtrip;
   ASSERT_OK(GetDBOptionsFromString(config, input, serialized, &roundtrip));
   ASSERT_FALSE(roundtrip.enable_index_cf_acceleration);
-  ASSERT_EQ(parsed.index_cf_block_cache_size,
-            roundtrip.index_cf_block_cache_size);
-  ASSERT_EQ(parsed.index_cf_block_cache_type,
-            roundtrip.index_cf_block_cache_type);
   ASSERT_TRUE(roundtrip.index_cf_cache_index_and_filter_blocks);
   ASSERT_FALSE(roundtrip.enable_delta_cf_acceleration);
   ASSERT_FALSE(roundtrip.delta_cf_use_cu_memtable);
-  ASSERT_EQ(parsed.delta_cf_block_cache_size,
-            roundtrip.delta_cf_block_cache_size);
-  ASSERT_EQ(parsed.delta_cf_block_cache_type,
-            roundtrip.delta_cf_block_cache_type);
   ASSERT_TRUE(roundtrip.delta_cf_cache_index_and_filter_blocks);
   ASSERT_FALSE(roundtrip.enable_cudesc_cf_acceleration);
-  ASSERT_EQ(0U, roundtrip.cudesc_cf_block_cache_size);
-  ASSERT_EQ(parsed.cudesc_cf_block_cache_type, roundtrip.cudesc_cf_block_cache_type);
   ASSERT_TRUE(roundtrip.cudesc_cf_cache_index_and_filter_blocks);
 }
 
@@ -317,10 +296,6 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
        sizeof(std::shared_ptr<FileSystem>)},
       {offsetof(struct DBOptions, sst_tiering_env_guard),
        sizeof(std::shared_ptr<Env>)},
-      {offsetof(struct DBOptions, enable_index_cf_acceleration) + sizeof(bool),
-       offsetof(struct DBOptions, index_cf_block_cache_size) -
-           offsetof(struct DBOptions, enable_index_cf_acceleration) -
-           sizeof(bool)},
   };
 
   char* options_ptr = new char[sizeof(DBOptions)];
@@ -443,17 +418,11 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
       "skip_delete_obsolete_files_on_db_open=false;"
       "enable_sst_tiering=false;"
       "enable_index_cf_acceleration=false;"
-      "index_cf_block_cache_size=16777216;"
-      "index_cf_block_cache_type=kHyperClock;"
       "index_cf_cache_index_and_filter_blocks=false;"
       "enable_delta_cf_acceleration=false;"
       "delta_cf_use_cu_memtable=false;"
-      "delta_cf_block_cache_size=16777216;"
-      "delta_cf_block_cache_type=kLRU;"
       "delta_cf_cache_index_and_filter_blocks=true;"
       "enable_cudesc_cf_acceleration=false;"
-      "cudesc_cf_block_cache_size=8388608;"
-      "cudesc_cf_block_cache_type=kLRU;"
       "cudesc_cf_cache_index_and_filter_blocks=true;",
       new_options));
 

@@ -1892,6 +1892,49 @@ static void CleanupGetMergeOperandsState(void* arg1, void* /*arg2*/) {
 
 }  // namespace
 
+SuperVersion* DBImpl::CaptureCFReadView(ColumnFamilyHandle* cf, Arena* arena,
+                                       const ReadOptions& options,
+                                       Cleanable* cleanup) {
+  auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cf)->cfd();
+  auto* view = cfd->GetReferencedSuperVersion(this);
+  const bool background_purge = options.background_purge_on_iterator_cleanup ||
+                                immutable_db_options_.avoid_unnecessary_blocking_io;
+  auto* handle = new (arena->AllocateAligned(sizeof(SuperVersionHandle)))
+      SuperVersionHandle(this, &mutex_, view, background_purge);
+  cleanup->RegisterCleanup(CleanupSuperVersionHandle, handle, handle);
+  return view;
+}
+
+bool DBImpl::CFReadViewIsPastEnd(SuperVersion* view, const LookupKey& key,
+                                const ReadOptions& options) const {
+  // The mutable proof is revalidated on every seek. Immutables and file
+  // boundaries belong to this captured view, not a newer SuperVersion.
+  if (!view->mem->IsAfterLastKey(key) ||
+      !view->imm->IsAfterLastKey(key)) return false;
+  if (options.read_tier != kMemtableTier) {
+    const auto* storage = view->current->storage_info();
+    const auto& cmp = view->current->cfd()->internal_comparator();
+    for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
+      const auto& files = storage->LevelFilesBrief(level);
+      const auto& ordered_l0 = storage->IndexL0Run();
+      if (level == 0 && ordered_l0.num_files != files.num_files) {
+        // L0 may overlap. Every complete boundary (including range deletion
+        // endpoints) must lie before the target, regardless of file order.
+        for (size_t i = 0; i < files.num_files; ++i)
+          if (cmp.Compare(files.files[i].largest_key, key.internal_key()) >= 0)
+            return false;
+      } else if (files.num_files != 0 &&
+                 cmp.Compare((level == 0 ? ordered_l0 : files)
+                                 .files[files.num_files - 1].largest_key,
+                             key.internal_key()) >= 0) {
+        return false;
+      }
+    }
+  }
+  TEST_SYNC_POINT("IndexIterator::CapturedViewPastEnd");
+  return true;
+}
+
 InternalIterator* DBImpl::NewInternalIterator(
     const ReadOptions& read_options, ColumnFamilyData* cfd,
     SuperVersion* super_version, Arena* arena, SequenceNumber sequence,
@@ -1905,23 +1948,32 @@ InternalIterator* DBImpl::NewInternalIterator(
       !read_options.total_order_seek &&
           super_version->mutable_cf_options.prefix_extractor != nullptr,
       read_options.iterate_upper_bound);
-  if (cfd->GetName() == "index" ||
+  if ((cfd->GetName() == "index" &&
+       cfd->ioptions()->enable_index_cf_acceleration) ||
       (cfd->GetName() == "cudesc" &&
-       cfd->ioptions()->enable_cudesc_cf_acceleration)) {
+       cfd->ioptions()->enable_cudesc_cf_acceleration) ||
+      (cfd->GetName() == "delta" &&
+       cfd->ioptions()->enable_delta_cf_acceleration)) {
     size_t children = 1 + super_version->imm->NumMemtables();
+    size_t level_iterators = 0;
     if (read_options.read_tier != kMemtableTier) {
       const auto* storage = super_version->current->storage_info();
+      const bool concatenated_l0 = storage->IndexL0Run().num_files != 0;
       for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
         const auto count = storage->LevelFilesBrief(level).num_files;
-        const bool concatenated_l0 = storage->IndexL0Run().num_files != 0;
-        children +=
-            (level == 0 && !concatenated_l0) ? count : (count != 0 ? 1 : 0);
+        const bool level_iterator = level != 0 || concatenated_l0;
+        children += level_iterator ? (count != 0 ? 1 : 0) : count;
+        if (level_iterator && count != 0) ++level_iterators;
       }
     }
-    if (children > 2) merge_iter_builder.ReserveChildren(children);
+    if (children > 1) {
+      merge_iter_builder.ReserveChildren(
+          children, read_options.ignore_range_deletions ? 0 : level_iterators);
+    }
   }
   // Collect iterator for mutable memtable
-  auto mem_iter = super_version->mem->NewIterator(read_options, arena);
+  auto mem_iter = super_version->mem->NewIterator(read_options, arena,
+                                                   arena_owned_cleanup);
   Status s;
   if (!read_options.ignore_range_deletions) {
     TruncatedRangeDelIterator* mem_tombstone_iter = nullptr;
@@ -1944,7 +1996,8 @@ InternalIterator* DBImpl::NewInternalIterator(
   // Collect all needed child iterators for immutable memtables
   if (s.ok()) {
     super_version->imm->AddIterators(read_options, &merge_iter_builder,
-                                     !read_options.ignore_range_deletions);
+                                     !read_options.ignore_range_deletions,
+                                     arena_owned_cleanup);
   }
   TEST_SYNC_POINT_CALLBACK("DBImpl::NewInternalIterator:StatusCallback", &s);
   if (s.ok()) {
@@ -1959,10 +2012,18 @@ InternalIterator* DBImpl::NewInternalIterator(
     const bool background_purge =
         read_options.background_purge_on_iterator_cleanup ||
         immutable_db_options_.avoid_unnecessary_blocking_io;
+    const bool cleanup_in_arena =
+        arena_owned_cleanup ||
+        (db_iter != nullptr &&
+         ((cfd->GetName() == "index" &&
+           cfd->ioptions()->enable_index_cf_acceleration) ||
+          (cfd->GetName() == "cudesc" &&
+           cfd->ioptions()->enable_cudesc_cf_acceleration)));
     SuperVersionHandle* cleanup;
-    if (arena_owned_cleanup) {
-      // This iterator already owns an arena. Avoid a separate heap allocation
-      // for every short-lived CF uniqueness check.
+    if (cleanup_in_arena) {
+      // DBIter destroys its children before its arena, just like AllVersions.
+      // Reuse that lifetime for short SQL index cursors as well.
+      TEST_SYNC_POINT("IndexIterator::ArenaOwnedCleanup");
       cleanup = new (arena->AllocateAligned(sizeof(SuperVersionHandle)))
           SuperVersionHandle(this, &mutex_, super_version, background_purge);
     } else {
@@ -1970,7 +2031,7 @@ InternalIterator* DBImpl::NewInternalIterator(
                                        background_purge);
     }
     internal_iter->RegisterCleanup(CleanupSuperVersionHandle, cleanup,
-                                   arena_owned_cleanup ? cleanup : nullptr);
+                                   cleanup_in_arena ? cleanup : nullptr);
 
     return internal_iter;
   } else {

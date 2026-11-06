@@ -57,8 +57,10 @@ class MergeIteratorBuilder {
   // Add point key iterator `iter` to the merging iterator.
   void AddIterator(InternalIterator* iter);
 
-  // Optional exact child-count hint for a referenced index-CF read view.
-  void ReserveChildren(size_t count);
+  // Capacity hints for an accelerated CF's referenced read view. Level
+  // iterators need stable range-tombstone slots even when initially empty.
+  // Hints affect allocation only; underestimated counts still grow normally.
+  void ReserveChildren(size_t count, size_t level_iterators = 0);
 
   // Add a point key iterator and a range tombstone iterator.
   // `tombstone_iter_ptr` should and only be set by LevelIterator.

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/db.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/slice_transform.h"
@@ -158,12 +159,7 @@ int main(int argc, char** argv) {
   options.prefix_extractor.reset(NewNoopTransform());
   options.index_cf_cache_index_and_filter_blocks =
       arg("cache_native", "0") == "1";
-  options.index_cf_block_cache_size =
-      std::stoull(arg("cache_bytes", "4294967296"));
-  options.index_cf_block_cache_type =
-      arg("cache_type", "hyperclock") == "lru"
-          ? DBOptions::IndexCFBlockCacheType::kLRU
-          : DBOptions::IndexCFBlockCacheType::kHyperClock;
+  const size_t cache_bytes = std::stoull(arg("cache_bytes", "4294967296"));
   options.write_buffer_size = 64U << 20;
   options.target_file_size_base = 64U << 20;
   options.max_write_buffer_number = 2;
@@ -184,6 +180,12 @@ int main(int argc, char** argv) {
   options.bottommost_compression = kLZ4HCCompression;
   BlockBasedTableOptions table;
   table.block_size = 4096;
+  if (cache_bytes != 0) {
+    table.block_cache = arg("cache_type", "hyperclock") == "lru"
+        ? NewLRUCache(cache_bytes)
+        : HyperClockCacheOptions(cache_bytes, table.block_size, -1, false)
+              .MakeSharedCache();
+  }
   table.metadata_block_size = 16384;
   table.checksum = kXXH3;
   table.data_block_index_type = BlockBasedTableOptions::kDataBlockBinaryAndHash;
@@ -220,7 +222,7 @@ int main(int argc, char** argv) {
             << " l0_stop_trigger=" << options.level0_stop_writes_trigger
             << " cache_native="
             << options.index_cf_cache_index_and_filter_blocks
-            << " cache_bytes=" << options.index_cf_block_cache_size
+            << " cache_bytes=" << cache_bytes
             << " cache_type=" << arg("cache_type", "hyperclock") << std::endl;
 #ifndef NDEBUG
   std::atomic<uint64_t> comparator_hits{0}, comparator_builds{0};

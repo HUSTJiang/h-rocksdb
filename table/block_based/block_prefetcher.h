@@ -24,6 +24,13 @@ class BlockPrefetcher {
                         const bool no_sequential_checking,
                         const rocksdb::ReadOptions& ro);
   FilePrefetchBuffer* prefetch_buffer() { return prefetch_buffer_.get(); }
+  void PrepareInternalAsyncSeek(const BlockBasedTable::Rep* rep) {
+    rep->CreateFilePrefetchBufferIfNotExists(
+        0, 0, &prefetch_buffer_, /*implicit_auto_readahead=*/false, 0, 0);
+  }
+  // Internal one-shot async seeks must not leave async read-ahead attached
+  // when subsequent iterator steps use the caller's synchronous policy.
+  void ResetPrefetchBuffer() { prefetch_buffer_.reset(); }
 
   void UpdateReadPattern(const uint64_t& offset, const size_t& len) {
     prev_offset_ = offset;

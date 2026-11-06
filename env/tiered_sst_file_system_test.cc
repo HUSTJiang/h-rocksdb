@@ -3184,7 +3184,6 @@ class DeltaLifecycleTest : public TieredSstTest {
     engine_options_.write_wal_to_xlog = engine_options_.write_manifest_to_xlog =
         false;
     engine_options_.txndb_keep_min_log_policy = log_policy;
-    engine_options_.index_cf_block_cache_size = 1U << 20;
     engine_options_.write_buffer_size = 8U << 20;
     ColumnFamilyOptions ordinary(engine_options_), delta(engine_options_);
     if (cu_index_) delta.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
@@ -6476,7 +6475,6 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
   opts.create_if_missing = opts.create_missing_column_families = true;
   opts.write_wal_to_xlog = opts.write_manifest_to_xlog = false;
   opts.txndb_keep_min_log_policy = TxnDBKeepMinLogPolicy::kKeepEarliestWalLog;
-  opts.index_cf_block_cache_size = 8U << 20;
   opts.compression = kNoCompression;
   opts.disable_auto_compactions = true;
   TransactionDBOptions txopts;

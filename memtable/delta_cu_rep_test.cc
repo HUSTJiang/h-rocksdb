@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <random>
@@ -414,6 +415,100 @@ std::string CuKey(uint64_t cu, uint32_t offset, uint64_t event = 1) {
   for (unsigned i = 0; i < 8; ++i) key[20 + i] = char(event >> (56 - i * 8));
   return key;
 }
+
+// Keep a submitted read incomplete until Poll. This verifies dependency order
+// deterministically, without relying on io_uring availability or wall time.
+class DeferredConsumeReadFS : public FileSystemWrapper {
+ public:
+  explicit DeferredConsumeReadFS(std::shared_ptr<FileSystem> base)
+      : FileSystemWrapper(std::move(base)) {}
+  const char* Name() const override { return "DeferredConsumeReadFS"; }
+  bool use_async_io() override { return true; }
+  struct Request {
+    FSReadRequest read;
+    std::function<void(const FSReadRequest&, void*)> callback;
+    void* arg;
+    bool done = false;
+  };
+  class File : public FSRandomAccessFileWrapper {
+   public:
+    File(std::unique_ptr<FSRandomAccessFile> file, DeferredConsumeReadFS* fs)
+        : FSRandomAccessFileWrapper(file.get()),
+          file_(std::move(file)),
+          fs_(fs) {}
+    IOStatus ReadAsync(
+        FSReadRequest& req, const IOOptions& options,
+        std::function<void(const FSReadRequest&, void*)> callback, void* arg,
+        void** handle, IOHandleDeleter* deleter,
+        IODebugContext* debug) override {
+      ++fs_->attempts;
+      if (fs_->reject_async)
+        return IOStatus::NotSupported("test async backend");
+      if (fs_->fail_async) return IOStatus::IOError("test async data read");
+      auto* pending = new Request{req, std::move(callback), arg};
+      pending->read.status =
+          file_->Read(req.offset, req.len, options, &pending->read.result,
+                      req.scratch, debug);
+      if (fs_->inline_async) {
+        pending->callback(pending->read, pending->arg);
+        delete pending;
+        *handle = nullptr;
+        *deleter = nullptr;
+        return IOStatus::OK();
+      }
+      ++fs_->outstanding;
+      *handle = pending;
+      *deleter = [fs = fs_](void* value) {
+        auto* request = static_cast<Request*>(value);
+        assert(request->done);
+        (void)fs;
+        delete request;
+      };
+      return IOStatus::OK();
+    }
+
+   private:
+    std::unique_ptr<FSRandomAccessFile> file_;
+    DeferredConsumeReadFS* fs_;
+  };
+  IOStatus NewRandomAccessFile(const std::string& path, const FileOptions& opts,
+                               std::unique_ptr<FSRandomAccessFile>* result,
+                               IODebugContext* debug) override {
+    std::unique_ptr<FSRandomAccessFile> file;
+    auto status = target()->NewRandomAccessFile(path, opts, &file, debug);
+    if (status.ok()) result->reset(new File(std::move(file), this));
+    return status;
+  }
+  IOStatus Poll(std::vector<void*>& handles, size_t) override {
+    for (auto* handle : handles) {
+      auto* request = static_cast<Request*>(handle);
+      if (!request || request->done) continue;
+      request->done = true;
+      --outstanding;
+      ++polls;
+      request->callback(request->read, request->arg);
+    }
+    return IOStatus::OK();
+  }
+  IOStatus AbortIO(std::vector<void*>& handles) override {
+    for (auto* handle : handles) {
+      auto* request = static_cast<Request*>(handle);
+      if (request && !request->done) {
+        request->done = true;
+        --outstanding;
+        // Like Posix AbortIO, complete cancelled reads before releasing the
+        // handle, including RandomAccessFileReader's callback-owned state.
+        request->read.status = IOStatus::Aborted();
+        request->read.result.clear();
+        request->callback(request->read, request->arg);
+      }
+    }
+    return IOStatus::OK();
+  }
+  bool reject_async = false, fail_async = false, inline_async = false;
+  std::atomic<unsigned> outstanding{0}, attempts{0}, polls{0};
+};
+
 class DeltaCuRepTest : public testing::Test {
  public:
   DeltaCuRepTest()
@@ -1619,7 +1714,7 @@ TEST_F(DeltaCuRepTest, BatchDecoderAlternatingCfWritersAndMergeReads) {
   ASSERT_OK(DestroyDB(path, options));
 }
 
-TEST_F(DeltaCuRepTest, RamDeleteFullCuHasUnitAllocationAndTransientKeys) {
+TEST_F(DeltaCuRepTest, RamDeleteFullCuKeepsCompressedBudgetAndStableReadKeys) {
   class Probe : public Allocator {
    public:
     explicit Probe(Allocator* target) : target_(target) {}
@@ -1639,15 +1734,29 @@ TEST_F(DeltaCuRepTest, RamDeleteFullCuHasUnitAllocationAndTransientKeys) {
     size_t calls = 0, requested = 0;
   } probe(&arena_);
   rep_.reset(factory_.CreateMemTableRep(cmp_, &probe, nullptr, nullptr));
+  size_t indexed = 0, retained_bytes = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DeltaCuRep::ReadIndex:Inserted", [&](void* p) {
+        ++indexed;
+        retained_bytes += *static_cast<size_t*>(p);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
   for (uint32_t row = 0; row < 60000; ++row)
     Add(1, row, 1, row / 2048 + 1, kTypeDeletion, 0);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(60000U, indexed);
+  ASSERT_EQ(60000U * 38, retained_bytes);
+  // Retained native keys and all read-index nodes live outside this allocator:
+  // the original compressed write-buffer allocation bounds still hold.
   ASSERT_LE(probe.calls, 64U);
   ASSERT_LT(probe.requested, 16384U);
+  ASSERT_EQ(0U, rep_->ApproximateMemoryUsage());
   std::unique_ptr<MemTableRep::Iterator> it(rep_->GetIterator());
   it->SeekToFirst();
   for (uint32_t row = 0; row < 60000; ++row, it->Next()) {
     ASSERT_TRUE(it->Valid());
-    ASSERT_FALSE(it->IsKeyPinned());
+    ASSERT_TRUE(it->IsKeyPinned());
     ASSERT_EQ(CuKey(1, row), ExtractUserKey(it->GetInternalKey()).ToString());
     ASSERT_EQ(row / 2048 + 1, GetInternalKeySeqno(it->GetInternalKey()));
     ASSERT_TRUE(it->GetValue().empty());
@@ -1668,7 +1777,318 @@ TEST_F(DeltaCuRepTest, RamDeleteFullCuHasUnitAllocationAndTransientKeys) {
   Add(1, 123, 1, 1, kTypeValue, 200, false);
   Add(1, 123, 1, 100, kTypeValue);
   Add(1, 123, 1, 100, kTypeDeletion, 0, false);
+  it.reset();
   rep_.reset();
+}
+
+TEST_F(DeltaCuRepTest,
+       PrefixReadIndexMatchesNativeWithoutCuPreparationOrWriterLock) {
+  ConcurrentArena native_arena;
+  SkipListFactory native_factory;
+  std::unique_ptr<MemTableRep> native(
+      native_factory.CreateMemTableRep(cmp_, &native_arena, nullptr, nullptr));
+  auto add = [&](uint64_t cu, uint32_t offset, uint64_t event,
+                 SequenceNumber sequence, ValueType type, void* batch = nullptr) {
+    const char* entry = Add(cu, offset, event, sequence, type, 200, true, batch);
+    Slice internal = GetLengthPrefixedSlice(entry);
+    Slice value = GetLengthPrefixedSlice(internal.data() + internal.size());
+    const size_t bytes = (value.data() + value.size()) - entry;
+    char* copy;
+    auto handle = native->Allocate(bytes, &copy);
+    memcpy(copy, entry, bytes);
+    ASSERT_TRUE(native->InsertKey(handle));
+  };
+  add(7, 7, 5, 3, kTypeValue);
+  add(7, 7, 5, 9, kTypeDeletion);
+  add(7, 7, 6, 5, kTypeValue);
+  // Thousands of unrelated histories in the same CU, plus delete-only CUs.
+  for (uint32_t n = 0; n < 8192; ++n)
+    add(7, 100 + n, 1 + n % 13, 20 + n, kTypeDeletion);
+  for (uint64_t cu = 1; cu < 7; ++cu)
+    add(cu, 1, 1, 2, kTypeDeletion);
+  add(9, UINT32_MAX, UINT64_MAX, 6, kTypeValue);
+
+  // Hold this CU's writer and keep a span private until after all reads.
+  // The old snapshot-based iterator would try to take the same writer lock.
+  MemTableRep::BatchContext storage;
+  uint64_t original = 9000;
+  void* batch = rep_->BeginBatchContext(&storage, &original);
+  add(7, 50, 1000, original, kTypeDeletion, batch);
+  add(7, 51, 1001, original, kTypeDeletion, batch);
+  size_t snapshots = 0, read_allocations = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DeltaCuConsumeIndex::Snapshot:Begin", [&](void*) { ++snapshots; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DeltaCuRep::ReadIndex:Inserted", [&](void*) { ++read_allocations; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::unique_ptr<MemTableRep::Iterator> actual(rep_->GetIterator());
+  std::unique_ptr<MemTableRep::Iterator> expected(native->GetIterator());
+  for (size_t length : {0U, 8U, 16U, 20U, 24U, 28U}) {
+    for (auto user : {CuKey(7, 7, 5), CuKey(7, 8), CuKey(7, 51),
+                      CuKey(8, 1), CuKey(9, UINT32_MAX, UINT64_MAX)}) {
+      user.resize(length);
+      InternalKey key(user, kMaxSequenceNumber, kValueTypeForSeek);
+      for (bool reverse : {false, true}) {
+        if (reverse) {
+          actual->SeekForPrev(key.Encode(), nullptr);
+          expected->SeekForPrev(key.Encode(), nullptr);
+        } else {
+          actual->Seek(key.Encode(), nullptr);
+          expected->Seek(key.Encode(), nullptr);
+        }
+        for (unsigned n = 0; n < 8; ++n) {
+          ASSERT_EQ(expected->Valid(), actual->Valid());
+          if (!actual->Valid()) break;
+          ASSERT_EQ(expected->GetInternalKey(), actual->GetInternalKey());
+          ASSERT_EQ(expected->GetValue(), actual->GetValue());
+          const char* pinned = actual->key();
+          const std::string saved = actual->GetInternalKey().ToString();
+          ASSERT_TRUE(actual->IsKeyPinned());
+          if (reverse) {
+            actual->Prev(); expected->Prev();
+          } else {
+            actual->Next(); expected->Next();
+          }
+          ASSERT_EQ(saved, GetLengthPrefixedSlice(pinned).ToString());
+        }
+      }
+    }
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  rep_->EndBatchContext(batch);
+  ASSERT_EQ(0U, snapshots);
+  ASSERT_EQ(0U, read_allocations);
+}
+
+TEST_F(DeltaCuRepTest, CompactReadNodesRespectReadersAndStablePinnedKeys) {
+  size_t reclaimed = 0, bytes = 0, compactions = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DeltaCuRep::ReadIndex:ReclaimedNodes", [&](void* p) {
+        ++reclaimed; bytes += *static_cast<size_t*>(p);
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DeltaCuRep::ReadIndex:Compacted", [&](void*) { ++compactions; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  MemTableRep::BatchContext storage;
+  uint64_t original = 10;
+  void* batch = rep_->BeginBatchContext(&storage, &original);
+  for (uint32_t n = 0; n < 6000; ++n)
+    Add(1, n, 1, original, kTypeDeletion, 0, true, batch);
+  std::unique_ptr<MemTableRep::Iterator> old(rep_->GetIterator());
+  old->SeekToFirst();
+  const char* pinned = old->key();
+  const auto saved = old->GetInternalKey().ToString();
+  rep_->EndBatchContext(batch);
+  ASSERT_EQ(1U, compactions);
+  ASSERT_EQ(0U, reclaimed);  // Still traversable by the old reader.
+  size_t rows = 0;
+  for (; old->Valid(); old->Next()) ++rows;
+  ASSERT_EQ(6000U, rows);
+  ASSERT_EQ(0U, reclaimed);  // Reads never perform O(nodes) destruction.
+  void* maintenance = rep_->BeginBatchContext(&storage, &original);
+  Add(1, 0, 1, original, kTypeDeletion, 0, false, maintenance);
+  rep_->EndBatchContext(maintenance);
+  ASSERT_EQ(1U, reclaimed);
+  ASSERT_GT(bytes, 6000U * sizeof(const char*));
+  ASSERT_EQ(saved, GetLengthPrefixedSlice(pinned).ToString());
+  // Late writes must merge correctly with the packed base in either direction.
+  Add(1, 0, 1, 11, kTypeValue);
+  Add(1, 3000, 1, 12, kTypeDeletion);
+  Add(2, 0, 1, 13, kTypeValue);
+  old->SeekToFirst();
+  ASSERT_EQ(11U, GetInternalKeySeqno(old->GetInternalKey()));
+  old->Next();
+  ASSERT_EQ(10U, GetInternalKeySeqno(old->GetInternalKey()));
+  old->Prev();
+  ASSERT_EQ(11U, GetInternalKeySeqno(old->GetInternalKey()));
+  old->Next(); old->Next();
+  ASSERT_EQ(CuKey(1, 1), ExtractUserKey(old->GetInternalKey()).ToString());
+  old->SeekToLast();
+  ASSERT_EQ(CuKey(2, 0), ExtractUserKey(old->GetInternalKey()).ToString());
+  old->Prev();
+  ASSERT_EQ(CuKey(1, 5999), ExtractUserKey(old->GetInternalKey()).ToString());
+  old->Next();
+  ASSERT_EQ(CuKey(2, 0), ExtractUserKey(old->GetInternalKey()).ToString());
+  ASSERT_EQ(saved, GetLengthPrefixedSlice(pinned).ToString());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(DeltaCuRepTest, ReadCompactionRechecksPointerBeforeDereference) {
+  MemTableRep::BatchContext storage;
+  uint64_t original = 10;
+  void* batch = rep_->BeginBatchContext(&storage, &original);
+  for (uint32_t n = 0; n < 6000; ++n)
+    Add(1, n, 1, original, kTypeDeletion, 0, true, batch);
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool captured = false, released = false;
+  size_t reclaimed = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DeltaCuRep::ReadIndex:BeforeProtect", [&](void*) {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (captured) return;
+        captured = true; condition.notify_all();
+        condition.wait(lock, [&] { return released; });
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DeltaCuRep::ReadIndex:ReclaimedNodes", [&](void*) { ++reclaimed; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::thread reader([&] {
+    std::unique_ptr<MemTableRep::Iterator> it(rep_->GetIterator());
+    it->SeekToFirst();
+    EXPECT_TRUE(it->Valid());
+    if (it->Valid()) {
+      EXPECT_EQ(CuKey(1, 0), ExtractUserKey(it->GetInternalKey()).ToString());
+    }
+  });
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    condition.wait(lock, [&] { return captured; });
+  }
+  // The reader has loaded the old address but not announced a hazard. Its
+  // nodes really are freed; the retry must never dereference that old address.
+  rep_->EndBatchContext(batch);
+  EXPECT_EQ(1U, reclaimed);
+  {
+    std::lock_guard<std::mutex> lock(mutex); released = true;
+  }
+  condition.notify_all(); reader.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  std::unique_ptr<MemTableRep::Iterator> it(rep_->GetIterator());
+  InternalKey start(CuKey(1, 3000), kMaxSequenceNumber, kValueTypeForSeek);
+  it->Seek(start.Encode(), nullptr);
+  Add(1, 3001, 2, 11, kTypeValue);
+  it->Next();
+  ASSERT_EQ(CuKey(1, 3001), ExtractUserKey(it->GetInternalKey()).ToString());
+  it->Next();
+  ASSERT_EQ(CuKey(1, 3001, 2), ExtractUserKey(it->GetInternalKey()).ToString());
+}
+
+TEST_F(DeltaCuRepTest, ReadHazardCacheHandlesRepReuseAndThreadMigration) {
+  for (unsigned n = 0; n < 128; ++n) {
+    ConcurrentArena arena;
+    std::unique_ptr<MemTableRep> rep(
+        factory_.CreateMemTableRep(cmp_, &arena, nullptr, nullptr));
+    // Exercise bounded TLS cache replacement and iterator destruction on a
+    // different thread from construction. Free slots must still be claimed.
+    std::unique_ptr<MemTableRep::Iterator> it(rep->GetIterator());
+    std::thread worker([&] {
+      it->SeekToFirst(); EXPECT_FALSE(it->Valid()); it.reset();
+      std::unique_ptr<MemTableRep::Iterator> second(rep->GetIterator());
+      second->SeekToLast(); EXPECT_FALSE(second->Valid());
+    });
+    std::unique_ptr<MemTableRep::Iterator> third(rep->GetIterator());
+    third->SeekToFirst(); ASSERT_FALSE(third->Valid());
+    third.reset(); worker.join();
+  }
+}
+
+TEST_F(DeltaCuRepTest, ReadHazardCacheBoundsPersistentThreadMigration) {
+  std::atomic<size_t> allocated{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DeltaCuRep::ReadIndex:NewHazard", [&](void*) { ++allocated; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::mutex mutex;
+  std::condition_variable condition;
+  std::unique_ptr<MemTableRep::Iterator> transferred;
+  unsigned consumed = 0;
+  std::thread producer([&] {
+    for (unsigned n = 0; n < 512; ++n) {
+      std::unique_ptr<MemTableRep::Iterator> it(rep_->GetIterator());
+      std::unique_lock<std::mutex> lock(mutex);
+      transferred = std::move(it);
+      condition.notify_all();
+      condition.wait(lock, [&] { return consumed > n; });
+    }
+  });
+  std::thread consumer([&] {
+    for (unsigned n = 0; n < 512; ++n) {
+      std::unique_lock<std::mutex> lock(mutex);
+      condition.wait(lock, [&] { return transferred != nullptr; });
+      transferred->SeekToFirst();
+      EXPECT_FALSE(transferred->Valid());
+      transferred.reset();
+      ++consumed;
+      condition.notify_all();
+    }
+  });
+  producer.join();
+  consumer.join();
+  // One producer cursor plus the consumer's bounded private cache. Without a
+  // cap, this handoff allocates one record for every cursor indefinitely.
+  ASSERT_LE(allocated.load(), 66U);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(DeltaCuRepTest, ConsumeLookupCacheDoesNotOutliveItsRepIdentity) {
+  SequenceNumber latest = 0;
+  bool found = false;
+  Add(7, 0, 1, 1, kTypeDeletion);
+  ASSERT_OK(rep_->GetLatestConsumeSequence(CuKey(7, 0), 0,
+                                          kMaxSequenceNumber, &latest, &found));
+  ASSERT_TRUE(found);
+  // Keep the original allocator alive: stale CU pointers can still contain
+  // plausible, readable history when the rep's heap address is reused.
+  for (unsigned n = 0; n < 128; ++n) {
+    rep_.reset();
+    rep_.reset(factory_.CreateMemTableRep(cmp_, &arena_, nullptr, nullptr));
+    Add(9, 0, 1, n + 2, kTypeDeletion);
+    ASSERT_OK(rep_->GetLatestConsumeSequence(CuKey(7, 0), 0,
+                                            kMaxSequenceNumber, &latest, &found));
+    ASSERT_FALSE(found);
+    Add(7, 0, 1, n + 1000, kTypeDeletion);
+    ASSERT_OK(rep_->GetLatestConsumeSequence(CuKey(7, 0), 0,
+                                            kMaxSequenceNumber, &latest, &found));
+    ASSERT_TRUE(found);
+    ASSERT_EQ(n + 1000, latest);
+  }
+}
+
+TEST_F(DeltaCuRepTest, ReadCompactionAmortizesTinyBatchesAndPublishedSeeks) {
+  size_t compactions = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DeltaCuRep::ReadIndex:Compacted", [&](void*) { ++compactions; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::atomic<uint32_t> published{0};
+  std::atomic<bool> done{false};
+  std::thread reader([&] {
+    std::unique_ptr<MemTableRep::Iterator> it(rep_->GetIterator());
+    while (!done.load(std::memory_order_acquire)) {
+      uint32_t n = published.load(std::memory_order_acquire);
+      if (!n) continue;
+      InternalKey target(CuKey(1, n - 1), kMaxSequenceNumber, kValueTypeForSeek);
+      it->Seek(target.Encode(), nullptr);
+      EXPECT_TRUE(it->Valid());
+      if (it->Valid()) {
+        EXPECT_EQ(CuKey(1, n - 1),
+                  ExtractUserKey(it->GetInternalKey()).ToString());
+      }
+    }
+  });
+  MemTableRep::BatchContext storage;
+  for (uint32_t n = 0; n < 32768; ++n) {
+    uint64_t original = n + 1;
+    void* batch = rep_->BeginBatchContext(&storage, &original);
+    Add(1, n, 1, original, kTypeDeletion, 0, true, batch);
+    rep_->EndBatchContext(batch);
+    published.store(n + 1, std::memory_order_release);
+  }
+  done.store(true, std::memory_order_release);
+  reader.join();
+  ASSERT_EQ(4U, compactions);  // 4K, 8K, 16K, 32K: not one copy per batch.
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  std::unique_ptr<MemTableRep::Iterator> it(rep_->GetIterator());
+  it->SeekToLast();
+  for (int n = 32767; n >= 0; --n, it->Prev()) {
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(CuKey(1, n), ExtractUserKey(it->GetInternalKey()).ToString());
+  }
+  ASSERT_FALSE(it->Valid());
 }
 
 TEST_F(DeltaCuRepTest, AbortedConsumeEncodingDoesNotInstallOrHoldCuWriter) {
@@ -1687,6 +2107,45 @@ TEST_F(DeltaCuRepTest, AbortedConsumeEncodingDoesNotInstallOrHoldCuWriter) {
   ASSERT_TRUE(it->IsKeyPinned());
   it->Next();
   ASSERT_FALSE(it->Valid());
+}
+
+TEST_F(DeltaCuRepTest, ReadIndexDoesNotChargeWriteBufferManager) {
+  WriteBufferManager manager(64U << 10);
+  AllocTracker tracker(&manager);
+  ConcurrentArena charged_arena(4096, &tracker);
+  struct ReleaseTracker {
+    AllocTracker* tracker;
+    ~ReleaseTracker() {
+      tracker->DoneAllocating();
+      tracker->FreeMem();
+    }
+  } release{&tracker};
+  std::unique_ptr<MemTableRep> rep(
+      factory_.CreateMemTableRep(cmp_, &charged_arena, nullptr, nullptr));
+  for (uint32_t offset = 0; offset < 60000; ++offset) {
+    const auto user = CuKey(7, offset);
+    char* encoded;
+    MemTableRep::AllocationContext context;
+    auto handle = rep->EncodeEntry(
+        38, user, Slice(),
+        PackSequenceAndType(offset / 2048 + 1, kTypeDeletion), &encoded,
+        &context);
+    ASSERT_TRUE(rep->InsertKeyConcurrently(handle));
+  }
+  // Native Delete encodings alone exceed 2 MiB. Neither those side copies nor
+  // their nodes may consume this 64 KiB shared write-buffer allowance.
+  ASSERT_LT(manager.memory_usage(), manager.buffer_size());
+  ASSERT_EQ(charged_arena.MemoryAllocatedBytes(), manager.memory_usage());
+  ASSERT_FALSE(manager.ShouldFlush());
+  ASSERT_EQ(0U, rep->ApproximateMemoryUsage());
+  std::unique_ptr<MemTableRep::Iterator> it(rep->GetIterator());
+  const auto before = manager.memory_usage();
+  InternalKey target(CuKey(7, 59000).substr(0, 20), kMaxSequenceNumber,
+                     kValueTypeForSeek);
+  it->Seek(target.Encode(), nullptr);
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(CuKey(7, 59000), ExtractUserKey(it->GetInternalKey()).ToString());
+  ASSERT_EQ(before, manager.memory_usage());
 }
 
 TEST_F(DeltaCuRepTest, RamConsumeErrorsReachPointGetIteratorAndFlush) {
@@ -2718,6 +3177,271 @@ TEST_F(DeltaCuRepTest, FlushReclaimsCoveredValuesBeforeSstMaterialization) {
   ASSERT_OK(DestroyDB(path, options));
 }
 
+TEST_F(DeltaCuRepTest, ConsumeSstDefersFactsUntilTheirOrderedBoundary) {
+  auto fs =
+      std::make_shared<DeferredConsumeReadFS>(Env::Default()->GetFileSystem());
+  auto env = NewCompositeEnv(fs);
+  const auto path = test::PerThreadDBPath("cu_deferred_consume_boundary");
+  Options options;
+  options.env = env.get();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.prefix_extractor.reset(NewCappedPrefixTransform(16));
+  options.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+  BlockBasedTableOptions table;
+  table.no_block_cache = true;
+  table.block_size = 512;
+  options.table_factory.reset(NewBlockBasedTableFactory(table));
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  WriteBatch batch;
+  for (uint32_t row = 0; row < 128; ++row)
+    ASSERT_OK(batch.Put(CuKey(7, row), "before"));
+  for (uint32_t row = 900; row < 912; ++row)
+    ASSERT_OK(batch.Delete(CuKey(7, row)));
+  for (uint32_t row = 1000; row < 1128; ++row)
+    ASSERT_OK(batch.Put(CuKey(7, row), "after"));
+  ASSERT_OK(db->Write(WriteOptions(), &batch));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  unsigned decoded = 0;
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("DeltaCuTableReader::ConsumePage:Decoded",
+                    [&](void*) { ++decoded; });
+  sync->EnableProcessing();
+  struct ResetCallbacks {
+    ~ResetCallbacks() {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    }
+  } reset;
+  ReadOptions read;
+  read.auto_prefix_mode = true;
+  read.prefix_same_as_start = true;
+  std::unique_ptr<Iterator> it(db->NewIterator(read));
+  it->Seek(CuKey(7, 7).substr(0, 20));
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(CuKey(7, 7), it->key().ToString());
+  ASSERT_EQ(0U, decoded);
+  it->Prev();
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(CuKey(7, 6), it->key().ToString());
+  it->Next();
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(CuKey(7, 7), it->key().ToString());
+  ASSERT_EQ(0U, decoded);
+  for (uint32_t row = 7; row < 128; ++row, it->Next()) {
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(CuKey(7, row), it->key().ToString());
+    ASSERT_EQ(0U, decoded);
+  }
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(CuKey(7, 1000), it->key().ToString());
+  ASSERT_EQ(1U, decoded);
+  decoded = 0;
+  it->SeekForPrev(CuKey(7, 1100));
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(0U, decoded);
+  for (uint32_t row = 1100; row >= 1000; --row, it->Prev()) {
+    SCOPED_TRACE(row);
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(CuKey(7, row), it->key().ToString());
+    // Reverse DBIter reads the preceding internal record to finish grouping
+    // this user key. At row 1000 that look-behind reaches the consume range.
+    ASSERT_EQ(row == 1000 ? 1U : 0U, decoded);
+  }
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(CuKey(7, 127), it->key().ToString());
+  ASSERT_EQ(1U, decoded);
+  ASSERT_OK(it->status());
+  it.reset();
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+
+TEST_F(DeltaCuRepTest, ConsumeSstBloomNegativeDoesNotSpeculateDataRead) {
+  auto fs =
+      std::make_shared<DeferredConsumeReadFS>(Env::Default()->GetFileSystem());
+  auto env = NewCompositeEnv(fs);
+  const auto path = test::PerThreadDBPath("cu_consume_native_bloom");
+  Options options;
+  options.env = env.get();
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+  BlockBasedTableOptions table;
+  table.no_block_cache = true;
+  table.filter_policy.reset(NewBloomFilterPolicy(64));
+  options.table_factory.reset(NewBlockBasedTableFactory(table));
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  WriteBatch batch;
+  for (uint32_t row = 0; row < 64; ++row)
+    ASSERT_OK(batch.Put(CuKey(7, row), "present"));
+  for (uint32_t row = 128; row < 192; ++row)
+    ASSERT_OK(batch.Delete(CuKey(7, row)));
+  ASSERT_OK(db->Write(WriteOptions(), &batch));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  fs->attempts = 0;
+  for (uint32_t row = 128; row < 192; ++row) {
+    std::string value;
+    ASSERT_TRUE(db->Get(ReadOptions(), CuKey(7, row), &value).IsNotFound());
+  }
+  ASSERT_EQ(0U, fs->attempts.load());
+  ASSERT_EQ(0U, fs->outstanding.load());
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+
+TEST_F(DeltaCuRepTest, ConsumeSstGetAndPrefixOverlapAsyncReadsAndFallback) {
+  for (int backend : {0, 1, 2}) {
+    SCOPED_TRACE(backend);
+    const bool unsupported = backend == 1;
+    auto fs = std::make_shared<DeferredConsumeReadFS>(
+        Env::Default()->GetFileSystem());
+    auto env = NewCompositeEnv(fs);
+    fs->inline_async = backend == 2;
+    const auto path =
+        test::PerThreadDBPath("cu_dual_source_" + std::to_string(backend));
+    Options options;
+    options.env = env.get();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    options.compression = kNoCompression;
+    options.prefix_extractor.reset(NewCappedPrefixTransform(16));
+    options.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+    BlockBasedTableOptions table;
+    table.no_block_cache = true;
+    table.block_size = 512;
+    options.table_factory.reset(NewBlockBasedTableFactory(table));
+    ASSERT_OK(DestroyDB(path, options));
+    DB* raw = nullptr;
+    ASSERT_OK(DB::Open(options, path, &raw));
+    std::unique_ptr<DB> db(raw);
+    WriteBatch initial, changes;
+    for (uint32_t row = 0; row < 256; ++row) {
+      ASSERT_OK(initial.Put(CuKey(7, row), "base"));
+      ASSERT_OK(changes.Delete(CuKey(7, row)));
+      ASSERT_OK(changes.Put(CuKey(7, row), "new"));
+    }
+    ASSERT_OK(db->Write(WriteOptions(), &initial));
+    const Snapshot* old = db->GetSnapshot();
+    ASSERT_OK(db->Write(WriteOptions(), &changes));
+    ASSERT_OK(db->Flush(FlushOptions()));
+    fs->reject_async = unsupported;
+    std::atomic<unsigned> overlapping{0};
+    auto* sync = SyncPoint::GetInstance();
+    sync->SetCallBack("DeltaCuTableReader::ConsumePage:Decoded", [&](void*) {
+      if (fs->outstanding.load() > 0) ++overlapping;
+    });
+    sync->EnableProcessing();
+    struct ResetCallbacks {
+      ~ResetCallbacks() {
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+      }
+    } reset;
+    std::string value;
+    ReadOptions old_read;
+    old_read.snapshot = old;
+    ASSERT_OK(db->Get(old_read, CuKey(7, 7), &value));
+    ASSERT_EQ("base", value);
+    ASSERT_EQ(0U, fs->outstanding.load());
+    const auto attempts = fs->attempts.load();
+    ASSERT_GT(attempts, 0U);
+    ASSERT_OK(db->Get(ReadOptions(), CuKey(7, 7), &value));
+    ASSERT_EQ("new", value);
+    if (unsupported) {
+      ASSERT_EQ(attempts, fs->attempts.load());
+    }
+    for (bool caller_async : {false, true}) {
+      if (unsupported && caller_async) continue;
+      ReadOptions read;
+      read.async_io = caller_async;
+      read.auto_prefix_mode = true;
+      read.prefix_same_as_start = true;
+      read.snapshot = old;
+      std::unique_ptr<Iterator> it(db->NewIterator(read));
+      const auto prefix = CuKey(7, 7).substr(0, 20);
+      it->Seek(prefix);
+      ASSERT_OK(it->status());
+      ASSERT_TRUE(it->Valid());
+      ASSERT_EQ(CuKey(7, 7), it->key().ToString());
+      ASSERT_EQ("base", it->value().ToString());
+      it->Next();
+      ASSERT_OK(it->status());
+      ASSERT_TRUE(it->Valid());
+      ASSERT_EQ(CuKey(7, 8), it->key().ToString());
+    }
+    if (!unsupported) {
+      if (!fs->inline_async) {
+        ASSERT_GT(overlapping.load(), 0U);
+        ASSERT_GT(fs->polls.load(), 0U);
+      }
+      // A real data I/O error propagates; it must not disable the capability
+      // or silently fall back to a read that hides the injected error.
+      fs->fail_async = true;
+      auto failed_get = db->Get(old_read, CuKey(7, 7), &value);
+      ASSERT_TRUE(failed_get.IsIOError()) << failed_get.ToString();
+      std::unique_ptr<Iterator> failed(db->NewIterator(old_read));
+      failed->Seek(CuKey(7, 7).substr(0, 20));
+      ASSERT_FALSE(failed->Valid());
+      ASSERT_TRUE(failed->status().IsIOError());
+      failed.reset();
+      fs->fail_async = false;
+      ASSERT_OK(db->Get(old_read, CuKey(7, 7), &value));
+      ASSERT_EQ("base", value);
+    } else {
+      ASSERT_EQ(0U, overlapping.load());
+    }
+    // Exercise the caller's two-pass async protocol across multiple SSTs,
+    // including direction changes while an older command snapshot is held.
+    WriteBatch newest;
+    for (uint32_t row = 0; row < 256; ++row) {
+      ASSERT_OK(newest.Delete(CuKey(7, row)));
+      ASSERT_OK(newest.Put(CuKey(7, row), "latest"));
+    }
+    ASSERT_OK(db->Write(WriteOptions(), &newest));
+    ASSERT_OK(db->Flush(FlushOptions()));
+    ASSERT_OK(db->Get(ReadOptions(), CuKey(7, 7), &value));
+    ASSERT_EQ("latest", value);
+    for (bool caller_async : {false, true}) {
+      if (unsupported && caller_async) continue;
+      ReadOptions read = old_read;
+      read.async_io = caller_async;
+      read.auto_prefix_mode = true;
+      read.prefix_same_as_start = true;
+      std::unique_ptr<Iterator> it(db->NewIterator(read));
+      it->Seek(CuKey(7, 7).substr(0, 20));
+      for (uint32_t row = 7; row < 70; ++row, it->Next()) {
+        ASSERT_OK(it->status());
+        ASSERT_TRUE(it->Valid());
+        ASSERT_EQ(CuKey(7, row), it->key().ToString());
+        ASSERT_EQ("base", it->value().ToString());
+      }
+      it->Prev();
+      ASSERT_TRUE(it->Valid());
+      ASSERT_EQ(CuKey(7, 69), it->key().ToString());
+      it->SeekForPrev(CuKey(7, 23));
+      ASSERT_OK(it->status());
+      ASSERT_TRUE(it->Valid());
+      ASSERT_EQ(CuKey(7, 23), it->key().ToString());
+      ASSERT_EQ("base", it->value().ToString());
+    }
+    ASSERT_EQ(0U, fs->outstanding.load());
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+    db->ReleaseSnapshot(old);
+    db.reset();
+    ASSERT_OK(DestroyDB(path, options));
+  }
+}
+
 TEST_F(DeltaCuRepTest, CachedDataBlockAnchorSkipsRepeatedIndexSeek) {
   const auto path = test::PerThreadDBPath("cu_data_anchor_cache");
   Options options;
@@ -3317,6 +4041,70 @@ TEST_F(DeltaCuRepTest, FactoryRoundTripAndComparatorContract) {
   options.comparator = BytewiseComparator();
   options.inplace_update_support = true;
   ASSERT_TRUE(decoded->ValidateOptions(options, options).IsInvalidArgument());
+}
+
+TEST_F(DeltaCuRepTest, AccessStyleOffsetPrefixKeepsSnapshotsAcrossFlushAndReopen) {
+  const auto path = test::PerThreadDBPath("cu_offset_prefix_snapshots");
+  Options options;
+  options.create_if_missing = true;
+  options.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+  options.prefix_extractor.reset(NewCappedPrefixTransform(16));
+  options.memtable_protection_bytes_per_key = 8;
+  options.disable_auto_compactions = true;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  WriteOptions write;
+  write.protection_bytes_per_key = 8;
+  ASSERT_OK(db->Put(write, CuKey(7, 7, 1), "old"));
+  ASSERT_OK(db->Put(write, CuKey(7, 9, 1), "outside-offset"));
+  const Snapshot* old = db->GetSnapshot();
+  WriteBatch update;
+  ASSERT_OK(update.Delete(CuKey(7, 7, 1)));
+  ASSERT_OK(update.Put(CuKey(7, 7, 2), "middle"));
+  ASSERT_OK(db->Write(write, &update));
+  const Snapshot* middle = db->GetSnapshot();
+  ASSERT_OK(db->Delete(write, CuKey(7, 7, 2)));
+  WriteBatch unrelated;
+  for (uint32_t n = 0; n < 4096; ++n)
+    ASSERT_OK(unrelated.Delete(CuKey(7, 100 + n, n % 17)));
+  ASSERT_OK(db->Write(write, &unrelated));
+  auto check = [&](const Snapshot* snapshot,
+                   const std::vector<std::string>& expected) {
+    ReadOptions ro;
+    ro.snapshot = snapshot;
+    ro.auto_prefix_mode = true;
+    ro.prefix_same_as_start = true;
+    // As in access: the native extractor is CU/16B, the requested prefix is
+    // CU+offset/20B, and no iterate_upper_bound is supplied to RocksDB.
+    const auto prefix = CuKey(7, 7).substr(0, 20);
+    std::unique_ptr<Iterator> it(db->NewIterator(ro));
+    std::vector<std::string> values;
+    for (it->Seek(prefix); it->Valid() && it->key().starts_with(prefix);
+         it->Next())
+      values.push_back(it->value().ToString());
+    ASSERT_OK(it->status());
+    ASSERT_EQ(expected, values);
+  };
+  auto check_snapshots = [&] {
+    check(old, {"old"});
+    check(middle, {"middle"});
+    check(nullptr, {});
+  };
+  check_snapshots();
+  ASSERT_OK(db->Flush(FlushOptions()));
+  check_snapshots();
+  ASSERT_OK(db->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  check_snapshots();
+  db->ReleaseSnapshot(old);
+  db->ReleaseSnapshot(middle);
+  db.reset();
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  check(nullptr, {});
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
 }
 
 TEST_F(DeltaCuRepTest, NativeSnapshotRangeTombstonesFlushAndReopen) {

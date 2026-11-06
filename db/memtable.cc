@@ -74,7 +74,7 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
                    const MutableCFOptions& mutable_cf_options,
                    WriteBufferManager* write_buffer_manager,
                    SequenceNumber latest_seq, uint32_t column_family_id,
-                   bool cf_accelerated)
+                   bool cf_accelerated, bool cf_append_seek_hint)
     : comparator_(cmp),
       moptions_(ioptions, mutable_cf_options),
       refs_(0),
@@ -111,6 +111,8 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
                  : 0),
       prefix_extractor_(mutable_cf_options.prefix_extractor.get()),
       cf_accelerated_(cf_accelerated),
+      cf_append_seek_hint_(cf_accelerated && cf_append_seek_hint &&
+                           table_->SupportsAppendSeekHint()),
       flush_state_(FLUSH_NOT_REQUESTED),
       clock_(ioptions.clock),
       insert_with_hint_prefix_extractor_(
@@ -377,7 +379,7 @@ class MemTableIterator : public InternalIterator {
  public:
   MemTableIterator(const MemTable& mem, const ReadOptions& read_options,
                    Arena* arena, bool use_range_del_table = false,
-                   bool data_only = false)
+                   bool data_only = false, bool append_seek_hint = false)
       : mem_(&mem),
         bloom_(nullptr),
         prefix_extractor_(mem.prefix_extractor_),
@@ -386,6 +388,8 @@ class MemTableIterator : public InternalIterator {
         arena_mode_(arena != nullptr),
         value_pinned_(
             !mem.GetImmutableMemTableOptions()->inplace_update_support),
+        append_seek_hint_(append_seek_hint && mem.cf_append_seek_hint_ &&
+                          !use_range_del_table && !data_only),
         protection_bytes_per_key_(mem.moptions_.protection_bytes_per_key),
         status_(Status::OK()),
         logger_(mem.moptions_.info_log) {
@@ -453,7 +457,13 @@ class MemTableIterator : public InternalIterator {
     if (mem_->cf_accelerated_ && k.size() <= sizeof(encoded) - 5) {
       char* key_begin = EncodeVarint32(encoded, static_cast<uint32_t>(k.size()));
       memcpy(key_begin, k.data(), k.size());
-      iter_->Seek(k, encoded);
+      if (append_seek_hint_) {
+        TEST_SYNC_POINT("MemTableIterator::AppendSeekHint");
+        iter_->SeekWithInsertHint(
+            k, encoded, mem_->cf_last_inserted_.load(std::memory_order_acquire));
+      } else {
+        iter_->Seek(k, encoded);
+      }
     } else {
       iter_->Seek(k, nullptr);
     }
@@ -574,6 +584,7 @@ class MemTableIterator : public InternalIterator {
   bool valid_;
   bool arena_mode_;
   bool value_pinned_;
+  const bool append_seek_hint_;
   size_t protection_bytes_per_key_;
   Status status_;
   Logger* logger_;
@@ -595,14 +606,16 @@ class MemTableIterator : public InternalIterator {
 };
 
 InternalIterator* MemTable::NewIterator(const ReadOptions& read_options,
-                                        Arena* arena) {
+                                        Arena* arena, bool append_seek_hint) {
   assert(arena != nullptr);
   if (table_->HasTransientKeys()) {
     auto memory = arena->AllocateAligned(sizeof(MemTableIterator<true>));
-    return new (memory) MemTableIterator<true>(*this, read_options, arena);
+    return new (memory) MemTableIterator<true>(*this, read_options, arena,
+                                               false, false, append_seek_hint);
   }
   auto memory = arena->AllocateAligned(sizeof(MemTableIterator<false>));
-  return new (memory) MemTableIterator<false>(*this, read_options, arena);
+  return new (memory) MemTableIterator<false>(*this, read_options, arena,
+                                              false, false, append_seek_hint);
 }
 
 InternalIterator* MemTable::NewDataIterator(const ReadOptions& read_options,
@@ -959,6 +972,9 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
       range_del_mutex_.unlock();
     }
     is_range_del_table_empty_.store(false, std::memory_order_relaxed);
+  }
+  if (cf_append_seek_hint_ && type != kTypeRangeDeletion) {
+    cf_last_inserted_.store(buf, std::memory_order_release);
   }
   UpdateOldestKeyTime();
 

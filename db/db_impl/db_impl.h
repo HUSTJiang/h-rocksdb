@@ -783,6 +783,14 @@ class DBImpl : public DB {
       bool allow_unprepared_value = false,
       bool arena_owned_cleanup = false);
 
+  // Capture exactly the read view an internal CF iterator would use, while
+  // allowing bounded all-version probes to defer its child iterator graph.
+  SuperVersion* CaptureCFReadView(ColumnFamilyHandle* cf, Arena* arena,
+                                  const ReadOptions& options,
+                                  Cleanable* cleanup);
+  bool CFReadViewIsPastEnd(SuperVersion* view, const LookupKey& key,
+                           const ReadOptions& options) const;
+
   // Note: to support DB iterator refresh, memtable range tombstones in the
   // underlying merging iterator needs to be refreshed. If db_iter is not
   // nullptr, db_iter->SetMemtableRangetombstoneIter() is called with the

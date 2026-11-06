@@ -104,6 +104,9 @@ struct Config {
   unsigned threads = 1, buckets = 1, columns = 4;
   size_t delta_bytes = 128, cudesc_bytes = 4096;
   bool ingest_only = false, full_ingest = false, native = false;
+  // Explicit benchmark caches, shared across buckets for each CF. Zero keeps
+  // the table factory's default cache behavior.
+  std::array<size_t, 4> cache_bytes{};
   std::string root;
 };
 Config Parse(int argc, char** argv) {
@@ -127,13 +130,17 @@ Config Parse(int argc, char** argv) {
           "gaussdb_bulk_load_simulator [--rows=N] [--batch_rows=N] "
           "[--threads=N] [--buckets=N] [--cu_rows=N] [--columns=N] "
           "[--delta_bytes=N] [--cudesc_bytes=N] [--root=NEW_DIRECTORY] "
+          "[--delta_cache_bytes=N] [--index_cache_bytes=N] "
+          "[--cudesc_cache_bytes=N] "
           "[--full-ingest | --ingest-only] [--native]\n"
           "--full-ingest measures all CUs: insert, scan/materialize, "
           "descriptors, "
           "Delta cleanup and durable drain; verifies all data and reopens.\n"
           "Default: all CF accelerations and Delta CU memtable ON.\n"
           "--native disables CF accelerations, using native SkipList Delta; "
-          "all three CFs use 1 GiB LRU with index/filter metadata cached.\n"
+          "index/filter metadata is cached.\n"
+          "Explicit *_cache_bytes options use HyperClock, shared per CF "
+          "across buckets; omitted options retain table factory defaults.\n"
           "Default: 1024 rows, one worker/bucket, batch_rows=cu_rows=60000.\n"
           "The new output directory is preserved, including XLOG and logs.");
       std::exit(0);
@@ -169,6 +176,12 @@ Config Parse(int argc, char** argv) {
       c.delta_bytes = n;
     else if (key == "--cudesc_bytes")
       c.cudesc_bytes = n;
+    else if (key == "--delta_cache_bytes")
+      c.cache_bytes[kDelta] = n;
+    else if (key == "--index_cache_bytes")
+      c.cache_bytes[kIndex] = n;
+    else if (key == "--cudesc_cache_bytes")
+      c.cache_bytes[kCudesc] = n;
     else
       throw std::runtime_error("unknown option: " + a);
   }
@@ -334,6 +347,11 @@ class Simulation {
     trace << "xid\tkind\tsnapshot_csn\tcommit_csn\tbuckets\n";
     buckets.resize(cfg.buckets);
     jobs = std::make_shared<Jobs>();
+    for (unsigned cf = 1; cf <= 3; ++cf) {
+      if (cfg.cache_bytes[cf])
+        cf_caches[cf] =
+            HyperClockCacheOptions(cfg.cache_bytes[cf], 4096).MakeSharedCache();
+    }
   }
   ~Simulation() { Close(); }
   struct Bucket {
@@ -341,6 +359,7 @@ class Simulation {
     std::vector<ColumnFamilyHandle*> handles;
   };
   Config cfg;
+  std::array<std::shared_ptr<Cache>, 4> cf_caches;
   std::vector<Bucket> buckets;
   std::array<Calls, 4> calls;
   std::array<std::atomic<uint64_t>, 4> cf_ns{};
@@ -440,12 +459,6 @@ class Simulation {
     o.delta_cf_use_cu_memtable = !cfg.native;
     o.enable_cudesc_cf_acceleration = !cfg.native;
     if (cfg.native) {
-      o.index_cf_block_cache_size = size_t{1} << 30;
-      o.delta_cf_block_cache_size = size_t{1} << 30;
-      o.cudesc_cf_block_cache_size = size_t{1} << 30;
-      o.index_cf_block_cache_type = DBOptions::IndexCFBlockCacheType::kLRU;
-      o.delta_cf_block_cache_type = DBOptions::IndexCFBlockCacheType::kLRU;
-      o.cudesc_cf_block_cache_type = DBOptions::IndexCFBlockCacheType::kLRU;
       o.index_cf_cache_index_and_filter_blocks = true;
       o.delta_cf_cache_index_and_filter_blocks = true;
       o.cudesc_cf_cache_index_and_filter_blocks = true;
@@ -523,6 +536,7 @@ class Simulation {
         o.disable_auto_compactions =
             cf == 0 || cf == kCudesc || recovering;
         BlockBasedTableOptions table;
+        if (cf_caches[cf]) table.block_cache = cf_caches[cf];
         table.block_size = 4096;
         table.format_version = 5;
         table.checksum = kXXH3;
@@ -531,12 +545,7 @@ class Simulation {
         // index, delta, and cudesc; index's Noop prefix extractor still emits
         // full-key prefix filters.
         table.whole_key_filtering = false;
-        // Delta's native sanitizer preserves the caller's cache, unlike the
-        // index/cudesc sanitizer. Set the requested native baseline explicitly.
-        if (cfg.native && cf == kDelta) {
-          table.block_cache = NewLRUCache(size_t{1} << 30);
-          table.cache_index_and_filter_blocks = true;
-        }
+        table.cache_index_and_filter_blocks = cfg.native;
         table.data_block_index_type = BlockBasedTableOptions::kDataBlockBinarySearch;
         if (cf == kIndex) {
           o.level0_slowdown_writes_trigger = 20;
@@ -597,15 +606,17 @@ class Simulation {
           Require(std::string(actual.memtable_factory->Name()) ==
                       (cfg.native ? "SkipListFactory" : "DeltaCuMemTableFactory"),
                   "Delta memtable selection mismatch");
-        const auto expected_cache = size_t{1} << 30;
+        const auto expected_cache =
+            cfg.cache_bytes[cf] ? cfg.cache_bytes[cf] : size_t{8} << 20;
         Require(table->block_cache &&
-                    table->block_cache->GetCapacity() ==
-                        (cf == kIndex && !cfg.native ? (size_t{4} << 30)
-                                                    : expected_cache),
+                    table->block_cache->GetCapacity() == expected_cache,
                 "CF block cache capacity mismatch");
         Require(std::string(table->block_cache->Name()) ==
-                    (cfg.native ? "LRUCache" : "HyperClockCache"),
+                    (cfg.cache_bytes[cf] ? "HyperClockCache" : "LRUCache"),
                 "CF block cache type mismatch");
+        if (cf_caches[cf])
+          Require(table->block_cache == cf_caches[cf],
+                  "explicit CF cache object was replaced");
         Require(actual.write_buffer_size ==
                     (cf == kDelta ? (size_t{256} << 20) : (size_t{64} << 20)),
                 "CF write buffer does not match GaussDB OPTIONS");

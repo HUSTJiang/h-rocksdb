@@ -13,6 +13,8 @@
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/slice_transform.h"
 #include "table/scoped_arena_iterator.h"
+#include "test_util/sync_point.h"
+#include "util/scope_guard.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -99,6 +101,113 @@ TEST_F(DBMemTableTest, TargetCfBloomReuseAndShortSeekDifferential) {
                              nullptr, nullptr, &status, &merge, &covering,
                              read, false));
         ASSERT_OK(status);
+      }
+    }
+  }
+}
+
+TEST_F(DBMemTableTest, AppendSeekHintPreservesComparatorVersionsAndRangeTable) {
+  class CaseFoldComparator : public Comparator {
+   public:
+    const char* Name() const override { return "AppendHintCaseFold"; }
+    int Compare(const Slice& a, const Slice& b) const override {
+      const auto fold = [](unsigned char c) {
+        return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+      };
+      for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+        const int delta = fold(a[i]) - fold(b[i]);
+        if (delta != 0) return delta;
+      }
+      return a.size() == b.size() ? 0 : (a.size() < b.size() ? -1 : 1);
+    }
+    void FindShortestSeparator(std::string*, const Slice&) const override {}
+    void FindShortSuccessor(std::string*) const override {}
+  } folded;
+  for (const Comparator* user_cmp :
+       {BytewiseComparator(), static_cast<const Comparator*>(&folded)}) {
+    for (bool concurrent : {false, true}) {
+      for (size_t lookahead : {0U, 4U}) {
+        SCOPED_TRACE(user_cmp->Name());
+        SCOPED_TRACE(concurrent);
+        SCOPED_TRACE(lookahead);
+        Options options;
+        options.comparator = user_cmp;
+        options.memtable_factory = std::make_shared<SkipListFactory>(lookahead);
+        options.memtable_protection_bytes_per_key = 8;
+        InternalKeyComparator comparator(user_cmp);
+        ImmutableOptions immutable(options);
+        WriteBufferManager manager(0);
+        std::unique_ptr<MemTable> baseline(new MemTable(
+            comparator, immutable, MutableCFOptions(options), &manager,
+            kMaxSequenceNumber, 1, false, true));
+        std::unique_ptr<MemTable> candidate(new MemTable(
+            comparator, immutable, MutableCFOptions(options), &manager,
+            kMaxSequenceNumber, 1, true, true));
+        size_t hints = 0;
+        SyncPoint::GetInstance()->SetCallBack(
+            "MemTableIterator::AppendSeekHint", [&](void*) { ++hints; });
+        SyncPoint::GetInstance()->EnableProcessing();
+        auto cleanup = MakeScopeGuard([&] {
+          SyncPoint::GetInstance()->DisableProcessing();
+          SyncPoint::GetInstance()->ClearAllCallBacks();
+        });
+        const std::vector<std::string> inserted{
+            "a", "z", "b", "A", "Y", "z", "y", std::string(100, 'x')};
+        std::vector<std::string> probes = inserted;
+        probes.insert(probes.end(), {"", "c", "zz", "Z", std::string(200, 'z')});
+        SequenceNumber seq = 1;
+        for (const auto& key : inserted) {
+          const auto value = "v" + std::to_string(seq);
+          const ValueType type = seq == 6 ? kTypeDeletion : kTypeValue;
+          for (auto* mem : {baseline.get(), candidate.get()}) {
+            MemTablePostProcessInfo post;
+            ASSERT_OK(mem->Add(seq, type, key, value, nullptr, concurrent,
+                               concurrent ? &post : nullptr));
+            if (concurrent) mem->BatchPostProcess(post);
+          }
+          ++seq;
+          ReadOptions read;
+          Arena original_arena, candidate_arena;
+          ScopedArenaIterator original(baseline->NewIterator(read, &original_arena, true));
+          ScopedArenaIterator actual(candidate->NewIterator(read, &candidate_arena, true));
+          for (const auto& probe : probes) {
+            for (SequenceNumber seek_seq : {kMaxSequenceNumber, SequenceNumber{1}}) {
+              InternalKey seek(probe, seek_seq, kValueTypeForSeek);
+              const size_t before = hints;
+              original->Seek(seek.Encode());
+              ASSERT_EQ(hints, before);
+              actual->Seek(seek.Encode());
+              for (unsigned next = 0; next < 3; ++next) {
+                ASSERT_EQ(original->Valid(), actual->Valid());
+                ASSERT_OK(actual->status());
+                if (!original->Valid()) break;
+                ASSERT_EQ(original->key(), actual->key());
+                ASSERT_EQ(original->value(), actual->value());
+                original->Next();
+                actual->Next();
+              }
+              original->SeekForPrev(seek.Encode());
+              actual->SeekForPrev(seek.Encode());
+              ASSERT_EQ(original->Valid(), actual->Valid());
+              if (original->Valid()) {
+                ASSERT_EQ(original->key(), actual->key());
+              }
+              ASSERT_OK(actual->status());
+            }
+          }
+        }
+        ASSERT_EQ(lookahead == 0, hints != 0);
+        // The point hint belongs to table_, never to range_del_table_.
+        ASSERT_OK(candidate->Add(seq, kTypeRangeDeletion, "c", "w", nullptr,
+                                false));
+        Arena arena;
+        auto ranges = candidate->NewRangeTombstoneIterator(
+            ReadOptions(), kMaxSequenceNumber, false /* immutable_memtable */);
+        ASSERT_NE(ranges, nullptr);
+        ranges->SeekToFirst();
+        ASSERT_TRUE(ranges->Valid());
+        ASSERT_EQ(ranges->start_key(), Slice("c"));
+        delete ranges;
       }
     }
   }

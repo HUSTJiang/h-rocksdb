@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "db/dbformat.h"
+#include "db/version_set.h"
 #include "test_util/sync_point.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -33,6 +34,11 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
   const bool cf_cleanup = index_path && ts_size_ == 0 &&
       ((cfh->GetName() == "index" && options.enable_index_cf_acceleration) ||
        (cfh->GetName() == "cudesc" && options.enable_cudesc_cf_acceleration));
+  if (cf_cleanup && iterate_lower_bound_ && !read_options_.tailing) {
+    pending_view_ = db_impl_->CaptureCFReadView(
+        cfh, &arena_, read_options_, &pending_view_cleanup_);
+    return;
+  }
   iter_ = db_impl_->NewInternalIterator(read_options_, &arena_,
                                         kMaxSequenceNumber, cfh, false,
                                         cf_cleanup);
@@ -53,6 +59,21 @@ bool AllVersionsIteratorImplBase::Valid() const {
 }
 
 void AllVersionsIteratorImplBase::SeekToFirst() {
+  if (pending_view_ && !iter_) {
+    auto* db = static_cast_with_check<DBImpl>(gaussdb_->GetRootDB());
+    LookupKey target(*iterate_lower_bound_, kMaxSequenceNumber);
+    // Recheck the current bound and mutable table on every seek. An empty
+    // probe must not cache absence across later writes or bound changes.
+    if (db->CFReadViewIsPastEnd(pending_view_, target, read_options_)) {
+      is_out_of_bound_ = false;
+      ClearBeforeSeek();
+      return;
+    }
+    // Use the exact view captured at construction, even after flush or drop.
+    iter_ = db->NewInternalIterator(
+        read_options_, pending_view_->current->cfd(), pending_view_->Ref(),
+        &arena_, kMaxSequenceNumber, false, nullptr, true);
+  }
   if (!iter_) {
     return;
   }
@@ -91,6 +112,7 @@ Status AllVersionsIteratorImplBase::status() const {
   if (iter_) {
     return iter_->status();
   }
+  if (pending_view_) return Status::OK();
   return Status::Aborted("iterator is null");
 }
 

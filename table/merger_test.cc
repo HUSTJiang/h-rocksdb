@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "memory/arena.h"
 #include "table/merging_iterator.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
@@ -138,6 +139,59 @@ class MergerTest : public testing::Test {
   std::unique_ptr<InternalIterator> single_iterator_;
   std::vector<std::string> all_keys_;
 };
+
+TEST_F(MergerTest, CapacityHintsPreserveLevelSlotsAndBidirectionalIteration) {
+  for (size_t count : {1U, 2U, 4U, 10U}) {
+    for (size_t hint : {1U, 2U, 16U}) {
+      SCOPED_TRACE(count);
+      SCOPED_TRACE(hint);
+      Arena arena;
+      MergeIteratorBuilder builder(&icomp_, &arena);
+      builder.ReserveChildren(hint, hint);
+      std::vector<TruncatedRangeDelIterator**> slots(count, nullptr);
+      std::vector<std::string> keys;
+      for (size_t i = 0; i < count; ++i) {
+        InternalKey key(std::string(1, static_cast<char>('a' + i)), 7,
+                        kTypeValue);
+        keys.push_back(key.Encode().ToString());
+        void* memory = arena.AllocateAligned(sizeof(VectorIterator));
+        auto* child = new (memory) VectorIterator(
+            {keys.back()}, {std::to_string(i)}, &icomp_);
+        builder.AddPointAndTombstoneIterator(child, nullptr, &slots[i]);
+      }
+      auto* merged = builder.Finish();
+      // Finish must publish slots after all reallocations, even when the
+      // allocation hint underestimated the number of children.
+      for (size_t i = 0; i < count; ++i) {
+        ASSERT_NE(slots[i], nullptr);
+        ASSERT_EQ(*slots[i], nullptr);
+        if (i != 0) {
+          ASSERT_NE(slots[i], slots[i - 1]);
+        }
+      }
+      merged->SeekToFirst();
+      for (size_t i = 0; i < count; ++i) {
+        ASSERT_TRUE(merged->Valid());
+        ASSERT_EQ(merged->key(), Slice(keys[i]));
+        ASSERT_EQ(merged->value(), Slice(std::to_string(i)));
+        merged->Next();
+      }
+      ASSERT_FALSE(merged->Valid());
+      merged->SeekToLast();
+      for (size_t i = count; i != 0; --i) {
+        ASSERT_TRUE(merged->Valid());
+        ASSERT_EQ(merged->key(), Slice(keys[i - 1]));
+        merged->Prev();
+      }
+      ASSERT_FALSE(merged->Valid());
+      merged->Seek(keys[count / 2]);
+      ASSERT_TRUE(merged->Valid());
+      ASSERT_EQ(merged->key(), Slice(keys[count / 2]));
+      ASSERT_OK(merged->status());
+      merged->~InternalIterator();
+    }
+  }
+}
 
 TEST_F(MergerTest, SeekToRandomNextTest) {
   Generate(1000, 50, 50);

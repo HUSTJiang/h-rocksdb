@@ -67,6 +67,10 @@ class AllVersionsIteratorImplBase : public AllVersionsIterator {
   const Slice* iterate_lower_bound_{nullptr};
   const Slice* iterate_upper_bound_{nullptr};
   Arena arena_;
+  // Release the captured view before its arena and owned ReadOptions. Never
+  // retain the caller's ReadOptions, including during deferred materialization.
+  Cleanable pending_view_cleanup_;
+  SuperVersion* pending_view_ = nullptr;
   VersionEntry entry_;
   Status status_;
   bool is_out_of_bound_ = false;

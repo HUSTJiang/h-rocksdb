@@ -86,6 +86,11 @@ class SkipListRep : public MemTableRep {
     return skip_list_.Contains(key);
   }
 
+  bool SupportsAppendSeekHint() const override { return lookahead_ == 0; }
+  bool IsAfterInsertHint(const char* target, const char* hint) const override {
+    return lookahead_ == 0 && skip_list_.IsAfterInsertHint(target, hint);
+  }
+
   size_t ApproximateMemoryUsage() override {
     // All memory is allocated through allocator; nothing to report here
     return 0;
@@ -208,6 +213,13 @@ class SkipListRep : public MemTableRep {
       } else {
         iter_.Seek(EncodeKey(&tmp_, user_key));
       }
+    }
+
+    void SeekWithInsertHint(const Slice& key, const char* memtable_key,
+                            const char* inserted_entry) override {
+      iter_.SeekWithInsertHint(
+          memtable_key != nullptr ? memtable_key : EncodeKey(&tmp_, key),
+          inserted_entry);
     }
 
     // Retreat to the last entry with a key <= target

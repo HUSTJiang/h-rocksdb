@@ -203,6 +203,11 @@ class FilePrefetchBuffer {
   Status PrefetchAsync(const IOOptions& opts, RandomAccessFileReader* reader,
                        uint64_t offset, size_t n, Slice* result);
 
+  // A one-shot two-source seek owns its fallback policy. Other readers keep
+  // the native synchronous retry after an async submission failure.
+  void SetPreserveAsyncErrors(bool value) { preserve_async_errors_ = value; }
+  bool PreserveAsyncErrors() const { return preserve_async_errors_; }
+
   // Tries returning the data for a file read from this buffer if that data is
   // in the buffer.
   // It handles tracking the minimum read offset if track_min_offset = true.
@@ -280,6 +285,7 @@ class FilePrefetchBuffer {
   void PrefetchAsyncCallback(const FSReadRequest& req, void* cb_arg);
 
  private:
+  bool preserve_async_errors_ = false;
   // Calculates roundoff offset and length to be prefetched based on alignment
   // and data present in buffer_. It also allocates new buffer or refit tail if
   // required.

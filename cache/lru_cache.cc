@@ -742,6 +742,22 @@ std::shared_ptr<Cache> NewLRUCache(
     std::shared_ptr<MemoryAllocator> memory_allocator, bool use_adaptive_mutex,
     CacheMetadataChargePolicy metadata_charge_policy,
     double low_pri_pool_ratio) {
+  // GaussDB access creates its shared block cache with NewLRUCache(capacity, 8).
+  // Keep its capacity, sharding, and shared ownership while selecting HCC.
+  // LRUCacheOptions and the secondary-cache overload retain explicit LRU
+  // semantics, including support for arbitrary keys in row and table caches.
+  if (capacity > 0 && num_shard_bits == 8 && !strict_capacity_limit &&
+      high_pri_pool_ratio == 0.5 && low_pri_pool_ratio == 0.0 &&
+      memory_allocator == nullptr &&
+      use_adaptive_mutex == kDefaultToAdaptiveMutex &&
+      metadata_charge_policy == kDefaultCacheMetadataChargePolicy) {
+    // The supplied access configuration uses 4 KiB data blocks for all CFs.
+    return HyperClockCacheOptions(capacity, 4096, num_shard_bits,
+                                  strict_capacity_limit,
+                                  std::move(memory_allocator),
+                                  metadata_charge_policy)
+        .MakeSharedCache();
+  }
   return NewLRUCache(capacity, num_shard_bits, strict_capacity_limit,
                      high_pri_pool_ratio, memory_allocator, use_adaptive_mutex,
                      metadata_charge_policy, nullptr, low_pri_pool_ratio);

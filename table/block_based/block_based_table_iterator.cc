@@ -447,10 +447,19 @@ void BlockBasedTableIterator::AsyncInitDataBlock(bool is_first_pass) {
       // In case of async_io with Implicit readahead, block_prefetcher_ will
       // always the create the prefetch buffer by setting no_sequential_checking
       // = true.
-      block_prefetcher_.PrefetchIfNeeded(
-          rep, data_block_handle, read_options_.readahead_size,
-          is_for_compaction, /*no_sequential_checking=*/read_options_.async_io,
-          read_options_);
+      if (internal_async_seek_) {
+        // Fetch only the required block. Speculative read-ahead would be
+        // discarded when the one-shot seek restores synchronous iteration.
+        block_prefetcher_.PrepareInternalAsyncSeek(rep);
+      } else {
+        block_prefetcher_.PrefetchIfNeeded(
+            rep, data_block_handle, read_options_.readahead_size,
+            is_for_compaction,
+            /*no_sequential_checking=*/read_options_.async_io, read_options_);
+      }
+
+      if (auto* buffer = block_prefetcher_.prefetch_buffer())
+        buffer->SetPreserveAsyncErrors(internal_async_seek_);
 
       Status s;
       table_->NewDataBlockIterator<DataBlockIter>(

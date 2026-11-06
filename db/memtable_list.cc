@@ -220,9 +220,11 @@ void MemTableListVersion::AddIterators(
 
 void MemTableListVersion::AddIterators(const ReadOptions& options,
                                        MergeIteratorBuilder* merge_iter_builder,
-                                       bool add_range_tombstone_iter) {
+                                       bool add_range_tombstone_iter,
+                                       bool append_seek_hint) {
   for (auto& m : memlist_) {
-    auto mem_iter = m->NewIterator(options, merge_iter_builder->GetArena());
+    auto mem_iter = m->NewIterator(options, merge_iter_builder->GetArena(),
+                                   append_seek_hint);
     if (!add_range_tombstone_iter || options.ignore_range_deletions) {
       merge_iter_builder->AddIterator(mem_iter);
     } else {

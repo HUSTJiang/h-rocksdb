@@ -256,20 +256,6 @@ Status ValidateOptionsByTable(
     if (cf.name == "index" || cf.name == "cudesc" || cf.name == "delta") {
       const bool index = cf.name == "index";
       const bool delta = cf.name == "delta";
-      const size_t cache_size =
-          index ? db_opts.index_cf_block_cache_size
-                : (delta ? db_opts.delta_cf_block_cache_size
-                         : db_opts.cudesc_cf_block_cache_size);
-      const auto cache_type =
-          index ? db_opts.index_cf_block_cache_type
-                : (delta ? db_opts.delta_cf_block_cache_type
-                         : db_opts.cudesc_cf_block_cache_type);
-      if (cache_size != 0 &&
-          cache_type != DBOptions::IndexCFBlockCacheType::kHyperClock &&
-          cache_type != DBOptions::IndexCFBlockCacheType::kLRU) {
-        return Status::InvalidArgument("invalid " + cf.name +
-                                       " CF block cache configuration");
-      }
       const auto* configured =
           options.table_factory->GetOptions<BlockBasedTableOptions>();
       if (configured) {
@@ -278,10 +264,6 @@ Status ValidateOptionsByTable(
             index ? db_opts.index_cf_cache_index_and_filter_blocks
                   : (delta ? db_opts.delta_cf_cache_index_and_filter_blocks
                            : db_opts.cudesc_cf_cache_index_and_filter_blocks);
-        if (cache_size != 0) {
-          forced.no_block_cache = false;
-          forced.block_cache = NewLRUCache(8U << 20);
-        }
         options.table_factory.reset(NewBlockBasedTableFactory(forced));
       }
     }

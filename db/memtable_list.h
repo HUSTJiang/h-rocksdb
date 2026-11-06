@@ -45,6 +45,11 @@ class MemTableListVersion {
   // The list belongs to this referenced version; no additional synchronization
   // or tracking is needed when sizing an iterator's child array.
   size_t NumMemtables() const { return memlist_.size(); }
+  bool IsAfterLastKey(const LookupKey& key) const {
+    for (auto* mem : memlist_)
+      if (!mem->IsAfterLastKey(key)) return false;
+    return true;
+  }
   explicit MemTableListVersion(size_t* parent_memtable_list_memory_usage,
                                const MemTableListVersion& old);
   explicit MemTableListVersion(size_t* parent_memtable_list_memory_usage,
@@ -120,7 +125,8 @@ class MemTableListVersion {
 
   void AddIterators(const ReadOptions& options,
                     MergeIteratorBuilder* merge_iter_builder,
-                    bool add_range_tombstone_iter);
+                    bool add_range_tombstone_iter,
+                    bool append_seek_hint = false);
 
   uint64_t GetTotalNumEntries() const;
 

@@ -60,7 +60,6 @@ Options NativePointOptions(
   Options options;
   options.create_if_missing = true;
   options.comparator = comparator;
-  options.index_cf_block_cache_size = 16U << 20;
   options.write_buffer_size = 64U << 10;
   options.target_file_size_base = 64U << 10;
   options.compression = kNoCompression;
@@ -101,6 +100,50 @@ std::string CudescBytewiseTestKey(uint32_t column, uint32_t cu) {
   return key;
 }
 }  // namespace
+
+TEST_F(DBBasicTest, IndexCudescOrdinaryIteratorArenaCleanup) {
+  size_t arena_cleanups = 0;
+  NativePointSyncGuard guard;
+  SyncPoint::GetInstance()->SetCallBack(
+      "IndexIterator::ArenaOwnedCleanup", [&](void*) { ++arena_cleanups; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  for (bool accelerated : {false, true}) {
+    auto options = NativePointOptions();
+    options.enable_index_cf_acceleration = accelerated;
+    options.enable_cudesc_cf_acceleration = accelerated;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"index", "cudesc", "other"}, options);
+    for (unsigned which : {1U, 2U, 3U}) {
+      SCOPED_TRACE(which);
+      ASSERT_OK(Put(which, "key", "old"));
+      ASSERT_OK(Flush(which));
+      const Snapshot* snapshot = db_->GetSnapshot();
+      ReadOptions ro;
+      ro.snapshot = snapshot;
+      const auto before = arena_cleanups;
+      std::unique_ptr<Iterator> old(db_->NewIterator(ro, handles_[which]));
+      ASSERT_EQ(before + unsigned(accelerated && which != 3), arena_cleanups);
+      ASSERT_OK(Put(which, "key", "new"));
+      ASSERT_OK(Flush(which));
+      ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[which],
+                                 nullptr, nullptr));
+      old->Seek("key");
+      ASSERT_TRUE(old->Valid());
+      ASSERT_EQ("old", old->value().ToString());
+      old->Prev();
+      ASSERT_FALSE(old->Valid());
+      old->SeekToFirst();
+      ASSERT_TRUE(old->Valid());
+      ASSERT_OK(db_->DropColumnFamily(handles_[which]));
+      old->Seek("key");
+      ASSERT_TRUE(old->Valid());
+      ASSERT_EQ("old", old->value().ToString());
+      ASSERT_OK(old->status());
+      old.reset();
+      db_->ReleaseSnapshot(snapshot);
+    }
+  }
+}
 
 TEST_F(DBBasicTest, IndexIteratorLevelGapReseekAndRangeTombstoneBounds) {
   for (const std::string name : {"index", "cudesc"}) {
@@ -181,10 +224,6 @@ TEST_F(DBBasicTest, DeltaAccelerationAndMemtableSelection) {
   DBOptions defaults;
   ASSERT_TRUE(defaults.enable_delta_cf_acceleration);
   ASSERT_TRUE(defaults.delta_cf_use_cu_memtable);
-  ASSERT_EQ(size_t{1} << 30, defaults.delta_cf_block_cache_size);
-  ASSERT_EQ(DBOptions::IndexCFBlockCacheType::kHyperClock,
-            defaults.delta_cf_block_cache_type);
-  ASSERT_EQ(size_t{1} << 30, defaults.cudesc_cf_block_cache_size);
   for (bool enabled : {false, true}) {
     for (bool cu_memtable : {false, true}) {
       SCOPED_TRACE(enabled);
@@ -375,6 +414,14 @@ TEST_F(DBBasicTest, IndexCudescAllVersionsDifferential) {
 
 TEST_F(DBBasicTest, IndexCudescBoundedReadViewAndReseek) {
   for (bool accelerated : {false, true}) {
+    std::atomic<unsigned> empty_proofs{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "IndexIterator::CapturedViewPastEnd", [&](void*) { ++empty_proofs; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    auto reset_sync = MakeScopeGuard([&] {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    });
     auto options = NativePointOptions(BytewiseComparator());
     options.enable_index_cf_acceleration = accelerated;
     options.enable_cudesc_cf_acceleration = accelerated;
@@ -440,6 +487,7 @@ TEST_F(DBBasicTest, IndexCudescBoundedReadViewAndReseek) {
             static_cast<GaussdbTxnDB*>(db), cf[which], &ro);
         compare(actual.get(), &reference);
         ASSERT_FALSE(actual->Valid());
+        ASSERT_EQ(accelerated, empty_proofs.load() != 0);
         // Bounds refer to mutable Slice objects, not constructor-time keys.
         low_string = "a";
         low = Slice(low_string);
@@ -494,6 +542,37 @@ TEST_F(DBBasicTest, IndexCudescBoundedReadViewAndReseek) {
         ASSERT_EQ(actual->Entry().key, Slice("y"));
       }
       low_string = "zz";
+      low = Slice(low_string);
+      {
+        auto actual = probe();
+        AllVersionsIteratorForDelta reference(
+            static_cast<GaussdbTxnDB*>(db), cf[which], &ro);
+        // Deferring construction must still see writes into the captured
+        // mutable table that precede the first seek.
+        put("zz");
+        compare(actual.get(), &reference);
+        ASSERT_TRUE(actual->Valid());
+        ASSERT_EQ(actual->Entry().key, Slice("zz"));
+      }
+      low_string = "zzz";
+      low = Slice(low_string);
+      {
+        auto actual = probe();
+        AllVersionsIteratorForDelta reference(
+            static_cast<GaussdbTxnDB*>(db), cf[which], &ro);
+        // Before the first seek, flush rotates the mutable table. Both
+        // iterators must retain the old view rather than admit the new row.
+        ASSERT_OK(db->Flush(FlushOptions(), cf[which]));
+        put("zzz");
+        compare(actual.get(), &reference);
+        ASSERT_FALSE(actual->Valid());
+        auto fresh = probe();
+        fresh->SeekToFirst();
+        ASSERT_TRUE(fresh->Valid());
+        ASSERT_EQ(fresh->Entry().key, Slice("zzz"));
+        ASSERT_OK(fresh->status());
+      }
+      low_string = "zzzz";
       low = Slice(low_string);
       auto dropped_view = probe();
       ASSERT_OK(db->DropColumnFamily(cf[which]));
@@ -914,77 +993,133 @@ TEST_F(DBBasicTest, DeltaIndexOrderedBatchDifferential) {
   compare(&aliases);
 }
 
-TEST_F(DBBasicTest, NativePointIndependentCachePolicy) {
-  for (bool enabled : {false, true})
-    for (bool cached : {false, true}) {
-      auto options = NativePointOptions();
-      options.enable_index_cf_acceleration = enabled;
-      options.index_cf_cache_index_and_filter_blocks = cached;
-      options.index_cf_block_cache_type =
-          cached ? DBOptions::IndexCFBlockCacheType::kLRU
-                 : DBOptions::IndexCFBlockCacheType::kHyperClock;
-      BlockBasedTableOptions configured;
-      configured.block_size = 4096;
-      configured.metadata_block_size = 16384;
-      options.table_factory.reset(NewBlockBasedTableFactory(configured));
-      options.env = env_;
-      DestroyAndReopen(options);
-      CreateAndReopenWithCF({"index", "cudesc", "Delta"}, options);
-      for (int cf : {0, 1, 2, 3}) {
-        const auto* table =
-            db_->GetOptions(handles_[cf])
-                .table_factory->GetOptions<BlockBasedTableOptions>();
-        ASSERT_NE(nullptr, table);
-        ASSERT_EQ((cf == 1 && enabled) || cf == 2,
-                  table->enable_point_block_index);
-        if (cf == 1) {
-          ASSERT_EQ(cached, table->cache_index_and_filter_blocks);
-          ASSERT_EQ(options.index_cf_block_cache_size,
-                    table->block_cache->GetCapacity());
-          ASSERT_EQ(cached ? "LRUCache" : "HyperClockCache",
-                    std::string(table->block_cache->Name()));
-          if (!cached) {
-            HyperClockCacheOptions expected_cache(
-                options.index_cf_block_cache_size, configured.block_size, -1,
-                false);
-            ASSERT_EQ(expected_cache.MakeSharedCache()->GetTableAddressCount(),
-                      table->block_cache->GetTableAddressCount());
+TEST_F(DBBasicTest, GaussdbGlobalBlockCacheAcrossBuckets) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.create_missing_column_families = true;
+  // Reproduce access's factory call, without changing access or its budget.
+  auto global_cache = NewLRUCache(64U << 20, 8);
+  ASSERT_STREQ("HyperClockCache", global_cache->Name());
+  BlockBasedTableOptions configured;
+  configured.block_cache = global_cache;
+  options.table_factory.reset(NewBlockBasedTableFactory(configured));
+  const std::vector<std::string> names = {"default", "index", "delta", "cudesc"};
+  const std::vector<std::string> paths = {dbname_ + "-bucket0",
+                                        dbname_ + "-bucket1"};
+  {
+    std::vector<std::unique_ptr<DB>> buckets(2);
+    std::vector<std::vector<ColumnFamilyHandle*>> handles(2);
+    auto cleanup = MakeScopeGuard([&] {
+      for (auto& group : handles) {
+        for (auto* handle : group) delete handle;
+      }
+      for (auto& bucket : buckets) bucket.reset();
+    });
+    std::vector<ColumnFamilyDescriptor> descriptors;
+    for (const auto& name : names) {
+      descriptors.emplace_back(name, ColumnFamilyOptions(options));
+    }
+    std::string key(28, '\0');
+    key[3] = 1;
+    key[7] = 2;
+    key[15] = 3;
+    key[27] = 1;
+    for (size_t b = 0; b < buckets.size(); ++b) {
+      ASSERT_OK(DestroyDB(paths[b], options));
+      DB* raw = nullptr;
+      ASSERT_OK(DB::Open(DBOptions(options), paths[b], descriptors,
+                         &handles[b], &raw));
+      buckets[b].reset(raw);
+      for (size_t cf = 1; cf < names.size(); ++cf) {
+        const auto value = std::to_string(b) + ":" + names[cf];
+        ASSERT_OK(raw->Put(WriteOptions(), handles[b][cf], key, value));
+        ASSERT_OK(raw->Flush(FlushOptions(), handles[b][cf]));
+      }
+    }
+    for (size_t capacity : {32U << 20, 128U << 20}) {
+      global_cache->SetCapacity(capacity);
+      for (size_t b = 0; b < buckets.size(); ++b) {
+        for (size_t cf = 0; cf < names.size(); ++cf) {
+          const auto* table =
+              buckets[b]->GetOptions(handles[b][cf])
+                  .table_factory->GetOptions<BlockBasedTableOptions>();
+          ASSERT_EQ(global_cache, table->block_cache);
+          ASSERT_EQ(capacity, table->block_cache->GetCapacity());
+          if (cf != 0) {
+            std::string value;
+            ASSERT_OK(buckets[b]->Get(ReadOptions(), handles[b][cf], key,
+                                      &value));
+            ASSERT_EQ(std::to_string(b) + ":" + names[cf], value);
           }
-        } else if (cf == 2) {
-          ASSERT_EQ(options.cudesc_cf_block_cache_size,
-                    table->block_cache->GetCapacity());
-          ASSERT_EQ(options.cudesc_cf_cache_index_and_filter_blocks,
-                    table->cache_index_and_filter_blocks);
-          ASSERT_EQ(options.cudesc_cf_block_cache_type ==
-                            DBOptions::IndexCFBlockCacheType::kLRU
-                        ? "LRUCache"
-                        : "HyperClockCache",
-                    std::string(table->block_cache->Name()));
-        } else {
-          ASSERT_FALSE(table->cache_index_and_filter_blocks);
-          ASSERT_EQ(options.table_factory.get(),
-                    db_->GetOptions(handles_[cf]).table_factory.get());
         }
       }
-      Destroy(options);
     }
+  }
+  for (const auto& path : paths) {
+    ASSERT_OK(DestroyDB(path, options));
+  }
+}
+
+TEST_F(DBBasicTest, NativePointSharedCachePolicy) {
+  for (bool enabled : {false, true}) {
+    for (bool cached : {false, true}) {
+      for (bool no_cache : {false, true}) {
+        auto options = NativePointOptions();
+        options.env = env_;
+        options.enable_index_cf_acceleration = enabled;
+        options.enable_delta_cf_acceleration = enabled;
+        options.enable_cudesc_cf_acceleration = enabled;
+        options.index_cf_cache_index_and_filter_blocks = cached;
+        options.delta_cf_cache_index_and_filter_blocks = cached;
+        options.cudesc_cf_cache_index_and_filter_blocks = cached;
+        BlockBasedTableOptions configured;
+        configured.block_cache = no_cache ? nullptr : NewLRUCache(3U << 20);
+        configured.no_block_cache = no_cache;
+        // Caching metadata requires a block cache.
+        if (no_cache && cached) continue;
+        configured.cache_index_and_filter_blocks = cached;
+        options.table_factory.reset(NewBlockBasedTableFactory(configured));
+        DestroyAndReopen(options);
+        CreateAndReopenWithCF({"index", "delta", "cudesc"}, options);
+        for (int reopen = 0; reopen < 2; ++reopen) {
+          for (int cf : {0, 1, 2, 3}) {
+            const auto* table = db_->GetOptions(handles_[cf]).table_factory
+                                    ->GetOptions<BlockBasedTableOptions>();
+            ASSERT_NE(nullptr, table);
+            ASSERT_EQ(configured.block_cache, table->block_cache);
+            ASSERT_EQ(no_cache, table->no_block_cache);
+            ASSERT_EQ(cached, table->cache_index_and_filter_blocks);
+            ASSERT_EQ(cf != 0 && enabled, table->enable_point_block_index);
+            if (!no_cache) {
+              ASSERT_EQ((reopen == 0 ? 3U : 5U) << 20,
+                        table->block_cache->GetCapacity());
+            }
+          }
+          if (reopen == 0) {
+            if (!no_cache) configured.block_cache->SetCapacity(5U << 20);
+            ReopenWithColumnFamilies({"default", "index", "delta", "cudesc"},
+                                     options);
+          }
+        }
+        Destroy(options);
+      }
+    }
+  }
 }
 
 TEST_F(DBBasicTest, CudescAndIndexIndependentCacheAndAcceleration) {
   for (bool enabled : {false, true}) {
     for (bool cached : {false, true}) {
-      for (bool override_cache : {false, true}) {
+      for (bool hyperclock : {false, true}) {
         auto options = NativePointOptions();
         options.env = env_;
         options.enable_cudesc_cf_acceleration = enabled;
-        options.index_cf_block_cache_size = 0;
-        options.cudesc_cf_block_cache_size = override_cache ? 2U << 20 : 0;
-        options.cudesc_cf_block_cache_type = cached
-            ? DBOptions::IndexCFBlockCacheType::kLRU
-            : DBOptions::IndexCFBlockCacheType::kHyperClock;
         options.cudesc_cf_cache_index_and_filter_blocks = cached;
         BlockBasedTableOptions configured;
-        configured.block_cache = NewLRUCache(3U << 20);
+        configured.block_cache = hyperclock
+            ? HyperClockCacheOptions(3U << 20, configured.block_size, -1, false)
+                  .MakeSharedCache()
+            : NewLRUCache(3U << 20);
         options.table_factory.reset(NewBlockBasedTableFactory(configured));
         DestroyAndReopen(options);
         CreateAndReopenWithCF({"index", "cudesc"}, options);
@@ -996,14 +1131,7 @@ TEST_F(DBBasicTest, CudescAndIndexIndependentCacheAndAcceleration) {
           ASSERT_EQ(configured.block_cache, index->block_cache);
           ASSERT_EQ(enabled, cudesc->enable_point_block_index);
           ASSERT_EQ(cached, cudesc->cache_index_and_filter_blocks);
-          if (override_cache) {
-            ASSERT_EQ(2U << 20, cudesc->block_cache->GetCapacity());
-            ASSERT_STREQ(cached ? "LRUCache" : "HyperClockCache",
-                         cudesc->block_cache->Name());
-            ASSERT_NE(configured.block_cache, cudesc->block_cache);
-          } else {
-            ASSERT_EQ(configured.block_cache, cudesc->block_cache);
-          }
+          ASSERT_EQ(configured.block_cache, cudesc->block_cache);
           for (unsigned i = 0; i < 32; ++i) {
             ASSERT_OK(Put(2, CudescBytewiseTestKey(1, i), "value"));
           }
@@ -2569,6 +2697,68 @@ TEST(NativePointIndexTest, CustomComparatorDescendingRawPrefixDirectory) {
   }
 }
 
+TEST(NativePointIndexTest, CompositeLateVaryingSuffixAvoidsNativeFallback) {
+  test::NativeKVPackComparator comparator(false);
+  std::vector<std::string> keys;
+  BlockBuilder builder(1, true, false);
+  for (uint32_t i = 0; i < 4096; ++i) {
+    std::string tail(16, 'x');
+    for (int shift = 24; shift >= 0; shift -= 8)
+      tail.push_back(static_cast<char>(i >> shift));
+    keys.push_back(test::NativeKVPackComparator::Pack(
+        1, test::KVPackPointComparator::kAll, 42, false, false, tail));
+    IndexValue value(BlockHandle(100 + i * 85, 80), Slice());
+    std::string encoded;
+    value.EncodeTo(&encoded, false, nullptr);
+    builder.Add(keys.back(), encoded);
+  }
+  const Slice bytes = builder.Finish();
+  auto allocation = std::make_unique<char[]>(bytes.size());
+  memcpy(allocation.get(), bytes.data(), bytes.size());
+  Block_kIndex block(BlockContents(std::move(allocation), bytes.size()));
+  block.BuildComparatorPointIndexOnce(&comparator, false, true, false, true);
+  ASSERT_NE(nullptr, block.comparator_point_index());
+  NativePointSyncGuard guard;
+  unsigned hits = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "Block_kIndex::GetPointBlock", [&](void*) { ++hits; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  for (uint32_t i = 0; i < keys.size(); ++i) {
+    IndexValue value;
+    uint32_t ordinal = 0;
+    const InternalKey target(keys[i], 100, kValueTypeForSeek);
+    ASSERT_TRUE(block.GetPointBlock(target.Encode(), &comparator, false,
+                                   &value, &ordinal));
+    ASSERT_EQ(i, ordinal);
+    ASSERT_EQ(BlockHandle(100 + i * 85, 80), value.handle);
+  }
+  ASSERT_EQ(keys.size(), hits);
+  // Bounds outside the measured common prefix must still use full native
+  // comparison. A candidate may be rejected, but never falsely certified.
+  for (uint64_t domain : {0, 1, 2}) {
+    for (uint64_t number : {41, 42, 43}) {
+      for (const auto& tail : {std::string(), std::string(20, 'w'),
+                               std::string(20, 'y')}) {
+        const auto user = test::NativeKVPackComparator::Pack(
+            domain, test::KVPackPointComparator::kAll, number, false, false,
+            tail);
+        const auto expected = std::lower_bound(
+            keys.begin(), keys.end(), user, [&](const auto& a, const auto& b) {
+              return comparator.Compare(a, b) < 0;
+            });
+        IndexValue value;
+        uint32_t ordinal = 0;
+        const InternalKey target(user, 100, kValueTypeForSeek);
+        if (block.GetPointBlock(target.Encode(), &comparator, false, &value,
+                                &ordinal)) {
+          ASSERT_NE(keys.end(), expected);
+          ASSERT_EQ(static_cast<size_t>(expected - keys.begin()), ordinal);
+        }
+      }
+    }
+  }
+}
+
 TEST(NativePointIndexTest, CustomComparatorDirectoryMatchesNativeSeek) {
   test::NativeKVPackComparator comparator;
   for (bool delta_values : {false, true}) {
@@ -2712,9 +2902,6 @@ TEST_F(DBBasicTest, NativePoint64DomainsBloomRangeCompactionAndRecovery) {
     options.write_buffer_size = 16U << 20;
     options.target_file_size_base = 16U << 20;
     options.index_cf_cache_index_and_filter_blocks = cached;
-    options.index_cf_block_cache_type =
-        cached ? DBOptions::IndexCFBlockCacheType::kLRU
-               : DBOptions::IndexCFBlockCacheType::kHyperClock;
     options.prefix_extractor.reset(NewNoopTransform());
     BlockBasedTableOptions table;
     table.block_size = 128;
@@ -2881,7 +3068,12 @@ TEST_F(DBBasicTest, NativePointCustomComparatorOldFilesCacheRangeAndRecovery) {
     for (unsigned i = 0; i < 1000; ++i) {
       ASSERT_EQ(std::to_string(i), Get(1, key(i)));
     }
-    ASSERT_GT(hits.load(), 900U);
+    // Shared cached metadata can retain index blocks loaded before acceleration
+    // was enabled. Their native lookup remains valid; only reader-owned indexes
+    // are necessarily rebuilt with the point accelerator on reopen.
+    if (!cached) {
+      ASSERT_GT(hits.load(), 900U);
+    }
     for (unsigned i = 0; i < 1000; i += 7) {
       ASSERT_EQ(std::to_string(i), Get(1, key(i, true)));
     }

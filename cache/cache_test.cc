@@ -84,6 +84,63 @@ const Cache::CacheItemHelper kEraseOnDeleteHelper2{
     }};
 }  // anonymous namespace
 
+TEST(CacheFactoryTest, GaussdbGlobalBlockCacheRequest) {
+  auto cache = NewLRUCache(64U << 20, 8);
+  ASSERT_STREQ("HyperClockCache", cache->Name());
+  ASSERT_EQ(64U << 20, cache->GetCapacity());
+  ASSERT_EQ(8, dynamic_cast<ShardedCacheBase*>(cache.get())->GetNumShardBits());
+  ASSERT_FALSE(cache->HasStrictCapacityLimit());
+  auto shared = cache;
+  const auto key = EncodeKey16Bytes(123);
+  Cache::Handle* handle = nullptr;
+  ASSERT_OK(cache->Insert(key, EncodeValue(456), &kDumbHelper, 4096, &handle));
+  ASSERT_NE(nullptr, handle);
+  ASSERT_EQ(456, DecodeValue(cache->Value(handle)));
+  cache->Release(handle);
+  for (size_t capacity : {32U << 20, 128U << 20}) {
+    cache->SetCapacity(capacity);
+    ASSERT_EQ(capacity, shared->GetCapacity());
+    ASSERT_EQ(cache.get(), shared.get());
+    handle = shared->Lookup(key);
+    ASSERT_NE(nullptr, handle);
+    ASSERT_EQ(456, DecodeValue(shared->Value(handle)));
+    shared->Release(handle);
+  }
+}
+
+TEST(CacheFactoryTest, NonGlobalRequestsRemainLRU) {
+  const size_t capacity = 8U << 20;
+  std::vector<std::shared_ptr<Cache>> caches = {
+      NewLRUCache(capacity),
+      NewLRUCache(capacity, 6),
+      NewLRUCache(capacity, 8, true),
+      NewLRUCache(capacity, 8, false, 0.25),
+      NewLRUCache(capacity, 8, false, 0.5, nullptr,
+                  !kDefaultToAdaptiveMutex),
+      NewLRUCache(capacity, 8, false, 0.5, nullptr,
+                  kDefaultToAdaptiveMutex, kDontChargeCacheMetadata),
+      NewLRUCache(capacity, 8, false, 0.5, nullptr,
+                  kDefaultToAdaptiveMutex, kDefaultCacheMetadataChargePolicy,
+                  0.25)};
+  LRUCacheOptions explicit_lru;
+  explicit_lru.capacity = capacity;
+  explicit_lru.num_shard_bits = 8;
+  caches.push_back(NewLRUCache(explicit_lru));
+  ASSERT_STREQ("LRUCache", NewLRUCache(0, 8)->Name());
+  for (const auto& cache : caches) {
+    ASSERT_NE(nullptr, cache);
+    ASSERT_STREQ("LRUCache", cache->Name());
+    ASSERT_EQ(capacity, cache->GetCapacity());
+    // Table/row caches use keys that HyperClock cannot represent.
+    Cache::Handle* handle = nullptr;
+    ASSERT_OK(cache->Insert("generic-key", EncodeValue(123), &kDumbHelper,
+                            1, &handle));
+    ASSERT_NE(nullptr, handle);
+    ASSERT_EQ(123, DecodeValue(cache->Value(handle)));
+    cache->Release(handle);
+  }
+}
+
 class CacheTest : public testing::Test,
                   public secondary_cache_test_util::WithCacheTypeParam {
  public:

@@ -9,6 +9,12 @@ namespace ROCKSDB_NAMESPACE {
 // Selected for the "delta" CF by DBOptions::enable_delta_cf_acceleration and
 // DBOptions::delta_cf_use_cu_memtable. Requires the bytewise comparator.
 // The ordinary MemTable entry, protection, sequence and publication are intact.
+// Foreground iteration uses a separate ordered reference index. That index
+// owns its memory outside the memtable Arena/write-buffer/WBM budget and is
+// compacted per CU by the writer. Retired nodes are reclaimed on subsequent
+// writer maintenance when no reader protects them. Put values are not copied;
+// native Delete encodings remain pinned until rep destruction. Process memory
+// still grows with record count even with compressed payload/deletion spans.
 class DeltaCuMemTableFactory : public MemTableRepFactory {
  public:
   static const char* kClassName() { return "DeltaCuMemTableFactory"; }

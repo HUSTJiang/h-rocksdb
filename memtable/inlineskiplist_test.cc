@@ -10,6 +10,7 @@
 #include "memtable/inlineskiplist.h"
 
 #include <set>
+#include <thread>
 #include <unordered_set>
 
 #include "memory/concurrent_arena.h"
@@ -102,6 +103,81 @@ class InlineSkipTest : public testing::Test {
  private:
   std::set<Key> keys_;
 };
+
+TEST_F(InlineSkipTest, InsertHintSeekMatchesHeadSearchForArbitraryOrder) {
+  Arena arena;
+  TestComparator cmp;
+  TestInlineSkipList list(cmp, &arena);
+  std::vector<const char*> hints{nullptr};
+  Random random(1789);
+  std::set<Key> inserted;
+  for (unsigned i = 0; i < 120; ++i) {
+    const Key key = random.Uniform(180);
+    if (!inserted.insert(key).second) continue;
+    char* entry = list.AllocateKey(sizeof(Key));
+    memcpy(entry, &key, sizeof(Key));
+    ASSERT_TRUE(list.Insert(entry));
+    hints.push_back(entry);
+    for (Key target = 0; target < 200; ++target) {
+      for (const char* hint : {hints.front(), hints.back(),
+                               hints[random.Uniform(hints.size())]}) {
+        TestInlineSkipList::Iterator normal(&list), actual(&list);
+        normal.Seek(Encode(&target));
+        actual.SeekWithInsertHint(Encode(&target), hint);
+        ASSERT_EQ(normal.Valid(), actual.Valid());
+        if (normal.Valid()) {
+          ASSERT_EQ(Decode(normal.key()), Decode(actual.key()));
+          actual.Next();
+          normal.Next();
+          ASSERT_EQ(normal.Valid(), actual.Valid());
+          if (normal.Valid()) {
+            ASSERT_EQ(Decode(normal.key()), Decode(actual.key()));
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(InlineSkipTest, ConcurrentInsertHintCannotHidePublishedKey) {
+  Arena arena;
+  TestComparator cmp;
+  TestInlineSkipList list(cmp, &arena);
+  Key initial = 0;
+  char* first = list.AllocateKey(sizeof(Key));
+  memcpy(first, &initial, sizeof(Key));
+  ASSERT_TRUE(list.Insert(first));
+  std::atomic<const char*> hint{first};
+  std::atomic<Key> published{0};
+  std::atomic<bool> start{false}, finished{false};
+  std::thread writer([&] {
+    while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+    // Alternating high/low keys prevents the last insertion from being a
+    // maximum. The hint is deliberately sampled independently of the key.
+    for (Key i = 1; i <= 20000; ++i) {
+      const Key key = i % 2 ? 40001 - i : i;
+      char* entry = list.AllocateKey(sizeof(Key));
+      memcpy(entry, &key, sizeof(Key));
+      EXPECT_TRUE(list.InsertConcurrently(entry));
+      hint.store(entry, std::memory_order_release);
+      published.store(key, std::memory_order_release);
+    }
+    finished.store(true, std::memory_order_release);
+  });
+  start.store(true, std::memory_order_release);
+  size_t reads = 0;
+  do {
+    const Key key = published.load(std::memory_order_acquire);
+    TestInlineSkipList::Iterator actual(&list);
+    actual.SeekWithInsertHint(Encode(&key), hint.load(std::memory_order_acquire));
+    EXPECT_TRUE(actual.Valid());
+    if (!actual.Valid()) break;
+    EXPECT_EQ(Decode(actual.key()), key);
+    ++reads;
+  } while (!finished.load(std::memory_order_acquire) || reads < 20000);
+  writer.join();
+  EXPECT_GE(reads, 20000U);
+}
 
 TEST_F(InlineSkipTest, Empty) {
   Arena arena;

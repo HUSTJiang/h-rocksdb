@@ -131,7 +131,6 @@ class Simulation {
     options.write_wal_to_xlog = options.write_manifest_to_xlog = false;
     options.txndb_keep_min_log_policy =
         TxnDBKeepMinLogPolicy::kKeepEarliestWalLog;
-    options.index_cf_block_cache_size = 1U << 20;
     options.compression = kNoCompression;
     options.disable_auto_compactions = true;
     options.write_buffer_size = 8U << 20;

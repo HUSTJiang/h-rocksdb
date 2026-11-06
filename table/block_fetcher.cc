@@ -360,6 +360,9 @@ IOStatus BlockFetcher::ReadAsyncBlockContents() {
       if (io_s.IsTryAgain()) {
         return io_s;
       }
+      if (!io_s.ok() && prefetch_buffer_->PreserveAsyncErrors()) {
+        return io_s;
+      }
       if (io_s.ok()) {
         // Data Block is already in prefetch.
         got_from_prefetch_buffer_ = true;

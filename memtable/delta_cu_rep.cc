@@ -1,21 +1,23 @@
 // Copyright (c) 2026. Licensed under Apache 2.0 / GPLv2.
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <vector>
 
-#include "db/kv_checksum.h"
 #include "db/memtable.h"
 #include "db/memtable_entry.h"
 #include "memory/arena.h"
+#include "memory/concurrent_arena.h"
 #include "memtable/delta_cu_consume_index.h"
 #include "memtable/inlineskiplist.h"
 #include "rocksdb/options.h"
 #include "rocksdb/utilities/delta_cu_memtable.h"
 #include "test_util/sync_point.h"
 #include "util/mutexlock.h"
-#include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
@@ -60,6 +62,99 @@ struct RefCompare {
   }
 };
 using RefList = InlineSkipList<RefCompare>;
+
+// Read nodes are disposable; native entry bytes are not. In particular a
+// pinned memtable key must survive both iterator movement and index compaction.
+// Each CU writer owns its mutable tail and insertion hint. Readers pin a
+// generation, consisting of at most one packed base and one native skiplist.
+struct ReadState {
+  ReadState(const MemTableRep::KeyComparator* cmp,
+            std::shared_ptr<const std::vector<const char*>> packed = nullptr)
+      : base(std::move(packed)), nodes(4096), tail(RefCompare{cmp}, &nodes) {}
+  ~ReadState() {
+    size_t bytes = nodes.MemoryAllocatedBytes();
+    TEST_SYNC_POINT_CALLBACK("DeltaCuRep::ReadIndex:ReclaimedNodes", &bytes);
+  }
+  std::atomic<bool> tail_nonempty{false};
+  std::shared_ptr<const std::vector<const char*>> base;
+  Arena nodes;
+  RefList tail;
+  void* hint = nullptr;  // Arena-owned; exclusively used under the CU writer.
+  size_t count = 0;
+};
+struct ReadCu {
+  char prefix[16];
+  std::atomic<ReadState*> current{nullptr};
+  ReadState* writing = nullptr;    // Protected by the corresponding CU writer.
+  std::unique_ptr<Arena> entries;  // Stable Delete bytes, no memtable tracker.
+  ~ReadCu() { delete current.load(std::memory_order_relaxed); }
+};
+using ReadCuList = InlineSkipList<CuCompare>;
+// Hazard records are independent of a rep's lifetime. A thread keeps its free
+// records private, so constructing a fresh SQL cursor does not compete for a
+// shared free list. Thread exit returns its cache to the global pool; records
+// never retain an entry/generation after a cursor releases its protection.
+struct alignas(64) ReadHazard {
+  std::atomic<ReadState*> state{nullptr};
+  ReadHazard* next = nullptr;
+  ReadHazard* free_next =
+      nullptr;  // Only the owning thread's cache touches it.
+};
+struct ReadHazards {
+  std::atomic<ReadHazard*> head{nullptr};
+  std::mutex registration;
+  ReadHazard* spare = nullptr;
+};
+ReadHazards& Hazards() {
+  // A small process-lifetime pool: late Env/TLS teardown must not access
+  // freed hazard records. Only empty records survive cursor destruction.
+  static ReadHazards* domain = new ReadHazards;
+  return *domain;
+}
+struct ReadHazardCache {
+  ReadHazard* free = nullptr;
+  size_t size = 0;
+  ~ReadHazardCache() {
+    if (!free) return;
+    auto& domain = Hazards();
+    std::lock_guard<std::mutex> lock(domain.registration);
+    while (free) {
+      auto* slot = free;
+      free = slot->free_next;
+      slot->free_next = domain.spare;
+      domain.spare = slot;
+    }
+  }
+};
+ReadHazardCache& HazardCache() {
+  thread_local ReadHazardCache cache;
+  return cache;
+}
+ReadHazard* AcquireReadHazard() {
+  auto& cache = HazardCache();
+  if (cache.free) {
+    auto* slot = cache.free;
+    cache.free = slot->free_next;
+    --cache.size;
+    return slot;
+  }
+  auto& domain = Hazards();
+  // Only a thread's first/nested cursor takes this short registration lock.
+  // Normal construction/destruction uses its private cache in O(1) work.
+  std::lock_guard<std::mutex> lock(domain.registration);
+  if (domain.spare) {
+    auto* slot = domain.spare;
+    domain.spare = slot->free_next;
+    return slot;
+  }
+  auto* slot = new ReadHazard;
+  TEST_SYNC_POINT("DeltaCuRep::ReadIndex:NewHazard");
+  slot->next = domain.head.load(std::memory_order_relaxed);
+  domain.head.store(slot, std::memory_order_seq_cst);
+  return slot;
+}
+std::atomic<uint64_t> next_read_id{1};
+const std::atomic<bool> sealed_tail_changed{false};
 
 struct Page {
   explicit Page(uint32_t w) : window(w) {
@@ -194,7 +289,16 @@ static_assert(sizeof(Install) <=
 class DeltaCuRep final : public MemTableRep {
  public:
   DeltaCuRep(const KeyComparator& cmp, Allocator* allocator)
-      : MemTableRep(allocator), cmp_(cmp), cus_(CuCompare(), allocator) {}
+      : MemTableRep(allocator),
+        cmp_(cmp),
+        cus_(CuCompare(), allocator),
+        read_arena_(4096, nullptr),
+        read_cus_(CuCompare(), &read_arena_) {}
+  ~DeltaCuRep() override {
+    ReadCuList::Iterator cu(&read_cus_);
+    for (cu.SeekToFirst(); cu.Valid(); cu.Next())
+      const_cast<ReadCu*>(reinterpret_cast<const ReadCu*>(cu.key()))->~ReadCu();
+  }
 
   void* BeginBatchContext(BatchContext* storage,
                           const uint64_t* original_sequence) override {
@@ -218,6 +322,9 @@ class DeltaCuRep final : public MemTableRep {
       batch->cu->installed_upper_bound = std::max(
           batch->cu->installed_upper_bound,
           batch->original_sequence ? *batch->original_sequence : UINT64_MAX);
+      CompactReadIndex(batch->cu);
+      if (read_retirement_pending_.load(std::memory_order_acquire))
+        TryReclaimReadStates();
       batch->cu->writer.unlock();
       batch->locked = false;
     }
@@ -378,6 +485,7 @@ class DeltaCuRep final : public MemTableRep {
         assert(batch->inline_count < kInlineCuEntries);
         ++batch->inline_count;
       }
+      if (inserted) IndexEntry(*i);
       AbortAllocation(handle);
       if (inserted) data_count_.fetch_add(1, std::memory_order_relaxed);
       return inserted;
@@ -437,6 +545,7 @@ class DeltaCuRep final : public MemTableRep {
                 batch->span.affine = true;
               }
               root->ExtendSpan(&batch->span, offset, i->entry + 38);
+              IndexEntry(*i);
               return true;
             }
           }
@@ -450,6 +559,7 @@ class DeltaCuRep final : public MemTableRep {
             if (uint64_t(batch->span.last) + 1 == offset &&
                 (batch->limit == 0 || offset < batch->limit)) {
               root->ExtendSpan(&batch->span, offset, i->entry + 38);
+              IndexEntry(*i);
               return true;
             }
           }
@@ -461,6 +571,7 @@ class DeltaCuRep final : public MemTableRep {
           inserted = root->AddLocked(user, sequence, i->entry + 38);
         }
       }
+      if (inserted) IndexEntry(*i);
       AbortAllocation(handle);
       if (inserted) {
         consume_count_.fetch_add(1, std::memory_order_relaxed);
@@ -514,6 +625,7 @@ class DeltaCuRep final : public MemTableRep {
           word.load(std::memory_order_relaxed) | (uint64_t{1} << (slot & 63)),
           std::memory_order_release);
     }
+    if (inserted) IndexEntry(*i);
     AbortAllocation(handle);
     if (inserted) data_count_.fetch_add(1, std::memory_order_relaxed);
     return inserted;
@@ -521,8 +633,13 @@ class DeltaCuRep final : public MemTableRep {
   void Insert(KeyHandle h) override { InsertKey(h); }
   bool InsertKeyConcurrently(KeyHandle h) override { return InsertKey(h); }
   void InsertConcurrently(KeyHandle h) override { InsertKey(h); }
+  // Only CU payloads/spans use allocator_. The separately owned read index is
+  // deliberately outside the write-buffer/WBM budget (see read_arena_ below).
   size_t ApproximateMemoryUsage() override { return 0; }
-  bool HasTransientKeys() const override { return true; }
+  bool HasTransientKeys() const override { return false; }
+  void MarkReadOnly() override {
+    read_only_.store(true, std::memory_order_release);
+  }
 
   class DataIter : public MemTableRep::Iterator {
    public:
@@ -866,405 +983,308 @@ class DeltaCuRep final : public MemTableRep {
     std::optional<RefList::Iterator> generic_;
     std::string scratch_;
   };
-  // A CU snapshot contains actual runs only. The logical Delete cursor owns
-  // one position per original event/sequence group, never one key per row.
-  class DeleteCursor {
-   public:
-    explicit DeleteCursor(const DeltaCuRep* rep) : rep_(rep), cu_(&rep->cus_) {
-      entry_[0] = 36;
-      entry_[37] = 0;
-    }
-    bool Valid() const { return !heap_.empty(); }
-    Status status() const { return status_; }
-    Slice internal_key() const { return Slice(entry_.data() + 1, 36); }
-    const Cu* cu() const { return reinterpret_cast<const Cu*>(cu_.key()); }
-    const char* key() const {
-      if (protection_ && !checksum_ready_) {
-        const uint64_t checksum =
-            ProtectionInfo64()
-                .ProtectKVO(Slice(entry_.data() + 1, 28), Slice(),
-                            kTypeDeletion)
-                .ProtectS(GetInternalKeySeqno(internal_key()))
-                .GetVal();
-        for (size_t n = 0; n < protection_; ++n)
-          entry_[38 + n] = char(checksum >> (n * 8));
-        checksum_ready_ = true;
-      }
-      return entry_.data();
-    }
-    bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* out) const {
-      if (!Valid() || out == nullptr) return false;
-      const auto& span = spans_[heap_[0].run];
-      memcpy(out->cu.data(), cu()->prefix, out->cu.size());
-      out->event = span.event;
-      if (span.affine) span.EncodeEventAt(out->event.data(), heap_[0].offset);
-      out->sequence = span.sequence;
-      out->first = span.affine ? heap_[0].offset : span.first;
-      out->last = span.affine ? heap_[0].offset : span.last;
-      out->exact_coverage = false;
-      return true;
-    }
-    size_t protection() const { return protection_; }
-    void SeekToFirst() {
-      Reset(false);
-      cu_.SeekToFirst();
-      StartCu(false);
-    }
-    void SeekToLast() {
-      Reset(true);
-      cu_.SeekToLast();
-      StartCu(true);
-    }
-    void Seek(const Slice& target) { SeekImpl(target, false); }
-    void SeekForPrev(const Slice& target) { SeekImpl(target, true); }
-    void RandomSeek() {
-      Reset(false);
-      cu_.RandomSeek();
-      StartCu(false);
-      if (Valid()) {
-        auto* random = Random::GetTLSInstance();
-        const auto& span = spans_[random->Next() % spans_.size()];
-        uint32_t offset =
-            uint32_t(span.first + uint64_t(random->Next()) %
-                                      (uint64_t(span.last) - span.first + 1));
-        char encoded[38];
-        Encode(encoded, span, offset);
-        Slice target = GetLengthPrefixedSlice(encoded);
-        Select(&target);
-      }
-    }
-    void Next() { Advance(false); }
-    void Prev() { Advance(true); }
-
-   private:
-    using Span = DeltaCuConsumeIndex::Span;
-    struct Cursor {
-      size_t begin, run, end;
-      uint32_t offset;
-    };
-    void Reset(bool reverse) {
-      status_ = Status::OK();
-      reverse_ = reverse;
-      heap_.clear();
-    }
-    bool Before(const Cursor& a, const Cursor& b) const {
-      if (a.offset != b.offset)
-        return reverse_ ? a.offset > b.offset : a.offset < b.offset;
-      const auto& left = spans_[a.run];
-      const auto& right = spans_[b.run];
-      int order;
-      if (left.affine || right.affine) {
-        const uint64_t a_event = left.EventAt(a.offset);
-        const uint64_t b_event = right.EventAt(b.offset);
-        order = a_event < b_event ? -1 : a_event > b_event ? 1 : 0;
-      } else {
-        order = memcmp(left.event.data(), right.event.data(), 8);
-      }
-      if (order) return reverse_ ? order > 0 : order < 0;
-      return reverse_ ? left.sequence < right.sequence
-                      : left.sequence > right.sequence;
-    }
-    void SiftDown(size_t root) {
-      for (size_t child = root * 2 + 1; child < heap_.size();
-           child = root * 2 + 1) {
-        if (child + 1 < heap_.size() && Before(heap_[child + 1], heap_[child]))
-          ++child;
-        if (!Before(heap_[child], heap_[root])) break;
-        std::swap(heap_[child], heap_[root]);
-        root = child;
-      }
-    }
-    void Encode(char* entry, const Span& span, uint32_t offset) const {
-      entry[0] = 36;
-      entry[37] = 0;
-      memcpy(entry + 1, cu()->prefix, 16);
-      for (unsigned n = 0; n < 4; ++n)
-        entry[17 + n] = char(offset >> (24 - n * 8));
-      memcpy(entry + 21, span.event.data(), 8);
-      if (span.affine) span.EncodeEventAt(entry + 21, offset);
-      EncodeFixed64(entry + 29,
-                    PackSequenceAndType(span.sequence, kTypeDeletion));
-    }
-    int CompareEndpoint(const Span& span, uint32_t offset,
-                        const Slice& target) const {
-      char entry[38];
-      Encode(entry, span, offset);
-      return rep_->cmp_(entry, target);
-    }
-    bool Step(Cursor* cursor) const {
-      const auto& span = spans_[cursor->run];
-      if (reverse_) {
-        if (cursor->offset > span.first) {
-          --cursor->offset;
-          return true;
-        }
-        if (cursor->run == cursor->begin) return false;
-        cursor->offset = spans_[--cursor->run].last;
-      } else {
-        if (cursor->offset < span.last) {
-          ++cursor->offset;
-          return true;
-        }
-        if (++cursor->run == cursor->end) return false;
-        cursor->offset = spans_[cursor->run].first;
-      }
-      return true;
-    }
-    void Render() {
-      if (!Valid()) return;
-      const auto& top = heap_[0];
-      if (rendered_cu_ != cu() || rendered_run_ != top.run) {
-        Encode(entry_.data(), spans_[top.run], top.offset);
-        rendered_cu_ = cu();
-        rendered_run_ = top.run;
-      } else {
-        for (unsigned n = 0; n < 4; ++n)
-          entry_[17 + n] = char(top.offset >> (24 - n * 8));
-        if (spans_[top.run].affine)
-          spans_[top.run].EncodeEventAt(entry_.data() + 21, top.offset);
-      }
-      checksum_ready_ = false;
-    }
-    void Select(const Slice* target) {
-      heap_.clear();
-      uint32_t offset = reverse_ ? UINT32_MAX : 0;
-      if (target) {
-        Slice user = ExtractUserKey(*target);
-        char bytes[4] = {};
-        if (user.size() > 16)
-          memcpy(bytes, user.data() + 16,
-                 std::min(size_t{4}, user.size() - 16));
-        offset = Offset(bytes);
-      }
-      for (size_t begin = 0; begin < spans_.size();) {
-        size_t end = begin + 1;
-        while (end < spans_.size() &&
-               spans_[end].affine == spans_[begin].affine &&
-               spans_[end].event == spans_[begin].event &&
-               spans_[end].sequence == spans_[begin].sequence)
-          ++end;
-        size_t run = reverse_ ? end - 1 : begin;
-        if (target) {
-          if (reverse_) {
-            auto bound = std::upper_bound(
-                spans_.begin() + begin, spans_.begin() + end, *target,
-                [&](const Slice& key, const Span& span) {
-                  return CompareEndpoint(span, span.first, key) > 0;
-                });
-            if (bound == spans_.begin() + begin) {
-              begin = end;
-              continue;
-            }
-            run = size_t(bound - spans_.begin() - 1);
-          } else {
-            auto bound = std::lower_bound(
-                spans_.begin() + begin, spans_.begin() + end, *target,
-                [&](const Span& span, const Slice& key) {
-                  return CompareEndpoint(span, span.last, key) < 0;
-                });
-            if (bound == spans_.begin() + end) {
-              begin = end;
-              continue;
-            }
-            run = size_t(bound - spans_.begin());
-          }
-        }
-        Cursor cursor{begin, run, end,
-                      reverse_ ? std::min(offset, spans_[run].last)
-                               : std::max(offset, spans_[run].first)};
-        if (target) {
-          int compare = CompareEndpoint(spans_[run], cursor.offset, *target);
-          if ((reverse_ ? compare > 0 : compare < 0) && !Step(&cursor)) {
-            begin = end;
-            continue;
-          }
-        }
-        heap_.push_back(cursor);
-        begin = end;
-      }
-      for (size_t n = heap_.size() / 2; n; --n) SiftDown(n - 1);
-      rendered_cu_ = nullptr;
-      Render();
-    }
-    void StartCu(bool reverse, const Slice* target = nullptr) {
-      heap_.clear();
-      while (cu_.Valid()) {
-        auto* root = cu()->consume.load(std::memory_order_acquire);
-        if (root) {
-          protection_ = root->protection_bytes();
-          status_ = root->Snapshot(&spans_);
-          if (!status_.ok()) return;
-          Select(target);
-          if (Valid()) return;
-        }
-        if (reverse)
-          cu_.Prev();
-        else
-          cu_.Next();
-        target = nullptr;
-      }
-    }
-    void SeekImpl(const Slice& target, bool reverse) {
-      Reset(reverse);
-      Slice user = ExtractUserKey(target);
-      char prefix[16] = {};
-      memcpy(prefix, user.data(), std::min(size_t{16}, user.size()));
-      if (reverse)
-        cu_.SeekForPrev(prefix);
-      else
-        cu_.Seek(prefix);
-      if (reverse && user.size() < 16 && cu_.Valid() &&
-          memcmp(cu_.key(), prefix, 16) == 0)
-        cu_.Prev();
-      StartCu(reverse, cu_.Valid() && user.size() >= 16 &&
-                               memcmp(cu_.key(), prefix, 16) == 0
-                           ? &target
-                           : nullptr);
-    }
-    void Advance(bool reverse) {
-      assert(Valid());
-      if (reverse != reverse_) {
-        std::string target = internal_key().ToString();
-        SeekImpl(target, reverse);
-      }
-      if (!Step(&heap_[0])) {
-        heap_[0] = heap_.back();
-        heap_.pop_back();
-      }
-      if (heap_.empty()) {
-        if (reverse)
-          cu_.Prev();
-        else
-          cu_.Next();
-        StartCu(reverse);
-      } else {
-        SiftDown(0);
-        Render();
-      }
-    }
-    const DeltaCuRep* rep_;
-    CuList::Iterator cu_;
-    std::vector<Span> spans_;
-    std::vector<Cursor> heap_;
-    // Native key bytes occupy 37 bytes including the length prefix. Keep
-    // room for the maximum supported protection payload without relying on
-    // the compiler to infer the runtime protection bound.
-    mutable std::array<char, 54> entry_{};
-    mutable bool checksum_ready_ = false;
-    const Cu* rendered_cu_ = nullptr;
-    size_t rendered_run_ = 0, protection_ = 0;
-    bool reverse_ = false;
-    Status status_;
-  };
-
-  class Iter : public MemTableRep::Iterator {
+  // Seek is a CU directory lookup plus two ordered bounds, independent of the
+  // number of Delete histories. Reads never lock a CU or build a CU snapshot.
+  class Iter final : public MemTableRep::Iterator {
    public:
     explicit Iter(const DeltaCuRep* rep)
-        : rep_(rep), data_(rep), deletes_(rep) {}
-    bool Valid() const override { return current_ >= 0; }
-    const char* key() const override {
-      return current_ == 0 ? data_.key() : deletes_.key();
+        : rep_(rep), cu_(&rep->read_cus_), hazard_(AcquireReadHazard()) {}
+    ~Iter() override {
+      Clear();
+      auto& cache = HazardCache();
+      // Bound private retention when one persistent thread constructs cursors
+      // and another destroys them. Excess slots become reusable by any thread.
+      if (cache.size < 64) {
+        hazard_->free_next = cache.free;
+        cache.free = hazard_;
+        ++cache.size;
+      } else {
+        auto& domain = Hazards();
+        std::lock_guard<std::mutex> lock(domain.registration);
+        hazard_->free_next = domain.spare;
+        domain.spare = hazard_;
+      }
     }
-    bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const override {
-      return current_ == 1 && deletes_.GetCurrentConsumeSpan(span);
+    bool Valid() const override { return current_ != nullptr; }
+    const char* key() const override {
+      assert(Valid());
+      return current_;
     }
     Slice GetInternalKey() const override {
-      return current_ == 0 ? GetLengthPrefixedSlice(data_.key())
-                           : deletes_.internal_key();
+      assert(Valid());
+      // The explicit CU codec always has a 28-byte user key and 8-byte tag.
+      assert(static_cast<unsigned char>(current_[0]) == 36);
+      return Slice(current_ + 1, 36);
     }
     Slice GetValue() const override {
-      if (current_ == 1) return Slice();
-      Slice key = GetLengthPrefixedSlice(data_.key());
-      return GetLengthPrefixedSlice(key.data() + key.size());
+      assert(Valid());
+      return GetLengthPrefixedSlice(current_ + 37);
     }
-    bool IsKeyPinned() const override { return current_ == 0; }
-    Status VerifyCurrentEntry(size_t protection) const override {
-      if (!deletes_.status().ok()) return deletes_.status();
-      return current_ == 0
-                 ? MemTable::VerifyEntryChecksum(data_.key(), protection)
-                 : Status::OK();
+    void Next() override {
+      assert(Valid());
+      if (mode_ == 0 && !packed_changed_->load(std::memory_order_acquire)) {
+        const int64_t next = position_ + 1;
+        if (next < base_size_) {
+          position_ = next;
+          current_ = base_data_[next];
+          return;
+        }
+      }
+      AdvanceSlow(false);
     }
-    Status status() const { return deletes_.status(); }
-    bool synthetic() const { return current_ == 1; }
-    size_t protection() const { return deletes_.protection(); }
+    void Prev() override {
+      assert(Valid());
+      if (mode_ == 1 && !packed_changed_->load(std::memory_order_acquire)) {
+        const int64_t next = position_ - 1;
+        if (next >= 0) {
+          position_ = next;
+          current_ = base_data_[next];
+          return;
+        }
+      }
+      AdvanceSlow(true);
+    }
     void SeekToFirst() override {
-      reverse_ = false;
-      data_.SeekToFirst();
-      deletes_.SeekToFirst();
-      Choose();
+      cu_.SeekToFirst();
+      LoadExtreme(false);
     }
     void SeekToLast() override {
-      reverse_ = true;
-      data_.SeekToLast();
-      deletes_.SeekToLast();
-      Choose();
-    }
-    void Seek(const Slice& key, const char* encoded) override {
-      reverse_ = false;
-      data_.Seek(key, encoded);
-      deletes_.Seek(encoded ? GetLengthPrefixedSlice(encoded) : key);
-      Choose();
-    }
-    void SeekForPrev(const Slice& key, const char* encoded) override {
-      reverse_ = true;
-      data_.SeekForPrev(key, encoded);
-      deletes_.SeekForPrev(encoded ? GetLengthPrefixedSlice(encoded) : key);
-      Choose();
+      cu_.SeekToLast();
+      LoadExtreme(true);
     }
     void RandomSeek() override {
-      reverse_ = false;
-      data_.RandomSeek();
-      if (data_.Valid())
-        deletes_.Seek(GetLengthPrefixedSlice(data_.key()));
-      else {
-        deletes_.RandomSeek();
-        if (deletes_.Valid()) data_.Seek(deletes_.internal_key(), nullptr);
+      cu_.RandomSeek();
+      if (!cu_.Valid()) {
+        Clear();
+        return;
       }
-      Choose();
+      Load();
+      // Random sampling need not be uniform, but must not always return the
+      // same packed entry after a CU has been compacted.
+      if (state_->base && !state_->base->empty() &&
+          Random::GetTLSInstance()->OneIn(2)) {
+        position_ = Random::GetTLSInstance()->Next64() % state_->base->size();
+        tail_->SeekToLast();
+        if (tail_->Valid()) tail_->Next();
+      } else {
+        position_ = BaseSize();
+        tail_->RandomSeek();
+      }
+      Select(false);
+      if (!Valid()) SeekToFirst();
     }
-    void Next() override { Advance(false); }
-    void Prev() override { Advance(true); }
+    void Seek(const Slice& internal, const char* encoded) override {
+      SeekImpl(internal, encoded, false);
+    }
+    void SeekForPrev(const Slice& internal, const char* encoded) override {
+      SeekImpl(internal, encoded, true);
+    }
+    bool GetCurrentConsumeSpan(ConsumeSpan* out) const override {
+      if (!Valid() || !out) return false;
+      const Slice internal = GetInternalKey();
+      if (ExtractValueType(internal) != kTypeDeletion) return false;
+      *out = ConsumeSpan{};
+      memcpy(out->cu.data(), internal.data(), out->cu.size());
+      memcpy(out->event.data(), internal.data() + 20, out->event.size());
+      out->sequence = GetInternalKeySeqno(internal);
+      out->first = out->last = Offset(internal.data() + 16);
+      return true;
+    }
 
    private:
-    void Choose() {
-      if (!deletes_.status().ok())
-        current_ = -1;
-      else if (!data_.Valid())
-        current_ = deletes_.Valid() ? 1 : -1;
-      else if (!deletes_.Valid())
-        current_ = 0;
-      else {
-        const int compare = rep_->cmp_(data_.key(), deletes_.internal_key());
-        current_ = (reverse_ ? compare > 0 : compare < 0) ? 0 : 1;
+    // Keep direction changes / two-way merge out of the packed scan's tiny
+    // leaf function, including its register spills and call-frame prologue.
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#elif defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+    void
+    AdvanceSlow(bool reverse) {
+      if (bool(mode_ & 1) != reverse) {
+        Reposition(reverse);
+        return;
       }
-    }
-    void Advance(bool reverse) {
-      assert(Valid());
-      if (reverse != reverse_) {
-        std::string target = GetInternalKey().ToString();
-        if (reverse)
-          SeekForPrev(target, nullptr);
+      if (mode_ < 2) {
+        if (packed_changed_->load(std::memory_order_acquire)) {
+          Reposition(reverse);
+          return;
+        }
+        position_ += reverse ? -1 : 1;
+        if (position_ >= 0 && position_ < base_size_)
+          current_ = base_data_[position_];
         else
-          Seek(target, nullptr);
+          AdvanceCu(reverse);
+        return;
       }
-      if (current_ == 0) {
+      if (from_tail_) {
         if (reverse)
-          data_.Prev();
+          tail_->Prev();
         else
-          data_.Next();
+          tail_->Next();
       } else {
-        if (reverse)
-          deletes_.Prev();
-        else
-          deletes_.Next();
+        position_ += reverse ? -1 : 1;
       }
-      Choose();
+      Select(reverse);
+      if (!Valid()) AdvanceCu(reverse);
+    }
+    int64_t BaseSize() const { return base_size_; }
+    void Clear() {
+      current_ = nullptr;
+      tail_.reset();
+      state_ = nullptr;
+      hazard_->state.store(nullptr, std::memory_order_seq_cst);
+    }
+    void Load() {
+      tail_.reset();
+      const auto* cu = reinterpret_cast<const ReadCu*>(cu_.key());
+      // The old generation remains pinned until the new pointer is announced.
+      // The seq_cst publish/recheck pairs with writer exchange and hazard scan:
+      // either the reader protects the old state, or it observes the new one
+      // before dereferencing it. A discarded candidate is never dereferenced.
+      ReadState* next = cu->current.load(std::memory_order_seq_cst);
+      if (state_ != next) {
+        do {
+          next = cu->current.load(std::memory_order_seq_cst);
+          TEST_SYNC_POINT("DeltaCuRep::ReadIndex:BeforeProtect");
+          hazard_->state.store(next, std::memory_order_seq_cst);
+        } while (next != cu->current.load(std::memory_order_seq_cst));
+        state_ = next;
+      }
+      base_data_ = state_->base ? state_->base->data() : nullptr;
+      base_size_ =
+          state_->base ? static_cast<int64_t>(state_->base->size()) : 0;
+      tail_.emplace(&state_->tail);
+    }
+    void Select(bool reverse) {
+      const char* packed = position_ >= 0 && position_ < BaseSize()
+                               ? base_data_[position_]
+                               : nullptr;
+      const char* added = tail_->Valid() ? Deref(tail_->key()) : nullptr;
+      const bool sealed = rep_->read_only_.load(std::memory_order_acquire);
+      packed_changed_ = sealed ? &sealed_tail_changed : &state_->tail_nonempty;
+      const bool packed_only =
+          sealed ? !added
+                 : !state_->tail_nonempty.load(std::memory_order_acquire);
+      mode_ = uint8_t((packed_only ? 0 : 2) | unsigned(reverse));
+      from_tail_ =
+          added && (!packed || (reverse ? rep_->cmp_(added, packed) > 0
+                                        : rep_->cmp_(added, packed) < 0));
+      current_ = from_tail_ ? added : packed;
+    }
+    void LoadExtreme(bool reverse) {
+      if (!cu_.Valid()) {
+        Clear();
+        return;
+      }
+      Load();
+      position_ = reverse ? BaseSize() - 1 : 0;
+      if (reverse)
+        tail_->SeekToLast();
+      else
+        tail_->SeekToFirst();
+      Select(reverse);
+      if (!Valid())
+        AdvanceCu(reverse);  // A concurrent first insert may be pending.
+    }
+    void AdvanceCu(bool reverse) {
+      do {
+        if (reverse)
+          cu_.Prev();
+        else
+          cu_.Next();
+        if (!cu_.Valid()) {
+          Clear();
+          return;
+        }
+        Load();
+        position_ = reverse ? BaseSize() - 1 : 0;
+        if (reverse)
+          tail_->SeekToLast();
+        else
+          tail_->SeekToFirst();
+        Select(reverse);
+      } while (!Valid());
+    }
+    void Bound(const char* entry, bool reverse) {
+      const char* ref = reinterpret_cast<const char*>(&entry);
+      const Slice target = GetLengthPrefixedSlice(entry);
+      if (reverse)
+        tail_->SeekForPrev(ref);
+      else
+        tail_->Seek(ref);
+      if (state_->base) {
+        const auto& base = *state_->base;
+        if (reverse) {
+          position_ =
+              std::upper_bound(base.begin(), base.end(), entry,
+                               [this, &target](const char*, const char* b) {
+                                 return rep_->cmp_(b, target) > 0;
+                               }) -
+              base.begin() - 1;
+        } else {
+          position_ =
+              std::lower_bound(base.begin(), base.end(), entry,
+                               [this, &target](const char* a, const char*) {
+                                 return rep_->cmp_(a, target) < 0;
+                               }) -
+              base.begin();
+        }
+      } else {
+        position_ = reverse ? -1 : 0;
+      }
+      Select(reverse);
+    }
+    void Reposition(bool reverse) {
+      // On direction changes both sources must be restored around the current
+      // identity; Next/Prev on a single source alone would skip the other one.
+      const char* previous = current_;
+      Bound(previous, reverse);
+      if (current_ && rep_->cmp_(current_, previous) == 0) {
+        if (from_tail_) {
+          if (reverse)
+            tail_->Prev();
+          else
+            tail_->Next();
+        } else {
+          position_ += reverse ? -1 : 1;
+        }
+        Select(reverse);
+      }
+      if (!Valid()) AdvanceCu(reverse);
+    }
+    void SeekImpl(const Slice& internal, const char* encoded, bool reverse) {
+      const Slice user =
+          ExtractUserKey(encoded ? GetLengthPrefixedSlice(encoded) : internal);
+      char prefix[16] = {};
+      memcpy(prefix, user.data(), std::min(user.size(), sizeof(prefix)));
+      if (!cu_.Valid() || memcmp(cu_.key(), prefix, sizeof(prefix)) != 0) {
+        if (reverse)
+          cu_.SeekForPrev(prefix);
+        else
+          cu_.Seek(prefix);
+      }
+      if (!cu_.Valid()) {
+        Clear();
+        return;
+      }
+      Load();
+      const char* entry = encoded ? encoded : EncodeKey(&scratch_, internal);
+      Bound(entry, reverse);
+      if (!Valid()) AdvanceCu(reverse);
     }
     const DeltaCuRep* rep_;
-    DataIter data_;
-    DeleteCursor deletes_;
-    int current_ = -1;
-    bool reverse_ = false;
+    ReadCuList::Iterator cu_;
+    ReadHazard* hazard_;
+    ReadState* state_ = nullptr;
+    std::optional<RefList::Iterator> tail_;
+    const char* const* base_data_ = nullptr;
+    int64_t base_size_ = 0, position_ = 0;
+    const char* current_ = nullptr;
+    bool from_tail_ = false;
+    uint8_t mode_ = 0;  // Packed forward/reverse = 0/1, merged = 2/3.
+    const std::atomic<bool>* packed_changed_ = &sealed_tail_changed;
+    std::string scratch_;
   };
 
   Iterator* GetDataIterator(Arena* arena = nullptr) override {
@@ -1386,59 +1406,13 @@ class DeltaCuRep final : public MemTableRep {
     return i.Valid() && cmp_(i.key(), key) == 0;
   }
   void Get(const LookupKey& key, void* arg,
-           bool (*callback)(void*, const char*), Status* error) override {
+           bool (*callback)(void*, const char*), Status*) override {
     const Slice user = key.user_key();
     assert(user.size() == 28);
-    std::vector<DeltaCuConsumeIndex::Span> history;
-    size_t protection = 0;
-    CuList::Iterator cu(&cus_);
-    cu.Seek(user.data());
-    if (cu.Valid() && !memcmp(cu.key(), user.data(), 16)) {
-      auto* root = reinterpret_cast<const Cu*>(cu.key())
-                       ->consume.load(std::memory_order_acquire);
-      if (root) {
-        auto status = root->SnapshotHistory(
-            user, GetInternalKeySeqno(key.internal_key()), &history);
-        if (!status.ok()) {
-          *error = status;
-          return;
-        }
-        protection = root->protection_bytes();
-      }
-    }
-    DataIter data(this);
-    data.Seek(key.internal_key(), key.memtable_key().data());
-    char deletion[46];
-    deletion[0] = 36;
-    deletion[37] = 0;
-    memcpy(deletion + 1, user.data(), 28);
-    size_t next = 0;
-    bool rendered = false;
-    for (;;) {
-      const bool have_data =
-          data.Valid() && !memcmp(UserKey(data.key()).data(), user.data(), 28);
-      if (next < history.size() && !rendered) {
-        EncodeFixed64(deletion + 29,
-                      PackSequenceAndType(history[next].sequence, kTypeDeletion));
-        rendered = true;
-      }
-      if (!have_data && next == history.size()) return;
-      if (next < history.size() &&
-          (!have_data || cmp_(deletion, data.key()) < 0)) {
-        if (protection) {
-          const uint64_t checksum = ProtectionInfo64()
-              .ProtectKVO(user, Slice(), kTypeDeletion)
-              .ProtectS(history[next].sequence).GetVal();
-          for (size_t n = 0; n < protection; ++n)
-            deletion[38 + n] = char(checksum >> (8 * n));
-        }
-        if (!callback(arg, deletion)) return;
-        ++next;
-        rendered = false;
-      } else {
-        if (!callback(arg, data.key())) return;
-        data.Next();
-      }
+    Iter iter(this);
+    for (iter.Seek(key.internal_key(), key.memtable_key().data());
+         iter.Valid() && UserKey(iter.key()) == user &&
+         callback(arg, iter.key()); iter.Next()) {
     }
   }
   Iterator* GetIterator(Arena* arena) override {
@@ -1449,38 +1423,144 @@ class DeltaCuRep final : public MemTableRep {
   void UniqueRandomSample(uint64_t, uint64_t target,
                           std::unordered_set<const char*>* entries) override {
     entries->clear();
-    std::unordered_set<std::string> synthetic_keys;
     Iter i(this);
     for (uint64_t n = 0; n < target * 5 && entries->size() < target; ++n) {
       i.RandomSeek();
-      if (i.Valid()) {
-        const char* entry = i.key();
-        if (i.synthetic()) {
-          if (!synthetic_keys.insert(GetLengthPrefixedSlice(entry).ToString())
-                   .second)
-            continue;
-          const size_t bytes = 38 + i.protection();
-          char* copy = allocator_->Allocate(bytes);
-          memcpy(copy, entry, bytes);
-          entry = copy;
-        }
-        entries->insert(entry);
-      }
+      if (i.Valid()) entries->insert(i.key());
     }
   }
 
  private:
+  // Writer-side last-CU lookup avoids adding even a pointer to the original
+  // write-buffer-owned CU. Unique IDs also cover reuse of a rep/CU address.
+  ReadCu* LookupReadCu(const Cu* cu, ReadCu* installed = nullptr) const {
+    struct Cache {
+      uint64_t id = 0;
+      const Cu* cu = nullptr;
+      ReadCu* read = nullptr;
+    };
+    thread_local Cache cache;
+    if (installed) {
+      cache = {read_id_, cu, installed};
+      return installed;
+    }
+    if (cache.id == read_id_ && cache.cu == cu && cache.read) return cache.read;
+    ReadCuList::Iterator it(&read_cus_);
+    it.Seek(cu->prefix);
+    ReadCu* result =
+        it.Valid() && memcmp(it.key(), cu->prefix, 16) == 0
+            ? const_cast<ReadCu*>(reinterpret_cast<const ReadCu*>(it.key()))
+            : nullptr;
+    cache = {read_id_, cu, result};
+    return result;
+  }
+  // Called with the retirement mutex held. A generation can be deleted only
+  // after publication of its replacement and a scan of all hazard records.
+  void ReclaimReadStates() const {
+    std::vector<ReadState*> pinned;
+    for (auto* slot = Hazards().head.load(std::memory_order_seq_cst); slot;
+         slot = slot->next) {
+      auto* state = slot->state.load(std::memory_order_seq_cst);
+      if (state) pinned.push_back(state);
+    }
+    auto end = std::remove_if(retired_reads_.begin(), retired_reads_.end(),
+                              [&](const std::unique_ptr<ReadState>& state) {
+                                return std::find(pinned.begin(), pinned.end(),
+                                                 state.get()) == pinned.end();
+                              });
+    retired_reads_.erase(end, retired_reads_.end());
+    read_retirement_pending_.store(!retired_reads_.empty(),
+                                   std::memory_order_release);
+  }
+  void TryReclaimReadStates() const {
+    std::unique_lock<std::mutex> lock(read_retirement_mutex_, std::try_to_lock);
+    if (lock.owns_lock()) ReclaimReadStates();
+  }
+  // All maintenance runs under the existing CU writer. Mutable nodes are
+  // geometrically merged: a stream of tiny batches cannot repeatedly copy the
+  // whole CU. Entries remain stable for the memtable's entire lifetime.
+  void CompactReadIndex(Cu* cu) {
+    ReadCu* read = LookupReadCu(cu);
+    if (!read) return;
+    ReadState* old = read->writing;
+    const size_t base_size = old->base ? old->base->size() : 0;
+    if (old->count < std::max(size_t{4096}, base_size)) return;
+    auto packed = std::make_shared<std::vector<const char*>>();
+    packed->reserve(base_size + old->count);
+    RefList::Iterator tail(&old->tail);
+    tail.SeekToFirst();
+    size_t pos = 0;
+    while (pos < base_size || tail.Valid()) {
+      if (tail.Valid() && (pos == base_size ||
+                           cmp_(Deref(tail.key()), (*old->base)[pos]) < 0)) {
+        packed->push_back(Deref(tail.key()));
+        tail.Next();
+      } else {
+        packed->push_back((*old->base)[pos++]);
+      }
+    }
+    auto next = std::make_unique<ReadState>(&cmp_, std::move(packed));
+    read->writing = next.get();
+    std::lock_guard<std::mutex> lock(read_retirement_mutex_);
+    auto* replaced =
+        read->current.exchange(next.release(), std::memory_order_seq_cst);
+    assert(replaced == old);
+    (void)replaced;
+    retired_reads_.emplace_back(old);
+    ReclaimReadStates();
+    TEST_SYNC_POINT("DeltaCuRep::ReadIndex:Compacted");
+  }
+  void IndexEntry(const Install& install) {
+    Cu* cu = install.cu();
+    ReadCu* read = LookupReadCu(cu);
+    const bool first = read == nullptr;
+    if (!read) {
+      // The directory allocator is concurrent, while entry/node allocators are
+      // owned by one CU writer. No second read index is charged to allocator_.
+      read = new (read_cus_.AllocateKey(sizeof(ReadCu))) ReadCu;
+      memcpy(read->prefix, cu->prefix, sizeof(read->prefix));
+      read->writing = new ReadState(&cmp_);
+      read->current.store(read->writing, std::memory_order_relaxed);
+    }
+    const bool consume = (install.slot & kConsumeInstall) != 0;
+    size_t bytes = consume ? 38 + install.reference : 0;
+    const char* entry = install.entry;
+    if (consume) {
+      if (!read->entries) read->entries.reset(new Arena(4096));
+      char* owned = read->entries->Allocate(bytes);
+      memcpy(owned, entry, bytes);
+      entry = owned;
+    }
+    ReadState* state = read->writing;
+    char* ref = state->tail.AllocateKey(sizeof(entry));
+    memcpy(ref, &entry, sizeof(entry));
+    state->tail_nonempty.store(true, std::memory_order_release);
+    const bool inserted = state->tail.InsertWithHint(ref, &state->hint);
+    assert(inserted);
+    (void)inserted;
+    ++state->count;
+    if (first) {
+      const bool added =
+          read_cus_.InsertConcurrently(reinterpret_cast<const char*>(read));
+      assert(added);
+      (void)added;
+      LookupReadCu(cu, read);
+    }
+    TEST_SYNC_POINT_CALLBACK("DeltaCuRep::ReadIndex:Inserted", &bytes);
+    if (!(install.slot & kBatchInstall)) CompactReadIndex(cu);
+  }
+
   // AllVersions scans a CU in key order, so consecutive consume lookups on a
   // memtable almost always address the same CU. Keep this cache per caller
   // thread: readers may scan different CUs concurrently and the cached object
   // remains valid for the lifetime of its source memtable.
   const Cu* LookupConsumeCu(const Slice& key) const {
     struct Cache {
-      const DeltaCuRep* rep = nullptr;
+      uint64_t id = 0;
       const Cu* cu = nullptr;
     };
     thread_local Cache cache;
-    if (cache.rep == this && cache.cu != nullptr &&
+    if (cache.id == read_id_ && cache.cu != nullptr &&
         memcmp(cache.cu->prefix, key.data(), 16) == 0) {
       return cache.cu;
     }
@@ -1490,7 +1570,7 @@ class DeltaCuRep final : public MemTableRep {
     if (iter.Valid() && memcmp(iter.key(), key.data(), 16) == 0) {
       result = reinterpret_cast<const Cu*>(iter.key());
     }
-    cache.rep = this;
+    cache.id = read_id_;
     cache.cu = result;
     return result;
   }
@@ -1614,6 +1694,20 @@ class DeltaCuRep final : public MemTableRep {
   }
   const KeyComparator& cmp_;
   CuList cus_;
+  // Side allocation: no memtable AllocTracker, no shared block cache, and not
+  // reported by ApproximateMemoryUsage(). It must not advance flush or WBM
+  // pressure. Stable encodings live until destruction; generation nodes are
+  // retired nodes are reclaimed on writer maintenance after their last reader
+  // leaves. Read threads never destroy whole generations.
+  // Declare the allocator first so it outlives the index during destruction.
+  ConcurrentArena read_arena_;
+  ReadCuList read_cus_;
+  const uint64_t read_id_ =
+      next_read_id.fetch_add(1, std::memory_order_relaxed);
+  mutable std::mutex read_retirement_mutex_;
+  mutable std::vector<std::unique_ptr<ReadState>> retired_reads_;
+  mutable std::atomic<bool> read_retirement_pending_{false};
+  std::atomic<bool> read_only_{false};
   SpinMutex cu_creation_;
   std::atomic<Cu*> last_cu_{nullptr};
   std::atomic<uint64_t> data_count_{0};
