@@ -2104,9 +2104,9 @@ void DBImpl::SweepDeltaReclamation() {
       // A job may have installed an output using an older pinned boundary.
       // Its per-file frontier keeps this work eligible even without new writes.
       if (cfd->NeedsCompaction()) SchedulePendingCompaction(cfd);
-      // Periodic work also drains a final sub-threshold cleanup batch. The
-      // commit path retains its larger batching gate; visibility still gates
-      // both paths, and an unchanged boundary is never recopied repeatedly.
+      // Periodic work coalesces candidates by byte benefit and drains a quiet
+      // tail. Commit only publishes candidates; retained boundaries still
+      // prevent copying the same blocked generation repeatedly.
       if (cfd->mem()->num_deletes() +
               cfd->imm()->current()->GetTotalNumDeletes() !=
           0) {
@@ -2139,15 +2139,7 @@ void DBImpl::MaybeReclaimDeltaMemory(uint32_t column_family_id,
         write_controller_.IsStopped() ||
         cfd->mem()->num_deletes() +
                 cfd->imm()->current()->GetTotalNumDeletes() ==
-            0 ||
-        (!periodic_tail &&
-         (cfd->mem()->num_deletes() +
-                  cfd->imm()->current()->GetTotalNumDeletes() <
-              128 ||
-          (cfd->current()->storage_info()->num_non_empty_levels() == 0 &&
-           cfd->mem()->ApproximateMemoryUsage() +
-                   cfd->imm()->ApproximateUnflushedMemTablesMemoryUsage() <
-               (64U << 10))))) {
+            0) {
       return;
     }
     auto first = cfd->mem()->GetFirstSequenceNumber();
@@ -2159,21 +2151,71 @@ void DBImpl::MaybeReclaimDeltaMemory(uint32_t column_family_id,
       cfd->delta_oldest_cleanup_sequence =
           std::min(cfd->delta_oldest_cleanup_sequence, cleanup_sequence);
     }
-    if (snapshot_checker_ && snapshot_checker_->UseCustomJobSnapshot()) {
-      const auto frontier =
+    // Commit publishes a candidate, not a new immutable generation. Coalesce
+    // adjacent CU merges in the existing periodic sweep rather than flushing
+    // all surviving DATA again after each individual cleanup transaction.
+    // Capacity pressure, explicit flush and checkpoint still persist normally.
+    if (!periodic_tail) return;
+    const bool custom_snapshot =
+        snapshot_checker_ && snapshot_checker_->UseCustomJobSnapshot();
+    SequenceNumber reclaim_frontier = 0, reclaim_native = 0;
+    if (custom_snapshot) {
+      reclaim_frontier =
           snapshot_checker_->GetCustomJobSnapshotSequenceNumber();
-      const auto native_oldest = snapshots_.empty()
+      reclaim_native = snapshots_.empty()
                                      ? kMaxSequenceNumber
                                      : snapshots_.oldest()->number_;
       // A cleanup not yet below the PG retention boundary cannot make its
       // payload reclaimable. Avoid copying it or retrying the same frontier.
-      if (frontier <= cfd->delta_oldest_cleanup_sequence ||
-          native_oldest <= cfd->delta_oldest_cleanup_sequence ||
-          (frontier <= cfd->delta_last_reclaim_snapshot &&
-           native_oldest <= cfd->delta_last_reclaim_native_snapshot))
+      if (reclaim_frontier <= cfd->delta_oldest_cleanup_sequence ||
+          reclaim_native <= cfd->delta_oldest_cleanup_sequence ||
+          (reclaim_frontier <= cfd->delta_last_reclaim_snapshot &&
+           reclaim_native <= cfd->delta_last_reclaim_native_snapshot))
         return;
-      cfd->delta_last_reclaim_snapshot = frontier;
-      cfd->delta_last_reclaim_native_snapshot = native_oldest;
+    }
+    // Observe once per sweep, never on the per-commit path. Sorting merges
+    // DATA and consume hints across generations without a persistent copy of
+    // all records. Repeated events can overestimate benefit; only the existing
+    // exact consume/snapshot proof in flush is allowed to discard payload.
+    std::vector<MemTableRep::DeltaLifecycleSegment> segments;
+    cfd->mem()->AppendDeltaLifecycleSegments(&segments);
+    cfd->imm()->current()->AppendDeltaLifecycleSegments(&segments);
+    auto identity_less = [](const auto& a, const auto& b) {
+      const int order = memcmp(a.cu.data(), b.cu.data(), a.cu.size());
+      return order ? order < 0 : a.segment < b.segment;
+    };
+    std::sort(segments.begin(), segments.end(), identity_less);
+    uint64_t candidate_bytes = 0, payload_bytes = 0;
+    for (size_t i = 0; i < segments.size();) {
+      size_t j = i;
+      uint64_t bytes = 0, consumed = 0;
+      do {
+        bytes += segments[j].allocated_data_bytes;
+        consumed += segments[j].consume_observations;
+        ++j;
+      } while (j < segments.size() &&
+               !identity_less(segments[i], segments[j]));
+      payload_bytes += bytes;
+      const auto weight = std::min(uint64_t{4096}, consumed);
+      candidate_bytes += (bytes / 4096) * weight +
+                         ((bytes % 4096) * weight) / 4096;
+      i = j;
+    }
+    const uint64_t entries = cfd->mem()->num_entries() +
+                             cfd->imm()->current()->GetTotalNumEntries();
+    const uint64_t mem_id = cfd->mem()->GetID();
+    const bool quiet = entries == cfd->delta_reclaim_input_entries &&
+                       mem_id == cfd->delta_reclaim_input_mem_id;
+    cfd->delta_reclaim_input_entries = entries;
+    cfd->delta_reclaim_input_mem_id = mem_id;
+    // A useful byte yield permits maintenance during ingestion. A quiet tail
+    // must also advance small/consume-only generations, including legacy reps
+    // without summaries. Neither condition weakens the retention proof below.
+    if (!quiet && (candidate_bytes < (64U << 10) ||
+                   candidate_bytes < payload_bytes / 4)) return;
+    if (custom_snapshot) {
+      cfd->delta_last_reclaim_snapshot = reclaim_frontier;
+      cfd->delta_last_reclaim_native_snapshot = reclaim_native;
     }
     cfd->Ref();
   }

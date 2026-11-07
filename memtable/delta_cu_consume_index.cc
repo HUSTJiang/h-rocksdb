@@ -8,17 +8,17 @@
 #include "db/memtable.h"
 #include "db/memtable_entry.h"
 #include "test_util/sync_point.h"
+#include "util/coding_lean.h"
+#include "util/math.h"
 
 namespace ROCKSDB_NAMESPACE {
 uint64_t DeltaCuConsumeIndex::Span::EventAt(uint32_t offset) const {
-  uint64_t value = 0;
-  for (const auto byte : event) value = (value << 8) | uint8_t(byte);
+  const uint64_t value = EndianSwapValue(DecodeFixed64(event.data()));
   return value + (affine ? offset : 0);
 }
 void DeltaCuConsumeIndex::Span::EncodeEventAt(char* output,
                                              uint32_t offset) const {
-  const uint64_t value = EventAt(offset);
-  for (unsigned n = 0; n < 8; ++n) output[n] = char(value >> (56 - 8 * n));
+  EncodeFixed64(output, EndianSwapValue(EventAt(offset)));
 }
 DeltaCuConsumeIndex::DeltaCuConsumeIndex(Allocator* allocator, const char* cu,
                                          size_t protection, SpinMutex* writer)
@@ -80,17 +80,27 @@ DeltaCuConsumeIndex::Group* DeltaCuConsumeIndex::FindGroup(
 
 DeltaCuConsumeIndex::Group* DeltaCuConsumeIndex::FindOrCreateGroup(
     const Key& key) {
-  if (auto* group = FindGroup(key)) return group;
-  // Keep the common small-group span array in the same arena allocation as
-  // the group. Larger groups grow into a separately allocated array.
-  auto* group = new (runs_.AllocateKey(sizeof(Group) + sizeof(Span) * 4)) Group;
+  const SequenceNumber max_sequence =
+      key.affine ? max_affine_sequence_ : max_constant_sequence_;
+  // A sequence above this kind's high-water mark cannot already have a group.
+  // This is common for per-key merge deletes and avoids a miss seek before
+  // inserting the new skip-list node.
+  if (key.sequence <= max_sequence) {
+    if (auto* group = FindGroup(key)) return group;
+  }
+  // Most groups are installed from one coalesced batch span. Keep that common
+  // case inline; sparse groups grow geometrically when they gain more runs.
+  constexpr uint32_t kInlineSpanCapacity = 1;
+  auto* group = new (runs_.AllocateKey(
+      sizeof(Group) + sizeof(RunSpan) * kInlineSpanCapacity)) Group;
   group->key = key;
-  group->spans = reinterpret_cast<Span*>(reinterpret_cast<char*>(group) +
-                                         sizeof(Group));
-  group->span_capacity = 4;
-  const bool inserted = runs_.Insert(reinterpret_cast<const char*>(group));
+  group->spans = reinterpret_cast<RunSpan*>(reinterpret_cast<char*>(group) +
+                                            sizeof(Group));
+  group->span_capacity = kInlineSpanCapacity;
+  const bool inserted =
+      runs_.InsertWithHint(reinterpret_cast<const char*>(group), &insert_hint_);
   assert(inserted);
-  (void)inserted;
+  if (inserted) ++group_count_;
   return group;
 }
 
@@ -116,28 +126,45 @@ bool DeltaCuConsumeIndex::AddLocked(const Slice& key, SequenceNumber sequence,
   return AddSpanLocked(span);
 }
 
-bool DeltaCuConsumeIndex::BeginSpanLocked(
-    const Slice& key, SequenceNumber sequence, const char* checksum,
-    Span* span, uint32_t* limit) const {
+bool DeltaCuConsumeIndex::BeginSpanLocked(const Slice& key,
+                                          SequenceNumber sequence,
+                                          const char* checksum, Span* span,
+                                          uint32_t* limit) const {
   Key lookup;
   memcpy(lookup.event.data(), key.data() + 20, 8);
   lookup.sequence = sequence;
   const uint32_t offset = Offset(key);
-  if (has_affine_ && sequence <= max_affine_sequence_ &&
-      ContainsLocked(key, sequence)) return false;
-  auto* group = FindGroup(lookup);
+  Group* group = nullptr;
+  if (sequence >= min_sequence_) {
+    if (sequence <= max_constant_sequence_) {
+      group = FindGroup(lookup);
+      if (group != nullptr && GroupContains(group, offset)) return false;
+    }
+    if (has_affine_ && sequence <= max_affine_sequence_) {
+      Span identity{lookup.event, sequence, 0, 0, 0, 0};
+      const uint64_t intercept = identity.EventAt(0) - offset;
+      Key affine_lookup = lookup;
+      affine_lookup.affine = true;
+      for (unsigned n = 0; n < 8; ++n)
+        affine_lookup.event[n] = char(intercept >> (56 - 8 * n));
+      auto* affine_group = FindGroup(affine_lookup);
+      if (affine_group != nullptr && GroupContains(affine_group, offset))
+        return false;
+    }
+  }
   if (group == nullptr) {
     *limit = 0;  // Zero denotes the exclusive 2^32 endpoint.
-  } else if (GroupContains(group, offset)) {
-    return false;
   } else if (group->mode == Group::Mode::kSpans) {
-    *limit = 0;
-    for (uint32_t n = 0; n < group->span_count; ++n) {
-      if (group->spans[n].first > offset) {
-        *limit = group->spans[n].first;
-        break;
-      }
+    uint32_t left = 0;
+    uint32_t right = group->span_count;
+    while (left < right) {
+      const uint32_t middle = left + (right - left) / 2;
+      if (group->spans[middle].first <= offset)
+        left = middle + 1;
+      else
+        right = middle;
     }
+    *limit = left < group->span_count ? group->spans[left].first : 0;
   } else {
     *limit = 0;
     for (uint64_t n = uint64_t(offset) + 1; n <= group->last; ++n) {
@@ -150,15 +177,15 @@ bool DeltaCuConsumeIndex::BeginSpanLocked(
   // A constant-event run may intersect a previous affine group at a single
   // exact offset. Until the original sequence proves this is a fresh scope,
   // require another exact-key probe rather than spanning that hidden point.
-  if (has_affine_ && sequence <= max_affine_sequence_)
-    *limit = offset + 1;
-  *span = {lookup.event, sequence, offset, offset, Checksum(checksum),
-           Checksum(checksum)};
+  if (has_affine_ && sequence <= max_affine_sequence_) *limit = offset + 1;
+  const uint64_t value_checksum = Checksum(checksum);
+  *span = {lookup.event, sequence,       offset,
+           offset,       value_checksum, value_checksum};
   return true;
 }
 
 void DeltaCuConsumeIndex::SetBitmapBit(Group* group, uint32_t offset) {
-  const uint64_t index = uint64_t(offset) - group->first;
+  const uint64_t index = uint64_t(offset) - group->bitmap_base;
   group->bitmap[index / 64] |= uint64_t{1} << (index % 64);
 }
 
@@ -168,41 +195,122 @@ bool DeltaCuConsumeIndex::GetBitmapBit(const Group* group,
       offset > group->last) {
     return false;
   }
-  const uint64_t index = uint64_t(offset) - group->first;
+  const uint64_t index = uint64_t(offset) - group->bitmap_base;
   return (group->bitmap[index / 64] & (uint64_t{1} << (index % 64))) != 0;
+}
+
+bool DeltaCuConsumeIndex::BitmapRangeIntersects(const Group* group,
+                                                uint32_t first,
+                                                uint32_t last) const {
+  const uint64_t overlap_first = std::max<uint64_t>(first, group->first);
+  const uint64_t overlap_last = std::min<uint64_t>(last, group->last);
+  if (overlap_first > overlap_last) return false;
+  const uint64_t first_bit = overlap_first - group->bitmap_base;
+  const uint64_t last_bit = overlap_last - group->bitmap_base;
+  const uint64_t first_word = first_bit / 64;
+  const uint64_t last_word = last_bit / 64;
+  for (uint64_t word = first_word; word <= last_word; ++word) {
+    uint64_t mask = ~uint64_t{0};
+    if (word == first_word) mask &= ~uint64_t{0} << (first_bit % 64);
+    if (word == last_word) mask &= ~uint64_t{0} >> (63 - last_bit % 64);
+    if ((group->bitmap[word] & mask) != 0) return true;
+  }
+  return false;
+}
+
+void DeltaCuConsumeIndex::SetBitmapRange(Group* group, uint32_t first,
+                                         uint32_t last) {
+  const uint64_t first_bit = uint64_t(first) - group->bitmap_base;
+  const uint64_t last_bit = uint64_t(last) - group->bitmap_base;
+  const uint64_t first_word = first_bit / 64;
+  const uint64_t last_word = last_bit / 64;
+  for (uint64_t word = first_word; word <= last_word; ++word) {
+    if (word != first_word && word != last_word) {
+      group->bitmap[word] = ~uint64_t{0};
+      continue;
+    }
+    uint64_t mask = ~uint64_t{0};
+    if (word == first_word) mask &= ~uint64_t{0} << (first_bit % 64);
+    if (word == last_word) mask &= ~uint64_t{0} >> (63 - last_bit % 64);
+    group->bitmap[word] |= mask;
+  }
 }
 
 bool DeltaCuConsumeIndex::AddToSpanGroup(Group* group, const Span& span) {
   if (span.first > span.last) return false;
+  if (group->span_count != 0 && span.first > group->last) {
+    auto& last = group->spans[group->span_count - 1];
+    if (uint64_t(last.last) + 1 == span.first &&
+        (!group->key.affine ||
+         EndianSwapValue(DecodeFixed64(group->key.event.data())) + last.last !=
+             UINT64_MAX)) {
+      last.last = span.last;
+      last.last_checksum = span.last_checksum;
+      group->last = span.last;
+    } else {
+      if (group->span_count == group->span_capacity) {
+        const uint32_t capacity =
+            group->span_capacity == 0 ? 1 : group->span_capacity * 2;
+        auto* spans = reinterpret_cast<RunSpan*>(
+            allocator_->AllocateAligned(sizeof(RunSpan) * capacity));
+        memcpy(spans, group->spans, sizeof(RunSpan) * group->span_count);
+        group->spans = spans;
+        group->span_capacity = capacity;
+      }
+      group->spans[group->span_count++] = {
+          span.first, span.last, span.first_checksum, span.last_checksum};
+      group->last = span.last;
+    }
+    group->entries += uint64_t(span.last) - span.first + 1;
+    return true;
+  }
   uint32_t pos = 0;
-  while (pos < group->span_count && group->spans[pos].last < span.first) ++pos;
+  if (group->span_count <= 4) {
+    while (pos < group->span_count && group->spans[pos].last < span.first)
+      ++pos;
+  } else {
+    uint32_t left = 0;
+    uint32_t right = group->span_count;
+    while (left < right) {
+      const uint32_t middle = left + (right - left) / 2;
+      if (group->spans[middle].last < span.first)
+        left = middle + 1;
+      else
+        right = middle;
+    }
+    pos = left;
+  }
   if (pos > 0 && group->spans[pos - 1].last >= span.first) return false;
   if (pos < group->span_count && group->spans[pos].first <= span.last)
     return false;
 
   const bool merge_left =
       pos > 0 && uint64_t(group->spans[pos - 1].last) + 1 == span.first &&
-      (!span.affine || group->spans[pos - 1].EventAt(
-                           group->spans[pos - 1].last) != UINT64_MAX);
+      (!group->key.affine ||
+       EndianSwapValue(DecodeFixed64(group->key.event.data())) +
+               group->spans[pos - 1].last !=
+           UINT64_MAX);
   const bool merge_right =
       pos < group->span_count &&
       uint64_t(span.last) + 1 == group->spans[pos].first &&
-      (!span.affine || span.EventAt(span.last) != UINT64_MAX);
+      (!group->key.affine ||
+       EndianSwapValue(DecodeFixed64(group->key.event.data())) + span.last !=
+           UINT64_MAX);
   if (!merge_left && !merge_right) {
     if (group->span_count == group->span_capacity) {
-      const uint32_t capacity = group->span_capacity == 0
-                                    ? 4
-                                    : group->span_capacity * 2;
-      auto* spans = reinterpret_cast<Span*>(
-          allocator_->AllocateAligned(sizeof(Span) * capacity));
+      const uint32_t capacity =
+          group->span_capacity == 0 ? 1 : group->span_capacity * 2;
+      auto* spans = reinterpret_cast<RunSpan*>(
+          allocator_->AllocateAligned(sizeof(RunSpan) * capacity));
       if (group->span_count != 0)
-        memcpy(spans, group->spans, sizeof(Span) * group->span_count);
+        memcpy(spans, group->spans, sizeof(RunSpan) * group->span_count);
       group->spans = spans;
       group->span_capacity = capacity;
     }
     memmove(group->spans + pos + 1, group->spans + pos,
-            sizeof(Span) * (group->span_count - pos));
-    group->spans[pos] = span;
+            sizeof(RunSpan) * (group->span_count - pos));
+    group->spans[pos] = {span.first, span.last, span.first_checksum,
+                         span.last_checksum};
     ++group->span_count;
   } else if (merge_left) {
     auto& left = group->spans[pos - 1];
@@ -212,7 +320,7 @@ bool DeltaCuConsumeIndex::AddToSpanGroup(Group* group, const Span& span) {
       left.last = group->spans[pos].last;
       left.last_checksum = group->spans[pos].last_checksum;
       memmove(group->spans + pos, group->spans + pos + 1,
-              sizeof(Span) * (group->span_count - pos - 1));
+              sizeof(RunSpan) * (group->span_count - pos - 1));
       --group->span_count;
     }
   } else {
@@ -227,23 +335,32 @@ bool DeltaCuConsumeIndex::AddToSpanGroup(Group* group, const Span& span) {
 }
 
 void DeltaCuConsumeIndex::PromoteToBitmap(Group* group) {
-  if (group->key.affine || group->mode == Group::Mode::kBitmap || protection_ != 0 ||
-      group->span_count < 2 || BitmapWidth(group) > 65536) {
+  if (group->key.affine || group->mode == Group::Mode::kBitmap ||
+      protection_ != 0 || group->span_count < 2 || BitmapWidth(group) > 65536) {
     return;
   }
   const uint64_t words = BitmapWords(group);
   if (words * sizeof(uint64_t) >=
-          uint64_t(group->span_count) * sizeof(Span) ||
+          uint64_t(group->span_count) * sizeof(RunSpan) ||
       group->entries * 2 < BitmapWidth(group)) {
     return;
   }
   auto* bitmap = reinterpret_cast<uint64_t*>(
       allocator_->AllocateAligned(sizeof(uint64_t) * words));
+  const RunSpan* spans = group->spans;
   memset(bitmap, 0, sizeof(uint64_t) * words);
+  const uint64_t capacity_bits = words * 64;
+  const uint64_t slack = capacity_bits - BitmapWidth(group);
+  uint64_t bitmap_base =
+      group->first > slack / 2 ? uint64_t(group->first) - slack / 2 : 0;
+  const uint64_t required_end = uint64_t(group->last) + 1;
+  if (bitmap_base + capacity_bits < required_end)
+    bitmap_base = required_end - capacity_bits;
+  group->bitmap_base = static_cast<uint32_t>(bitmap_base);
+  group->bitmap_words = static_cast<uint32_t>(words);
   group->bitmap = bitmap;
   for (uint32_t n = 0; n < group->span_count; ++n) {
-    for (uint64_t offset = group->spans[n].first;
-         offset <= group->spans[n].last; ++offset) {
+    for (uint64_t offset = spans[n].first; offset <= spans[n].last; ++offset) {
       SetBitmapBit(group, static_cast<uint32_t>(offset));
       if (offset == UINT32_MAX) break;
     }
@@ -267,16 +384,16 @@ void DeltaCuConsumeIndex::DemoteBitmap(Group* group) {
     }
     if (offset == UINT32_MAX) break;
   }
-  auto* spans = reinterpret_cast<Span*>(
-      allocator_->AllocateAligned(sizeof(Span) * std::max(1U, count)));
+  auto* spans = reinterpret_cast<RunSpan*>(
+      allocator_->AllocateAligned(sizeof(RunSpan) * std::max(1U, count)));
   uint32_t n = 0;
   bool active = false;
-  Span current;
+  RunSpan current{};
   for (uint64_t offset = group->first; offset <= group->last; ++offset) {
     const uint32_t value = static_cast<uint32_t>(offset);
     const bool set = GetBitmapBit(group, value);
     if (set && !active) {
-      current = {group->key.event, group->key.sequence, value, value, 0, 0};
+      current = {value, value, 0, 0};
       active = true;
     } else if (set) {
       current.last = value;
@@ -287,11 +404,10 @@ void DeltaCuConsumeIndex::DemoteBitmap(Group* group) {
     if (offset == UINT32_MAX) break;
   }
   if (active) spans[n++] = current;
-  group->mode = Group::Mode::kSpans;
   group->spans = spans;
+  group->mode = Group::Mode::kSpans;
   group->span_count = n;
   group->span_capacity = std::max(1U, count);
-  group->bitmap = nullptr;
 }
 
 bool DeltaCuConsumeIndex::AddToBitmapGroup(Group* group, const Span& span) {
@@ -301,32 +417,52 @@ bool DeltaCuConsumeIndex::AddToBitmapGroup(Group* group, const Span& span) {
     DemoteBitmap(group);
     return AddToSpanGroup(group, span);
   }
-  for (uint64_t offset = span.first; offset <= span.last; ++offset) {
-    if (GetBitmapBit(group, static_cast<uint32_t>(offset))) return false;
-    if (offset == UINT32_MAX) break;
+  const uint64_t span_entries = uint64_t(span.last) - span.first + 1;
+  if (span_entries <= 4) {
+    for (uint64_t offset = span.first; offset <= span.last; ++offset) {
+      if (GetBitmapBit(group, static_cast<uint32_t>(offset))) return false;
+    }
+  } else if (BitmapRangeIntersects(group, span.first, span.last)) {
+    return false;
   }
-  if (new_first != group->first || new_last != group->last) {
+  const uint64_t capacity_end =
+      uint64_t(group->bitmap_base) + uint64_t(group->bitmap_words) * 64;
+  if (new_first < group->bitmap_base || new_last >= capacity_end) {
     const uint32_t old_first = group->first;
     const uint32_t old_last = group->last;
     const uint64_t width = new_last - new_first + 1;
-    const uint64_t words = (width + 63) / 64;
+    const uint64_t required_words = (width + 63) / 64;
+    const uint64_t words =
+        std::max(required_words,
+                 std::min<uint64_t>(uint64_t(group->bitmap_words) * 2, 1024));
     auto* bitmap = reinterpret_cast<uint64_t*>(
         allocator_->AllocateAligned(sizeof(uint64_t) * words));
     memset(bitmap, 0, sizeof(uint64_t) * words);
+    const uint64_t capacity_bits = words * 64;
+    const uint64_t slack = capacity_bits - width;
+    uint64_t bitmap_base = new_first > slack / 2 ? new_first - slack / 2 : 0;
+    const uint64_t required_end = new_last + 1;
+    if (bitmap_base + capacity_bits < required_end)
+      bitmap_base = required_end - capacity_bits;
     for (uint64_t offset = old_first; offset <= old_last; ++offset) {
       if (GetBitmapBit(group, static_cast<uint32_t>(offset))) {
-        const uint64_t index = offset - new_first;
+        const uint64_t index = offset - bitmap_base;
         bitmap[index / 64] |= uint64_t{1} << (index % 64);
       }
       if (offset == UINT32_MAX) break;
     }
-    group->first = static_cast<uint32_t>(new_first);
-    group->last = static_cast<uint32_t>(new_last);
     group->bitmap = bitmap;
+    group->bitmap_base = static_cast<uint32_t>(bitmap_base);
+    group->bitmap_words = static_cast<uint32_t>(words);
   }
-  for (uint64_t offset = span.first; offset <= span.last; ++offset) {
-    SetBitmapBit(group, static_cast<uint32_t>(offset));
-    if (offset == UINT32_MAX) break;
+  group->first = static_cast<uint32_t>(new_first);
+  group->last = static_cast<uint32_t>(new_last);
+  if (span_entries <= 4) {
+    for (uint64_t offset = span.first; offset <= span.last; ++offset) {
+      SetBitmapBit(group, static_cast<uint32_t>(offset));
+    }
+  } else {
+    SetBitmapRange(group, span.first, span.last);
   }
   group->entries += uint64_t(span.last) - span.first + 1;
   return true;
@@ -349,6 +485,7 @@ bool DeltaCuConsumeIndex::AddSpanLocked(const Span& span) {
   const bool inserted = AddToGroup(group, span);
   if (!inserted) return false;
   count_ += uint64_t(span.last) - span.first + 1;
+  min_sequence_ = std::min(min_sequence_, span.sequence);
   if (span.affine) {
     has_affine_ = true;
     max_affine_sequence_ = std::max(max_affine_sequence_, span.sequence);
@@ -361,9 +498,10 @@ bool DeltaCuConsumeIndex::AddSpanLocked(const Span& span) {
 }
 
 bool DeltaCuConsumeIndex::CrossKindDuplicate(const Span& span) const {
-  if ((!span.affine && (!has_affine_ ||
-                        span.sequence > max_affine_sequence_)) ||
-      (span.affine && span.sequence > max_constant_sequence_)) return false;
+  if ((!span.affine &&
+       (!has_affine_ || span.sequence > max_affine_sequence_)) ||
+      (span.affine && span.sequence > max_constant_sequence_))
+    return false;
   Key lower{};
   lower.affine = !span.affine;
   lower.sequence = kMaxSequenceNumber;
@@ -374,11 +512,10 @@ bool DeltaCuConsumeIndex::CrossKindDuplicate(const Span& span) const {
     if (group.key.sequence != span.sequence) continue;
     Span identity{group.key.event, group.key.sequence, 0, 0, 0, 0,
                   group.key.affine};
-    const uint64_t offset = span.affine
-        ? identity.EventAt(0) - span.EventAt(0)
-        : span.EventAt(0) - identity.EventAt(0);
-    if (offset <= UINT32_MAX && offset >= span.first &&
-        offset <= span.last && GroupContains(&group, uint32_t(offset)))
+    const uint64_t offset = span.affine ? identity.EventAt(0) - span.EventAt(0)
+                                        : span.EventAt(0) - identity.EventAt(0);
+    if (offset <= UINT32_MAX && offset >= span.first && offset <= span.last &&
+        GroupContains(&group, uint32_t(offset)))
       return true;
   }
   return false;
@@ -387,6 +524,9 @@ bool DeltaCuConsumeIndex::CrossKindDuplicate(const Span& span) const {
 bool DeltaCuConsumeIndex::GroupContains(const Group* group,
                                         uint32_t offset) const {
   if (group->mode == Group::Mode::kBitmap) return GetBitmapBit(group, offset);
+  if (group->span_count == 1) {
+    return offset >= group->spans[0].first && offset <= group->spans[0].last;
+  }
   uint32_t left = 0;
   uint32_t right = group->span_count;
   while (left < right) {
@@ -404,8 +544,13 @@ bool DeltaCuConsumeIndex::GroupContains(const Group* group,
 
 bool DeltaCuConsumeIndex::GroupSpanAt(const Group* group, uint32_t offset,
                                       Span* span) const {
-  if (!GroupContains(group, offset)) return false;
   if (group->mode == Group::Mode::kSpans) {
+    if (group->span_count == 1) {
+      const auto& candidate = group->spans[0];
+      if (offset < candidate.first || offset > candidate.last) return false;
+      *span = MakeSpan(group, candidate);
+      return true;
+    }
     uint32_t left = 0;
     uint32_t right = group->span_count;
     while (left < right) {
@@ -416,12 +561,13 @@ bool DeltaCuConsumeIndex::GroupSpanAt(const Group* group, uint32_t offset,
       else if (offset > candidate.last)
         left = middle + 1;
       else {
-        *span = candidate;
+        *span = MakeSpan(group, candidate);
         return true;
       }
     }
     return false;
   }
+  if (!GetBitmapBit(group, offset)) return false;
   uint32_t first = offset;
   while (first > group->first && GetBitmapBit(group, first - 1)) --first;
   uint32_t last = offset;
@@ -433,8 +579,8 @@ bool DeltaCuConsumeIndex::GroupSpanAt(const Group* group, uint32_t offset,
 void DeltaCuConsumeIndex::AppendGroupSpans(const Group* group,
                                            std::vector<Span>* spans) const {
   if (group->mode == Group::Mode::kSpans) {
-    spans->insert(spans->end(), group->spans,
-                  group->spans + group->span_count);
+    for (uint32_t n = 0; n < group->span_count; ++n)
+      spans->push_back(MakeSpan(group, group->spans[n]));
     return;
   }
   bool active = false;
@@ -457,25 +603,29 @@ void DeltaCuConsumeIndex::AppendGroupSpans(const Group* group,
 }
 
 DeltaCuConsumeIndex::Span DeltaCuConsumeIndex::MakeSpan(
-    const Group* group, uint32_t first, uint32_t last) const {
-  return {group->key.event, group->key.sequence, first, last, 0, 0};
+    const Group* group, const RunSpan& span) const {
+  return {group->key.event, group->key.sequence, span.first, span.last,
+          span.first_checksum, span.last_checksum, group->key.affine};
 }
 
 bool DeltaCuConsumeIndex::ContainsLocked(const Slice& key,
                                          SequenceNumber sequence) const {
+  if (sequence < min_sequence_) return false;
   Key lookup;
   memcpy(lookup.event.data(), key.data() + 20, 8);
   lookup.sequence = sequence;
-  auto* group = FindGroup(lookup);
   const uint32_t offset = Offset(key);
-  if (group != nullptr && GroupContains(group, offset)) return true;
+  if (sequence <= max_constant_sequence_) {
+    auto* group = FindGroup(lookup);
+    if (group != nullptr && GroupContains(group, offset)) return true;
+  }
   if (!has_affine_ || sequence > max_affine_sequence_) return false;
   Span identity{lookup.event, sequence, 0, 0, 0, 0};
   const uint64_t intercept = identity.EventAt(0) - offset;
   lookup.affine = true;
   for (unsigned n = 0; n < 8; ++n)
     lookup.event[n] = char(intercept >> (56 - 8 * n));
-  group = FindGroup(lookup);
+  auto* group = FindGroup(lookup);
   return group != nullptr && GroupContains(group, offset);
 }
 
@@ -506,6 +656,7 @@ Status DeltaCuConsumeIndex::Snapshot(std::vector<Span>* spans) const {
   spans->clear();
   {
     std::lock_guard<SpinMutex> lock(*writer_);
+    spans->reserve(spans->size() + group_count_);
     Runs::Iterator iter(&runs_);
     for (iter.SeekToFirst(); iter.Valid(); iter.Next()) {
       const auto& group = *reinterpret_cast<const Group*>(iter.key());

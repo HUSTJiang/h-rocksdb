@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <limits>
 #include <vector>
 
 #include "memtable/inlineskiplist.h"
@@ -31,6 +32,13 @@ class DeltaCuConsumeIndex {
                       SpinMutex* writer = nullptr);
   bool Add(const Slice& key, SequenceNumber sequence, const char* checksum);
   bool Contains(const Slice& key, SequenceNumber sequence) const;
+  // Caller holds the CU writer. This cheap sequence envelope avoids a
+  // skip-list lookup when no consume with this sequence can exist.
+  bool MayContainSequence(SequenceNumber sequence) const {
+    return sequence >= min_sequence_ &&
+           (sequence <= max_constant_sequence_ ||
+            sequence <= max_affine_sequence_);
+  }
   // The CU installer already holds the supplied writer across encoding and
   // verification. These forms reuse it rather than nesting a second lock.
   bool AddLocked(const Slice& key, SequenceNumber sequence,
@@ -100,6 +108,12 @@ class DeltaCuConsumeIndex {
     SequenceNumber sequence;
     bool affine = false;
   };
+  // Group identity is stored once in Key, so an internal run only needs its
+  // offset bounds and endpoint checksums. Public snapshots expand it to Span.
+  struct RunSpan {
+    uint32_t first, last;
+    uint64_t first_checksum, last_checksum;
+  };
   struct Group {
     Key key;  // InlineSkipList key starts here and never changes.
     enum class Mode : uint8_t { kSpans, kBitmap };
@@ -108,11 +122,13 @@ class DeltaCuConsumeIndex {
     uint32_t last = 0;
     uint32_t span_count = 0;
     uint32_t span_capacity = 0;
+    uint32_t bitmap_base = 0;
+    uint32_t bitmap_words = 0;
     uint64_t entries = 0;
-    Span* spans = nullptr;
-    uint64_t* bitmap = nullptr;
-    uint64_t first_checksum = 0;
-    uint64_t last_checksum = 0;
+    union {
+      RunSpan* spans = nullptr;
+      uint64_t* bitmap;
+    };
   };
   struct Compare {
     using DecodedType = Slice;
@@ -138,9 +154,12 @@ class DeltaCuConsumeIndex {
   bool CrossKindDuplicate(const Span& span) const;
   bool GroupSpanAt(const Group* group, uint32_t offset, Span* span) const;
   void AppendGroupSpans(const Group* group, std::vector<Span>* spans) const;
-  Span MakeSpan(const Group* group, uint32_t first, uint32_t last) const;
+  Span MakeSpan(const Group* group, const RunSpan& span) const;
   void SetBitmapBit(Group* group, uint32_t offset);
   bool GetBitmapBit(const Group* group, uint32_t offset) const;
+  bool BitmapRangeIntersects(const Group* group, uint32_t first,
+                             uint32_t last) const;
+  void SetBitmapRange(Group* group, uint32_t first, uint32_t last);
   uint64_t BitmapWidth(const Group* group) const {
     return uint64_t(group->last) - group->first + 1;
   }
@@ -151,9 +170,12 @@ class DeltaCuConsumeIndex {
   const size_t protection_;
   Allocator* const allocator_;
   Runs runs_;
+  void* insert_hint_ = nullptr;
   mutable SpinMutex own_writer_;
   SpinMutex* const writer_;
+  size_t group_count_ = 0;
   uint64_t count_ = 0;
+  SequenceNumber min_sequence_ = std::numeric_limits<SequenceNumber>::max();
   SequenceNumber max_constant_sequence_ = 0;
   SequenceNumber max_affine_sequence_ = 0;
   bool has_affine_ = false;

@@ -362,6 +362,16 @@ class MemTableRep {
   virtual Iterator* GetDataIterator(Arena* arena = nullptr) {
     return GetIterator(arena);
   }
+  // Maintenance hints, not deletion proofs. One entry covers 16 existing
+  // 256-offset Pages. Storage belongs to the rep, outside its payload Arena.
+  struct DeltaLifecycleSegment {
+    std::array<char, 16> cu;
+    uint32_t segment;
+    uint32_t consume_observations;
+    uint64_t allocated_data_bytes;
+  };
+  virtual void AppendDeltaLifecycleSegments(
+      std::vector<DeltaLifecycleSegment>*) const {}
   virtual bool GetConsumeSpans(std::vector<ConsumeSpan>* spans) const {
     spans->clear();
     return false;

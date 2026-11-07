@@ -717,6 +717,11 @@ class VersionStorageInfo {
 
   bool delta_local_lifecycle_ = false;
 
+  // Smallest visibility boundary among Delta SSTs not yet eligible for local
+  // cleanup. Snapshot advancement only needs to rescan the files when it moves
+  // past this sequence number.
+  SequenceNumber delta_cleanup_snapshot_boundary_ = kMaxSequenceNumber;
+
   // Level that should be compacted next and its compaction score.
   // Score < 1 means compaction is not strictly needed.  These fields
   // are initialized by ComputeCompactionScore.

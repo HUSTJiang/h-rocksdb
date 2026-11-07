@@ -269,6 +269,11 @@ MemTable::MemTableStats MemTableListVersion::ApproximateStats(
   return total_stats;
 }
 
+void MemTableListVersion::AppendDeltaLifecycleSegments(
+    std::vector<MemTableRep::DeltaLifecycleSegment>* output) const {
+  for (const auto* mem : memlist_) mem->AppendDeltaLifecycleSegments(output);
+}
+
 uint64_t MemTableListVersion::GetTotalNumDeletes() const {
   uint64_t total_num = 0;
   for (auto& m : memlist_) {

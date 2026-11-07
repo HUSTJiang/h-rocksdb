@@ -65,6 +65,7 @@ class DeltaCuConsume {
   size_t ApproximateMemoryUsage() const;
 
  private:
+  template <bool Immutable>
   friend class DeltaCuConsumeIterator;
   friend class DeltaCuConsumePointIterator;
   struct Key {
@@ -96,7 +97,12 @@ class DeltaCuConsume {
   static bool DenseBitmap(const std::vector<Range>& ranges, uint32_t* first,
                           uint32_t* last, SequenceNumber* sequence);
   using Groups = std::map<Key, RangeSet>;
+  using ReadGroups = std::vector<std::pair<Key, RangeSet>>;
+  const RangeSet* FindRanges(const Key& key) const;
   Groups groups_;
+  // Builders need insertion; immutable cached pages need only binary search
+  // and ordered traversal. No tree nodes survive decoding into this array.
+  ReadGroups read_groups_;
   Groups::iterator last_ = groups_.end();
   uint64_t count_ = 0;
   uint64_t encoded_bound_ = 16;
@@ -104,17 +110,48 @@ class DeltaCuConsume {
   bool has_affine_ = false;
 };
 
-// Only page fences/handles remain resident in a table reader. Encoded facts
-// are normal checksummed/cacheable SST blocks, loaded one page at a time.
+struct DeltaCuPage {
+  std::array<char, 36> first, last;
+  BlockHandle handle;
+  uint64_t entries = 0;
+  bool coverage_hint = false;
+};
+
+// Both DATA block metadata and consume-page metadata use the same bounded
+// directory nodes. Branch ranges count physical pages, not logical deletes.
+// The two channels keep their natural boundaries; no span alignment/expansion.
+class DeltaCuDirectoryNode {
+ public:
+  static constexpr size_t kFanout = 128;
+  struct Child {
+    std::array<char, 36> first, last;
+    BlockHandle handle;
+    uint64_t begin = 0, count = 0, entries = 0;
+  };
+  bool consumption = true;
+  uint32_t height = 0;
+  uint64_t entries = 0;
+  std::vector<DeltaCuPage> pages;
+  std::vector<Child> children;
+  uint64_t NumPages() const;
+  const std::array<char, 36>& First() const;
+  const std::array<char, 36>& Last() const;
+  void EncodeTo(std::string* output) const;
+  Status DecodeFrom(const Slice& encoded, uint64_t file_size);
+  size_t ApproximateMemoryUsage() const;
+};
+
+// Only a bounded root remains resident in new table readers. Directory nodes
+// and encoded facts are checksummed/cacheable blocks. Legacy flat roots still
+// read directly without rebuilding another directory.
 class DeltaCuConsumePages {
  public:
   static constexpr const char* kProperty = "rocksdb.delta.cu.consume.pages.v3";
   static constexpr size_t kPageBytes = 16 * 1024;
-  struct Page {
-    std::array<char, 36> first, last;
-    BlockHandle handle;
-    uint64_t entries = 0;
-    bool coverage_hint = false;
+  using Page = DeltaCuPage;
+  struct Lookup {
+    CachableEntry<DeltaCuDirectoryNode> leaf;
+    uint64_t begin = 0;
   };
   class Reader {
    public:
@@ -122,18 +159,27 @@ class DeltaCuConsumePages {
     virtual Status ReadConsumePage(
         const ReadOptions& options, const Page& page,
         CachableEntry<DeltaCuConsume>* output) const = 0;
+    virtual Status ReadDirectoryNode(
+        const ReadOptions&, const BlockHandle&,
+        CachableEntry<DeltaCuDirectoryNode>*) const {
+      return Status::NotSupported("Delta CU directory reader");
+    }
   };
   void EncodeTo(std::string* output) const;
   Status DecodeFrom(const Slice& encoded, uint64_t file_size);
   uint64_t NumEntries() const { return count_; }
-  size_t ApproximateMemoryUsage() const {
-    return sizeof(*this) + pages_.capacity() * sizeof(Page) +
-           partitions_.capacity() * sizeof(size_t);
+  size_t NumPages() const { return static_cast<size_t>(root_.NumPages()); }
+  void SetRoot(DeltaCuDirectoryNode&& root) {
+    count_ = root.entries;
+    root_ = std::move(root);
   }
-  const std::vector<Page>& pages() const { return pages_; }
+  size_t ApproximateMemoryUsage() const {
+    return sizeof(*this) + root_.ApproximateMemoryUsage() - sizeof(root_);
+  }
+  const std::vector<Page>& pages() const { return root_.pages; }
   void AddPage(const Page& page) {
-    pages_.push_back(page);
-    partitions_.clear();
+    root_.pages.push_back(page);
+    root_.entries += page.entries;
     count_ += page.entries;
   }
   InternalIterator* NewIterator(const Reader* reader,
@@ -153,35 +199,31 @@ class DeltaCuConsumePages {
       SequenceNumber* sequence, bool* found, size_t page_begin = 0,
       size_t page_end = SIZE_MAX) const;
   bool LocateCU(const Slice& cu, size_t* page_begin, size_t* page_end) const;
+  Status GetPage(const Reader* reader, const ReadOptions& options, size_t index,
+                 Lookup* lookup, const Page** page) const;
+  // upper=false searches last fences >= key; upper=true searches first
+  // fences > key. Each level visits one node, independently of history size.
+  Status FindBound(const Reader* reader, const ReadOptions& options,
+                   const Slice& key, bool upper, bool user_key_only,
+                   SequenceNumber global, size_t begin, size_t end,
+                   Lookup* lookup, size_t* index) const;
+  bool GetSeekBound(const Slice& target, bool reverse, SequenceNumber global,
+                    std::string* bound) const;
+  const DeltaCuDirectoryNode& root() const { return root_; }
 
  private:
-  std::vector<Page> pages_;
-  // Rebuilt from the immutable page root; each entry starts a fixed-size
-  // page group and is used only to narrow large-file CU lookups.
-  std::vector<size_t> partitions_;
+  DeltaCuDirectoryNode root_;
   uint64_t count_ = 0;
 };
 
-// Bounded, conservative ranges for groups of adjacent native data blocks.
-// The anchor is the first real data-block handle in the group; a miss or an
-// unsupported index layout leaves the native index iterator authoritative.
-class DeltaCuDataBlockGroups {
+class DeltaCuJointDirectory {
  public:
-  static constexpr const char* kProperty =
-      "rocksdb.delta.cu.data.block.groups.v1";
-  struct Group {
-    std::array<char, 16> first_cu{};
-    std::array<char, 16> last_cu{};
-    BlockHandle anchor;
-  };
+  static constexpr const char* kProperty = "rocksdb.delta.cu.directory.v1";
+  static void EncodeTo(const DeltaCuDirectoryNode& data,
+                       const DeltaCuDirectoryNode& consumption,
+                       std::string* output);
   Status DecodeFrom(const Slice& encoded, uint64_t file_size);
-  bool Locate(const Slice& cu, const Group** group) const;
-  size_t ApproximateMemoryUsage() const {
-    return sizeof(*this) + groups_.capacity() * sizeof(Group);
-  }
-
- private:
-  std::vector<Group> groups_;
+  DeltaCuConsumePages data, consumption;
 };
 
 // Pages are encoded at their unit budget while receiving the original sorted
@@ -198,11 +240,17 @@ class DeltaCuConsumePagesBuilder {
                uint32_t first, uint32_t last);
   bool AddAffineSpan(const Slice& cu, const Slice& intercept,
                      SequenceNumber sequence, uint32_t first, uint32_t last);
-  // Observe native data keys while the matching Delta table is built. An
-  // exact consume page remains eligible only when no unconsumed event falls
-  // inside its CU/offset envelope.
+  // Observe the sorted data stream and invalidate only overlapping exact
+  // coverage pages. The cursor keeps the common monotonic path linear.
   void ObserveDataKey(const Slice& user_key);
-  void DisableCoverageHints() { coverage_allowed_ = false; }
+  // A mixed DATA/consume file cannot use exact coverage hints. Invalidate
+  // already buffered pages and keep later pages hint-free as well.
+  void DisableCoverageHints() {
+    if (!coverage_allowed_) return;
+    coverage_allowed_ = false;
+    current_coverage_valid_ = false;
+    for (auto& buffer : buffers_) buffer.page.coverage_hint = false;
+  }
   uint64_t NumEntries() const { return count_; }
   uint64_t AffineEntries() const { return affine_entries_; }
   uint64_t AffineRuns() const { return affine_runs_; }
@@ -217,6 +265,9 @@ class DeltaCuConsumePagesBuilder {
   std::unique_ptr<DeltaCuConsume> current_;
   std::array<char, 36> first_;
   std::vector<Buffer> buffers_;
+  std::array<char, 28> last_observed_data_key_{};
+  size_t coverage_cursor_ = 0;
+  bool has_last_observed_data_key_ = false;
   bool current_coverage_valid_ = true;
   bool current_affine_ = false;
   bool coverage_allowed_ = true;

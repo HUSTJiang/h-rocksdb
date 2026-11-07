@@ -276,11 +276,6 @@ class BlockBasedTableBuilder::BlockBasedTablePropertiesCollector
 };
 
 struct BlockBasedTableBuilder::Rep {
-  struct CuDataBlockGroup {
-    std::array<char, 16> first_cu{};
-    std::array<char, 16> last_cu{};
-    BlockHandle anchor;
-  };
   const ImmutableOptions ioptions;
   const MutableCFOptions moptions;
   const BlockBasedTableOptions table_options;
@@ -296,9 +291,8 @@ struct BlockBasedTableBuilder::Rep {
   BlockBuilder range_del_block;
   std::unique_ptr<DeltaCuConsumePagesBuilder> cu_consume;
   std::string cu_data_block_first_key;
-  std::vector<CuDataBlockGroup> cu_data_block_groups;
-  CuDataBlockGroup cu_data_block_group;
-  size_t cu_data_block_group_size = 0;
+  std::vector<DeltaCuPage> cu_data_blocks;
+  DeltaCuDirectoryNode cu_data_directory, cu_consume_directory;
 
   InternalKeySliceTransform internal_prefix_transform;
   std::unique_ptr<IndexBuilder> index_builder;
@@ -381,43 +375,12 @@ struct BlockBasedTableBuilder::Rep {
                          const Slice& last_internal_key,
                          const BlockHandle& handle) {
     if (!cu_consume || first_key.size() != 36 ||
-        last_internal_key.size() != 36)
-      return;
-    if (cu_data_block_group_size == 0) {
-      memcpy(cu_data_block_group.first_cu.data(), first_key.data(), 16);
-      cu_data_block_group.anchor = handle;
-    }
-    memcpy(cu_data_block_group.last_cu.data(), last_internal_key.data(), 16);
-    if (++cu_data_block_group_size == 16) {
-      cu_data_block_groups.push_back(cu_data_block_group);
-      CompactCuDataBlockGroupsIfNeeded();
-      cu_data_block_group = CuDataBlockGroup{};
-      cu_data_block_group_size = 0;
-    }
-  }
-
-  void CompactCuDataBlockGroupsIfNeeded() {
-    constexpr size_t kMaxBufferedGroups = 128;
-    if (cu_data_block_groups.size() <= kMaxBufferedGroups) return;
-    std::vector<CuDataBlockGroup> compacted;
-    compacted.reserve(kMaxBufferedGroups / 2);
-    for (size_t i = 0; i < cu_data_block_groups.size(); i += 2) {
-      CuDataBlockGroup merged = cu_data_block_groups[i];
-      if (i + 1 < cu_data_block_groups.size()) {
-        merged.last_cu = cu_data_block_groups[i + 1].last_cu;
-      }
-      compacted.push_back(merged);
-    }
-    cu_data_block_groups.swap(compacted);
-  }
-
-  void FinishCuDataBlockGroup() {
-    if (cu_data_block_group_size != 0) {
-      cu_data_block_groups.push_back(cu_data_block_group);
-      CompactCuDataBlockGroupsIfNeeded();
-      cu_data_block_group = CuDataBlockGroup{};
-      cu_data_block_group_size = 0;
-    }
+        last_internal_key.size() != 36) return;
+    DeltaCuPage page;
+    memcpy(page.first.data(), first_key.data(), 36);
+    memcpy(page.last.data(), last_internal_key.data(), 36);
+    page.handle = handle;
+    cu_data_blocks.push_back(page);
   }
 
   Status GetStatus() {
@@ -1052,10 +1015,6 @@ Status BlockBasedTableBuilder::AddConsumeSpan(const Slice& cu,
   return status();
 }
 
-void BlockBasedTableBuilder::ObserveDeltaDataKey(const Slice& user_key) {
-  if (rep_->cu_consume) rep_->cu_consume->ObserveDataKey(user_key);
-}
-
 Status BlockBasedTableBuilder::AddAffineConsumeSpan(
     const Slice& cu, const Slice& intercept, SequenceNumber sequence,
     uint32_t first, uint32_t last) {
@@ -1071,6 +1030,10 @@ Status BlockBasedTableBuilder::AddAffineConsumeSpan(
   uint64_t observed = count;
   TEST_SYNC_POINT_CALLBACK("BlockBasedTableBuilder::AffineConsumeEntries", &observed);
   return status();
+}
+
+void BlockBasedTableBuilder::ObserveDeltaDataKey(const Slice& user_key) {
+  if (rep_->cu_consume) rep_->cu_consume->ObserveDataKey(user_key);
 }
 
 bool BlockBasedTableBuilder::SupportsDirectConsume() const {
@@ -1848,35 +1811,6 @@ void BlockBasedTableBuilder::WritePropertiesBlock(
         !rep_->index_builder->seperator_is_key_plus_seq();
     rep_->props.index_value_is_delta_encoded =
         rep_->use_delta_encoding_for_index_values;
-    if (rep_->cu_consume && rep_->cu_consume->NumEntries() != 0 &&
-        !rep_->cu_data_block_groups.empty()) {
-      // Keep the root bounded independently of file size. When there are too
-      // many small groups, adjacent groups become one conservative CU range
-      // anchored at the first physical block.
-      constexpr size_t kMaxGroups = 64;
-      const size_t merge = std::max<size_t>(
-          1, (rep_->cu_data_block_groups.size() + kMaxGroups - 1) /
-                 kMaxGroups);
-      std::string encoded;
-      encoded.push_back(1);
-      const size_t count =
-          (rep_->cu_data_block_groups.size() + merge - 1) / merge;
-      PutVarint32(&encoded, static_cast<uint32_t>(count));
-      for (size_t begin = 0; begin < rep_->cu_data_block_groups.size();
-           begin += merge) {
-        const auto& first = rep_->cu_data_block_groups[begin];
-        const auto& last = rep_->cu_data_block_groups[
-            std::min(begin + merge, rep_->cu_data_block_groups.size()) - 1];
-        encoded.append(first.first_cu.data(), first.first_cu.size());
-        encoded.append(last.last_cu.data(), last.last_cu.size());
-        first.anchor.EncodeTo(&encoded);
-      }
-      constexpr const char* kCuDataBlockGroupsProperty =
-          "rocksdb.delta.cu.data.block.groups.v1";
-      rep_->props.user_collected_properties[kCuDataBlockGroupsProperty] =
-          encoded;
-      property_block_builder.Add(kCuDataBlockGroupsProperty, encoded);
-    }
     if (rep_->sampled_input_data_bytes > 0) {
       rep_->props.slow_compression_estimated_data_size = static_cast<uint64_t>(
           static_cast<double>(rep_->sampled_output_slow_data_bytes) /
@@ -1903,12 +1837,11 @@ void BlockBasedTableBuilder::WritePropertiesBlock(
     property_block_builder.AddTableProperty(rep_->props);
     if (rep_->cu_consume && rep_->cu_consume->NumEntries()) {
       std::string encoded;
-      rep_->cu_consume->root().EncodeTo(&encoded);
-      TEST_SYNC_POINT_CALLBACK("DeltaCuTableBuilder::ConsumeRoot:Encoded",
-                               &encoded);
-      rep_->props.user_collected_properties[DeltaCuConsumePages::kProperty] =
-          encoded;
-      property_block_builder.Add(DeltaCuConsumePages::kProperty, encoded);
+      DeltaCuJointDirectory::EncodeTo(rep_->cu_data_directory,
+                                       rep_->cu_consume_directory, &encoded);
+      TEST_SYNC_POINT_CALLBACK("DeltaCuTableBuilder::JointRoot:Encoded", &encoded);
+      rep_->props.user_collected_properties[DeltaCuJointDirectory::kProperty] = encoded;
+      property_block_builder.Add(DeltaCuJointDirectory::kProperty, encoded);
       // Audit physical affine encoding separately from logical deletions.
       for (const auto& metric :
            {std::make_pair("rocksdb.delta.consume.affine.entries",
@@ -2199,7 +2132,6 @@ Status BlockBasedTableBuilder::Finish() {
           &r->last_key, nullptr /* no next data block */, r->pending_handle);
     }
   }
-  if (r->cu_consume) r->FinishCuDataBlockGroup();
 
   if (r->cu_consume && r->cu_consume->NumEntries()) {
     r->cu_consume->FinishPage();
@@ -2230,6 +2162,81 @@ Status BlockBasedTableBuilder::Finish() {
       std::string().swap(buffer.encoded);
       page_block.Reset();
     }
+  }
+
+  if (r->cu_consume && r->cu_consume->NumEntries() && ok()) {
+    // Both channels use one node format and the existing checksummed writer.
+    // Only bounded roots live in properties; all other nodes are cacheable
+    // SST blocks. Native INDEX remains available for ordinary tools/iteration.
+    auto write_node = [&](const DeltaCuDirectoryNode& node, uint64_t begin) {
+      std::string encoded;
+      node.EncodeTo(&encoded);
+      BlockBuilder block(1);
+      const InternalKey key(Slice(), 0, kTypeValue);
+      block.Add(key.Encode(), encoded);
+      const Slice contents = block.Finish();
+      const uint64_t data_size = r->props.data_size;
+      const uint64_t data_blocks = r->props.num_data_blocks;
+      if (r->IsParallelCompressionEnabled()) {
+        r->pc_rep->file_size_estimator.EmitBlock(contents.size(), r->get_offset());
+        r->pc_rep->file_size_estimator.SetCurrBlockUncompSize(contents.size());
+      }
+      DeltaCuDirectoryNode::Child child;
+      child.first = node.First();
+      child.last = node.Last();
+      child.begin = begin;
+      child.count = node.NumPages();
+      child.entries = node.entries;
+      WriteBlock(contents, &child.handle, BlockType::kData);
+      r->props.data_size = data_size;
+      r->props.num_data_blocks = data_blocks;
+      return child;
+    };
+    auto build_directory = [&](const std::vector<DeltaCuPage>& pages,
+                                bool consumption, DeltaCuDirectoryNode* root) {
+      constexpr size_t fanout = DeltaCuDirectoryNode::kFanout;
+      root->consumption = consumption;
+      if (pages.size() <= fanout) {
+        root->pages = pages;
+        for (const auto& page : pages) root->entries += page.entries;
+        return;
+      }
+      std::vector<DeltaCuDirectoryNode::Child> children;
+      children.reserve((pages.size() + fanout - 1) / fanout);
+      for (size_t begin = 0; begin < pages.size() && ok(); begin += fanout) {
+        DeltaCuDirectoryNode node;
+        node.consumption = consumption;
+        node.pages.assign(pages.begin() + begin,
+                          pages.begin() + std::min(begin + fanout, pages.size()));
+        for (const auto& page : node.pages) node.entries += page.entries;
+        children.push_back(write_node(node, begin));
+      }
+      uint32_t height = 1;
+      while (children.size() > fanout && ok()) {
+        std::vector<DeltaCuDirectoryNode::Child> parents;
+        parents.reserve((children.size() + fanout - 1) / fanout);
+        for (size_t begin = 0; begin < children.size() && ok(); begin += fanout) {
+          DeltaCuDirectoryNode node;
+          node.height = height;
+          node.consumption = consumption;
+          node.children.assign(children.begin() + begin,
+              children.begin() + std::min(begin + fanout, children.size()));
+          for (const auto& child : node.children) node.entries += child.entries;
+          parents.push_back(write_node(node, node.children.front().begin));
+        }
+        children = std::move(parents);
+        ++height;
+      }
+      root->height = height;
+      root->children = std::move(children);
+      for (const auto& child : root->children) root->entries += child.entries;
+    };
+    build_directory(r->cu_data_blocks, false, &r->cu_data_directory);
+    if (ok()) build_directory(r->cu_consume->root().pages(), true,
+                              &r->cu_consume_directory);
+    // Metadata inputs have been persisted; do not retain a duplicate full
+    // DATA directory while writing properties and installing the table.
+    std::vector<DeltaCuPage>().swap(r->cu_data_blocks);
   }
 
   // Write meta blocks, metaindex block and footer in the following order.

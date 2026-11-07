@@ -3511,6 +3511,7 @@ void VersionStorageInfo::ComputeCompactionScore(
 
 void VersionStorageInfo::ComputeFilesMarkedForCompaction() {
   files_marked_for_compaction_.clear();
+  delta_cleanup_snapshot_boundary_ = kMaxSequenceNumber;
   int last_qualify_level = 0;
 
   // Do not include files from the last level with data
@@ -3525,8 +3526,24 @@ void VersionStorageInfo::ComputeFilesMarkedForCompaction() {
 
   for (int level = 0; level <= last_qualify_level; level++) {
     for (auto* f : files_[level]) {
-      if (!f->being_compacted && f->marked_for_compaction) {
+      // A small consume SST can overlap older DATA below it without reaching
+      // L0's file-count trigger. It is not bottommost, so bottommost-only GC
+      // would leave this debt indefinitely. Use the ordinary overlap-expanded
+      // compaction picker once its pinned visibility boundary has advanced.
+      const bool delta_cleanup = delta_local_lifecycle_ &&
+          f->num_deletions != 0 &&
+          f->fd.largest_seqno < oldest_snapshot_seqnum_ &&
+          f->bottommost_reclaim_snapshot < oldest_snapshot_seqnum_;
+      if (!f->being_compacted && (f->marked_for_compaction || delta_cleanup)) {
         files_marked_for_compaction_.emplace_back(level, f);
+      } else if (delta_local_lifecycle_ && !f->being_compacted &&
+                 !f->marked_for_compaction && f->num_deletions != 0) {
+        // Eligibility changes only when the oldest snapshot moves beyond
+        // both sequence boundaries. Keep the earliest such boundary so the
+        // snapshot-release hot path can avoid scanning every Delta SST.
+        delta_cleanup_snapshot_boundary_ = std::min(
+            delta_cleanup_snapshot_boundary_,
+            std::max(f->fd.largest_seqno, f->bottommost_reclaim_snapshot));
       }
     }
   }
@@ -4099,6 +4116,10 @@ void VersionStorageInfo::GenerateFileLocationIndex() {
 void VersionStorageInfo::UpdateOldestSnapshot(SequenceNumber seqnum) {
   assert(seqnum >= oldest_snapshot_seqnum_);
   oldest_snapshot_seqnum_ = seqnum;
+  if (delta_local_lifecycle_ &&
+      seqnum > delta_cleanup_snapshot_boundary_) {
+    ComputeFilesMarkedForCompaction();
+  }
   if (oldest_snapshot_seqnum_ > bottommost_files_mark_threshold_) {
     ComputeBottommostFilesMarkedForCompaction();
   }

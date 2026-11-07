@@ -274,6 +274,8 @@ class ColumnFamilyData {
   SequenceNumber delta_last_reclaim_snapshot = 0;
   SequenceNumber delta_last_reclaim_native_snapshot = 0;
   SequenceNumber delta_last_disk_snapshot = 0;
+  uint64_t delta_reclaim_input_entries = 0;
+  uint64_t delta_reclaim_input_mem_id = UINT64_MAX;
   // A persistent flush can arrive while a reclaim job is already running.
   // Keep its memtable-ID boundary until those generations leave RAM.
   uint64_t delta_persist_through_mem_id = UINT64_MAX;

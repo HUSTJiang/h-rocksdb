@@ -404,7 +404,8 @@ class DBImpl : public DB {
 
   virtual Status PauseBackgroundWork() override;
   // Internal GaussDB post-commit hint. Never changes commit status or waits
-  // for merge/snapshot retirement; background work uses the native checker.
+  // for merge/snapshot retirement. Commits only publish candidates; the
+  // periodic sweep coalesces them and uses the native snapshot checker.
   void MaybeReclaimDeltaMemory(uint32_t column_family_id,
                                SequenceNumber cleanup_sequence,
                                bool periodic_tail = false);

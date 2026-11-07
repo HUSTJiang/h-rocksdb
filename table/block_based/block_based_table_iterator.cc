@@ -300,7 +300,7 @@ bool BlockBasedTableIterator::SeekFromDataBlockAnchor(
   // The regular iterator's prefix and bound checks depend on the index
   // iterator. Anchors are only valid for an unbounded total-order seek; all
   // other reads retain the authoritative index path.
-  if (target.size() != 36 || prefix_extractor_ != nullptr ||
+  if (target.size() < 24 || target.size() > 36 || prefix_extractor_ != nullptr ||
       read_options_.iterate_lower_bound != nullptr ||
       read_options_.iterate_upper_bound != nullptr ||
       !index_iter_->status().ok()) {

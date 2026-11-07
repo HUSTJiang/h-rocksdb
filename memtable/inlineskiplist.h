@@ -110,6 +110,11 @@ class InlineSkipList {
   // REQUIRES: no concurrent calls to any of inserts.
   bool InsertWithHint(const char* key, void** hint);
 
+  // Inserts at the end when the supplied hint proves that every affected
+  // level is already positioned at its tail. Falls back to InsertWithHint for
+  // out-of-order keys or stale/incomplete hints.
+  bool InsertWithHintIfLast(const char* key, void** hint);
+
   // Like InsertConcurrently, but with a hint
   //
   // REQUIRES: nothing that compares equal to key is currently in the list.
@@ -767,6 +772,39 @@ bool InlineSkipList<Comparator>::InsertWithHint(const char* key, void** hint) {
   if (splice == nullptr) {
     splice = AllocateSplice();
     *hint = reinterpret_cast<void*>(splice);
+  }
+  return Insert<false>(key, splice, true);
+}
+
+template <class Comparator>
+bool InlineSkipList<Comparator>::InsertWithHintIfLast(const char* key,
+                                                       void** hint) {
+  assert(hint != nullptr);
+  Splice* splice = reinterpret_cast<Splice*>(*hint);
+  if (splice == nullptr) {
+    splice = AllocateSplice();
+    *hint = reinterpret_cast<void*>(splice);
+  }
+
+  Node* x = reinterpret_cast<Node*>(const_cast<char*>(key)) - 1;
+  const int height = x->UnstashHeight();
+  const int max_height = max_height_.load(std::memory_order_relaxed);
+  if (splice->height_ == max_height && height <= max_height &&
+      splice->prev_[0] != head_ && splice->next_[0] == nullptr &&
+      splice->prev_[0]->Next(0) == nullptr &&
+      compare_(splice->prev_[0]->Key(), x->Key()) < 0) {
+    int level = 1;
+    for (; level < height; ++level) {
+      if (splice->prev_[level]->Next(level) != nullptr) break;
+    }
+    if (level == height) {
+      for (level = 0; level < height; ++level) {
+        x->NoBarrier_SetNext(level, nullptr);
+        splice->prev_[level]->SetNext(level, x);
+        splice->prev_[level] = x;
+      }
+      return true;
+    }
   }
   return Insert<false>(key, splice, true);
 }

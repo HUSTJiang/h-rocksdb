@@ -107,6 +107,7 @@ struct Config {
   // Explicit benchmark caches, shared across buckets for each CF. Zero keeps
   // the table factory's default cache behavior.
   std::array<size_t, 4> cache_bytes{};
+  size_t shared_cache_bytes = 0;
   std::string root;
 };
 Config Parse(int argc, char** argv) {
@@ -131,7 +132,7 @@ Config Parse(int argc, char** argv) {
           "[--threads=N] [--buckets=N] [--cu_rows=N] [--columns=N] "
           "[--delta_bytes=N] [--cudesc_bytes=N] [--root=NEW_DIRECTORY] "
           "[--delta_cache_bytes=N] [--index_cache_bytes=N] "
-          "[--cudesc_cache_bytes=N] "
+          "[--cudesc_cache_bytes=N] [--shared_cache_bytes=N] "
           "[--full-ingest | --ingest-only] [--native]\n"
           "--full-ingest measures all CUs: insert, scan/materialize, "
           "descriptors, "
@@ -139,7 +140,8 @@ Config Parse(int argc, char** argv) {
           "Default: all CF accelerations and Delta CU memtable ON.\n"
           "--native disables CF accelerations, using native SkipList Delta; "
           "index/filter metadata is cached.\n"
-          "Explicit *_cache_bytes options use HyperClock, shared per CF "
+          "--shared_cache_bytes uses one HyperClock object across all CFs/buckets.\n"
+          "Explicit CF *_cache_bytes options use HyperClock, shared per CF "
           "across buckets; omitted options retain table factory defaults.\n"
           "Default: 1024 rows, one worker/bucket, batch_rows=cu_rows=60000.\n"
           "The new output directory is preserved, including XLOG and logs.");
@@ -176,6 +178,8 @@ Config Parse(int argc, char** argv) {
       c.delta_bytes = n;
     else if (key == "--cudesc_bytes")
       c.cudesc_bytes = n;
+    else if (key == "--shared_cache_bytes")
+      c.shared_cache_bytes = n;
     else if (key == "--delta_cache_bytes")
       c.cache_bytes[kDelta] = n;
     else if (key == "--index_cache_bytes")
@@ -185,6 +189,10 @@ Config Parse(int argc, char** argv) {
     else
       throw std::runtime_error("unknown option: " + a);
   }
+  Require(!c.shared_cache_bytes ||
+              std::all_of(c.cache_bytes.begin(), c.cache_bytes.end(),
+                          [](size_t bytes) { return bytes == 0; }),
+          "shared and per-CF cache options are mutually exclusive");
   Require(c.rows <= (uint64_t{1} << 40) && c.cu_rows <= 60000,
           "rows must be <= 2^40 and cu_rows <= 60000");
   if (c.batch_rows == 0) c.batch_rows = c.cu_rows;
@@ -318,7 +326,7 @@ class SqlTxn {
   void Commit(const char* kind);
   void Rollback();
   void LeavePrepared();
-  uint64_t xid, snapshot;
+  uint64_t xid, snapshot, xmin;
 
  private:
   Simulation* owner_;
@@ -347,6 +355,12 @@ class Simulation {
     trace << "xid\tkind\tsnapshot_csn\tcommit_csn\tbuckets\n";
     buckets.resize(cfg.buckets);
     jobs = std::make_shared<Jobs>();
+    if (cfg.shared_cache_bytes) {
+      // Match access ownership: a single object, reused by every CF/bucket.
+      auto cache = HyperClockCacheOptions(cfg.shared_cache_bytes, 4096, 8)
+                       .MakeSharedCache();
+      cf_caches.fill(std::move(cache));
+    }
     for (unsigned cf = 1; cf <= 3; ++cf) {
       if (cfg.cache_bytes[cf])
         cf_caches[cf] =
@@ -386,6 +400,7 @@ class Simulation {
   std::array<std::mutex, 256> primary_key_locks;
   std::map<uint64_t, uint64_t> xid_status;
   std::set<uint64_t> active;
+  std::map<uint64_t, uint64_t> snapshot_xmins;
   uint64_t next_xid = 10000, published_csn = 100;
   std::ofstream trace;
   uint64_t committed_probe = 0, merged_rows = 0;
@@ -487,7 +502,10 @@ class Simulation {
     o.default_write_batch_flush_threshold = 0;
     o.get_oldest_xid_callback = [this] {
       std::lock_guard<std::mutex> lock(state_mutex);
-      return active.empty() ? next_xid : *active.begin();
+      uint64_t oldest = active.empty() ? next_xid : *active.begin();
+      for (const auto& entry : snapshot_xmins)
+        oldest = std::min(oldest, entry.second);
+      return oldest;
     };
     o.get_dws_csn_callback = [this](uint64_t xid) {
       std::lock_guard<std::mutex> lock(state_mutex);
@@ -607,16 +625,17 @@ class Simulation {
                       (cfg.native ? "SkipListFactory" : "DeltaCuMemTableFactory"),
                   "Delta memtable selection mismatch");
         const auto expected_cache =
-            cfg.cache_bytes[cf] ? cfg.cache_bytes[cf] : size_t{8} << 20;
+            cfg.shared_cache_bytes ? cfg.shared_cache_bytes :
+            (cfg.cache_bytes[cf] ? cfg.cache_bytes[cf] : size_t{8} << 20);
         Require(table->block_cache &&
                     table->block_cache->GetCapacity() == expected_cache,
                 "CF block cache capacity mismatch");
         Require(std::string(table->block_cache->Name()) ==
-                    (cfg.cache_bytes[cf] ? "HyperClockCache" : "LRUCache"),
+                    (cf_caches[cf] ? "HyperClockCache" : "LRUCache"),
                 "CF block cache type mismatch");
         if (cf_caches[cf])
           Require(table->block_cache == cf_caches[cf],
-                  "explicit CF cache object was replaced");
+                  "shared benchmark cache object was replaced");
         Require(actual.write_buffer_size ==
                     (cf == kDelta ? (size_t{256} << 20) : (size_t{64} << 20)),
                 "CF write buffer does not match GaussDB OPTIONS");
@@ -654,13 +673,10 @@ class Simulation {
       b.db.reset();
     }
   }
-  ReadOptions Read(uint64_t snapshot, unsigned cf) {
+  ReadOptions Read(const SqlTxn& transaction, unsigned cf) {
     ReadOptions r;
-    r.snapshot_csn = snapshot;
-    {
-      std::lock_guard<std::mutex> lock(state_mutex);
-      r.xmin = active.empty() ? next_xid : *active.begin();
-    }
+    r.snapshot_csn = transaction.snapshot;
+    r.xmin = transaction.xmin;
     r.disk_cache_priority =
         cf == kDelta
             ? Env::DISK_CACHE_QUICKEVICT
@@ -671,7 +687,7 @@ class Simulation {
              std::string* value) {
     ++calls[cf].get;
     return t.Get(Route(row))
-        ->Get(Read(t.snapshot, cf), buckets[Route(row)].handles[cf], key,
+        ->Get(Read(t, cf), buckets[Route(row)].handles[cf], key,
               value);
   }
   void Put(SqlTxn& t, unsigned cf, uint64_t row, const std::string& key,
@@ -696,7 +712,7 @@ class Simulation {
           primary_key_locks[crc32c::Value(lower.data(), lower.size()) %
                             primary_key_locks.size()]);
       ReadOptions r;
-      r.xmin = Read(tx.snapshot, cf).xmin;
+      r.xmin = Read(tx, cf).xmin;
       r.iterate_lower_bound = &lo;
       r.iterate_upper_bound = &hi;
       r.prefix_same_as_start = true;
@@ -843,6 +859,22 @@ class Simulation {
     return ((cfg.rows + RowsPerCu() - 1) / RowsPerCu() + 10 + n) * RowsPerCu();
   }
   void ProbeTransactions() {
+    // PG retains every command snapshot's captured xmin after an older
+    // transaction ends. A moving active-XID-only floor races constructed
+    // ReadOptions and produces a spurious SnapshotTooOld under autocommit.
+    {
+      SqlTxn older(this);
+      SqlTxn pinned(this);
+      auto options = Read(pinned, kIndex);
+      Require(options.xmin == older.xid, "command xmin did not capture oldest XID");
+      older.Rollback();
+      std::string value;
+      const auto bucket = Route(0);
+      Check(pinned.Get(bucket)->Get(options, buckets[bucket].handles[kIndex],
+                                    IndexKey(0), &value));
+      Require(value == Value(kIndex, 0), "captured xmin read mismatch");
+      pinned.Rollback();
+    }
     // Statement snapshot: own flushed writes visible after SetSnapshot;
     // another SQL transaction cannot see them before global commit.
     {
@@ -942,7 +974,9 @@ SqlTxn::SqlTxn(Simulation* owner) : owner_(owner) {
   std::lock_guard<std::mutex> lock(owner_->state_mutex);
   xid = owner_->next_xid++;
   snapshot = owner_->published_csn + 1;
+  xmin = owner_->active.empty() ? xid : *owner_->active.begin();
   owner_->active.insert(xid);
+  owner_->snapshot_xmins.emplace(xid, xmin);
   owner_->xid_status[xid] = COMMITSEQNO_INPROGRESS;
 }
 SqlTxn::~SqlTxn() {
@@ -951,6 +985,7 @@ SqlTxn::~SqlTxn() {
       entry.second->Rollback().PermitUncheckedError();
     std::lock_guard<std::mutex> lock(owner_->state_mutex);
     owner_->active.erase(xid);
+    owner_->snapshot_xmins.erase(xid);
     owner_->xid_status[xid] = COMMITSEQNO_ABORTED;
     owner_->state_changed.notify_all();
   }
@@ -999,6 +1034,7 @@ void SqlTxn::Commit(const char* kind) {
     owner_->published_csn = csn;
     owner_->xid_status[xid] = csn;
     owner_->active.erase(xid);
+    owner_->snapshot_xmins.erase(xid);
     owner_->state_changed.notify_all();
     owner_->trace << xid << '\t' << kind << '\t' << snapshot << '\t' << csn
                   << '\t' << transactions_.size() << '\n';
@@ -1011,6 +1047,7 @@ void SqlTxn::Rollback() {
   transactions_.clear();
   std::lock_guard<std::mutex> lock(owner_->state_mutex);
   owner_->active.erase(xid);
+  owner_->snapshot_xmins.erase(xid);
   owner_->xid_status[xid] = COMMITSEQNO_ABORTED;
   finished_ = true;
   owner_->state_changed.notify_all();
@@ -1088,7 +1125,7 @@ void Simulation::AccessCapabilities() {
     Require(derived != nullptr, "derived read transaction missing");
     for (unsigned cf : {kIndex, kDelta, kCudesc}) {
       std::string value;
-      Check(derived->Get(Read(tx.snapshot, cf), bucket.handles[cf], key(cf),
+      Check(derived->Get(Read(tx, cf), bucket.handles[cf], key(cf),
                          &value));
       Require(value == Value(cf, row), "derived reader lost parent write");
     }
@@ -1379,7 +1416,7 @@ void Simulation::Verify(const char* phase) {
       const auto lower = Meta(cf == kIndex ? kIndexRelation : kRelation);
       const auto upper = Meta((cf == kIndex ? kIndexRelation : kRelation) + 1);
       const Slice lo(lower), hi(upper);
-      auto r = Read(reader.snapshot, cf);
+      auto r = Read(reader, cf);
       r.iterate_lower_bound = &lo;
       r.iterate_upper_bound = &hi;
       r.auto_prefix_mode = true;
@@ -1474,7 +1511,7 @@ void Simulation::Verify(const char* phase) {
         std::string next_prefix = prefix;
         for (size_t i = next_prefix.size(); i; --i)
           if (++next_prefix[i - 1] != 0) break;
-        auto prefix_options = Read(reader.snapshot, cf);
+        auto prefix_options = Read(reader, cf);
         prefix_options.auto_prefix_mode = true;
         prefix_options.prefix_same_as_start = cf == kDelta;
         if (cf == kDelta) prefix_options.readahead_size = 4096;
@@ -1508,7 +1545,7 @@ void Simulation::Verify(const char* phase) {
                   "expected prefix_same_as_start to exclude predecessor CU");
           // Reverse bounds keep the same CU while respecting RocksDB's prefix
           // contract. The access-layer prefix-reverse helper needs this form.
-          auto reverse = Read(reader.snapshot, cf);
+          auto reverse = Read(reader, cf);
           reverse.auto_prefix_mode = true;
           reverse.iterate_lower_bound = &prefix_begin;
           reverse.iterate_upper_bound = &prefix_end;
@@ -1551,7 +1588,7 @@ void Simulation::Verify(const char* phase) {
     for (unsigned b = 0; b < cfg.buckets; ++b) {
       const auto lower = Meta(kRelation), upper = Meta(kRelation + 1);
       const Slice lo(lower), hi(upper);
-      auto r = Read(reader.snapshot, cf);
+      auto r = Read(reader, cf);
       r.iterate_lower_bound = &lo;
       r.iterate_upper_bound = &hi;
       r.auto_prefix_mode = true;
@@ -1626,6 +1663,8 @@ void Simulation::PreparedRestart() {
     xid_status[abort_xid] = COMMITSEQNO_ABORTED;
     active.erase(commit_xid);
     active.erase(abort_xid);
+    snapshot_xmins.erase(commit_xid);
+    snapshot_xmins.erase(abort_xid);
   }
   committed_probe = Probe(3);
   journal->Sync();
@@ -1767,7 +1806,7 @@ void Simulation::MergeAllCus() {
       Big(&lower, cu, 8);
       Big(&upper, cu + 1, 8);
       const Slice lo(lower), hi(upper);
-      auto read = Read(tx.snapshot, kDelta);
+      auto read = Read(tx, kDelta);
       read.iterate_lower_bound = &lo;
       read.iterate_upper_bound = &hi;
       read.prefix_same_as_start = true;
@@ -1910,7 +1949,7 @@ void Simulation::VerifyFull(const char* phase) {
   std::array<uint64_t, 4> count{};
   for (unsigned b = 0; b < cfg.buckets; ++b) {
     for (unsigned cf = 1; cf <= 3; ++cf) {
-      auto read = Read(reader.snapshot, cf);
+      auto read = Read(reader, cf);
       std::unique_ptr<Iterator> it(
           reader.Get(b)->GetIterator(read, buckets[b].handles[cf]));
       it->SeekToFirst();
@@ -2170,6 +2209,7 @@ int Run(int argc, char** argv) {
 }  // namespace gaussdb_sim
 }  // namespace ROCKSDB_NAMESPACE
 
+#ifndef ROCKSDB_GAUSSDB_SIMULATOR_LIBRARY
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   try {
@@ -2179,3 +2219,4 @@ int main(int argc, char** argv) {
     return 1;
   }
 }
+#endif

@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -25,7 +26,19 @@ constexpr unsigned kSlots = 256, kSlabs = 17, kSlabBytes = 4096;
 constexpr unsigned kInitialSlabBytes = 1024;
 constexpr uint8_t kNoInlineEntry = UINT8_MAX;
 constexpr unsigned kInlineCuEntries = 4;
+constexpr size_t kCuCacheSlots = 16;
 constexpr uint32_t kInvalidBatchWindow = (1U << 25) - 1;
+
+size_t CuCacheIndex(uint64_t id, const char* prefix) {
+  uint64_t cu;
+  memcpy(&cu, prefix + 8, sizeof(cu));
+  id ^= cu;
+  id ^= id >> 4;
+  id ^= id >> 8;
+  return static_cast<size_t>(id) & (kCuCacheSlots - 1);
+}
+constexpr uint8_t kPresenceHasData = 1;
+constexpr uint8_t kPresenceHasConsume = 2;
 
 uint32_t Offset(const char* p) {
   return (uint32_t(uint8_t(p[0])) << 24) | (uint32_t(uint8_t(p[1])) << 16) |
@@ -63,30 +76,148 @@ struct RefCompare {
 };
 using RefList = InlineSkipList<RefCompare>;
 
+// Consume entries commonly arrive in key order. Keep those writes in dense
+// fixed-size leaves and index one pointer per leaf, instead of
+// allocating a skip-list node for every entry. Out-of-order inserts retain a
+// skip-list fallback, so arbitrary transaction order has the same semantics.
+constexpr uint16_t kReadBlockEntries = 64;
+constexpr size_t kReadIndexCompactMin = 4096;
+struct ReadBlock {
+  std::array<const char*, kReadBlockEntries> entries{};
+  std::atomic<uint16_t> count{0};
+};
+// Leaves start in strictly increasing key order. An append-only pointer array
+// provides a binary-search directory without per-leaf skiplist nodes. Array
+// growth copies only leaf pointers; old roots remain in the generation arena
+// protected by the same ReadState hazard as their leaves.
+class ReadBlockDirectory {
+  struct Root {
+    explicit Root(size_t cap) : capacity(cap) {}
+    std::atomic<size_t> count{0};
+    const size_t capacity;
+    ReadBlock** leaves() { return reinterpret_cast<ReadBlock**>(this + 1); }
+  };
+
+ public:
+  ReadBlockDirectory(const MemTableRep::KeyComparator* compare, Arena* arena)
+      : compare_(compare), arena_(arena) {}
+
+  // Exclusively called by the owning CU writer, after the first key in the
+  // leaf is initialized. Readers acquire count or root before using it.
+  void Append(ReadBlock* block) {
+    Root* root = root_.load(std::memory_order_relaxed);
+    const size_t count = root ? root->count.load(std::memory_order_relaxed) : 0;
+    assert(count == 0 ||
+           (*compare_)(root->leaves()[count - 1]->entries[0],
+                       block->entries[0]) < 0);
+    if (!root || count == root->capacity) {
+      const size_t capacity = root ? root->capacity * 2 : 8;
+      auto* next = new (arena_->AllocateAligned(
+          sizeof(Root) + capacity * sizeof(ReadBlock*))) Root(capacity);
+      if (count) memcpy(next->leaves(), root->leaves(),
+                        count * sizeof(ReadBlock*));
+      next->leaves()[count] = block;
+      next->count.store(count + 1, std::memory_order_relaxed);
+      root_.store(next, std::memory_order_release);
+    } else {
+      root->leaves()[count] = block;
+      root->count.store(count + 1, std::memory_order_release);
+    }
+  }
+
+  class Iterator {
+   public:
+    explicit Iterator(const ReadBlockDirectory* directory)
+        : directory_(directory) {}
+    bool Valid() const { return current_ != nullptr; }
+    ReadBlock* block() const { return current_; }
+    void Next() {
+      assert(Valid());
+      Position(LoadRoot(), index_ + 1);
+    }
+    void Prev() {
+      assert(Valid());
+      Position(LoadRoot(), index_ == 0 ? SIZE_MAX : index_ - 1);
+    }
+    void SeekToFirst() { Position(LoadRoot(), 0); }
+    void SeekToLast() {
+      Root* root = LoadRoot();
+      const size_t count = Count(root);
+      Position(root, count ? count - 1 : 0);
+    }
+    void RandomSeek() {
+      Root* root = LoadRoot();
+      const size_t count = Count(root);
+      Position(root, count ? Random::GetTLSInstance()->Next64() % count : 0);
+    }
+    void SeekForPrev(const char* entry) {
+      Root* root = LoadRoot();
+      size_t left = 0, right = Count(root);
+      while (left < right) {
+        const size_t middle = left + (right - left) / 2;
+        if ((*directory_->compare_)(root->leaves()[middle]->entries[0],
+                                   entry) <= 0)
+          left = middle + 1;
+        else
+          right = middle;
+      }
+      Position(root, left ? left - 1 : SIZE_MAX);
+    }
+
+   private:
+    Root* LoadRoot() const {
+      return directory_->root_.load(std::memory_order_acquire);
+    }
+    static size_t Count(Root* root) {
+      return root ? root->count.load(std::memory_order_acquire) : 0;
+    }
+    void Position(Root* root, size_t index) {
+      index_ = index;
+      current_ = index < Count(root) ? root->leaves()[index] : nullptr;
+    }
+    const ReadBlockDirectory* directory_;
+    size_t index_ = 0;
+    ReadBlock* current_ = nullptr;
+  };
+
+ private:
+  const MemTableRep::KeyComparator* compare_;
+  Arena* arena_;
+  std::atomic<Root*> root_{nullptr};
+};
+
 // Read nodes are disposable; native entry bytes are not. In particular a
 // pinned memtable key must survive both iterator movement and index compaction.
 // Each CU writer owns its mutable tail and insertion hint. Readers pin a
-// generation, consisting of at most one packed base and one native skiplist.
+// generation: a packed base, ordered leaves and an unordered skiplist.
 struct ReadState {
   ReadState(const MemTableRep::KeyComparator* cmp,
             std::shared_ptr<const std::vector<const char*>> packed = nullptr)
-      : base(std::move(packed)), nodes(4096), tail(RefCompare{cmp}, &nodes) {}
+      : base(std::move(packed)),
+        nodes(4096),
+        tail(RefCompare{cmp}, &nodes),
+        blocks(cmp, &nodes) {}
   ~ReadState() {
     size_t bytes = nodes.MemoryAllocatedBytes();
     TEST_SYNC_POINT_CALLBACK("DeltaCuRep::ReadIndex:ReclaimedNodes", &bytes);
   }
   std::atomic<bool> tail_nonempty{false};
+  std::atomic<bool> unordered_nonempty{false};
   std::shared_ptr<const std::vector<const char*>> base;
   Arena nodes;
+  // Rarely unordered entries use tail; the ordered majority lives in blocks.
   RefList tail;
-  void* hint = nullptr;  // Arena-owned; exclusively used under the CU writer.
+  ReadBlockDirectory blocks;
+  ReadBlock* append_block = nullptr;  // CU-writer owned.
+  uint32_t append_offset = 0;         // Offset of the ordered leaf tail.
+  void* hint = nullptr;               // Arena-owned; CU-writer owned.
   size_t count = 0;
+  size_t unordered_count = 0;  // CU-writer owned; pays for consolidation.
 };
 struct ReadCu {
   char prefix[16];
   std::atomic<ReadState*> current{nullptr};
   ReadState* writing = nullptr;    // Protected by the corresponding CU writer.
-  std::unique_ptr<Arena> entries;  // Stable Delete bytes, no memtable tracker.
   ~ReadCu() { delete current.load(std::memory_order_relaxed); }
 };
 using ReadCuList = InlineSkipList<CuCompare>;
@@ -160,6 +291,7 @@ struct Page {
   explicit Page(uint32_t w) : window(w) {
     for (auto& p : positions) p.store(0, std::memory_order_relaxed);
     for (auto& p : occupied) p.store(0, std::memory_order_relaxed);
+    overflow.store(nullptr, std::memory_order_relaxed);
     for (auto& p : slabs) p.store(nullptr, std::memory_order_relaxed);
   }
   const uint32_t window;
@@ -168,6 +300,12 @@ struct Page {
   std::atomic<RefList*> complex{nullptr};
   std::array<std::atomic<char*>, kSlabs> slabs{};
   std::array<std::atomic<uint64_t>, 4> occupied{};
+  // A page-wide overflow list is shared by every slot, but most slots still
+  // have only one value. This bitmap lets the direct slot stay the primary
+  // representation after another slot promotes the page. Allocate the bitmap
+  // only for pages that actually become complex.
+  using OverflowBitmap = std::array<std::atomic<uint64_t>, 4>;
+  std::atomic<OverflowBitmap*> overflow{nullptr};
   std::array<std::atomic<uint16_t>, kSlots> positions{};
 
   const char* Entry(unsigned slot) const {
@@ -190,6 +328,27 @@ struct Page {
       if (word < 0 || word == 4) return -1;
       bits = occupied[word].load(std::memory_order_acquire);
     }
+  }
+  // All slot publishers hold the owning CU writer lock.
+  void MarkOccupied(unsigned slot) {
+    auto& word = occupied[slot / 64];
+    word.store(word.load(std::memory_order_relaxed) |
+                   (uint64_t{1} << (slot & 63)),
+               std::memory_order_release);
+  }
+  bool HasOverflow(unsigned slot) const {
+    auto* bits = overflow.load(std::memory_order_acquire);
+    return bits && ((*bits)[slot / 64].load(std::memory_order_acquire) &
+                    (uint64_t{1} << (slot & 63))) != 0;
+  }
+  void MarkOverflow(unsigned slot) {
+    auto* bits = overflow.load(std::memory_order_relaxed);
+    assert(bits != nullptr);
+    auto& word = (*bits)[slot / 64];
+    const uint64_t mask = uint64_t{1} << (slot & 63);
+    const uint64_t current = word.load(std::memory_order_relaxed);
+    if ((current & mask) == 0)
+      word.store(current | mask, std::memory_order_release);
   }
 };
 
@@ -230,17 +389,50 @@ struct InlineCuEntry {
   std::atomic<uint8_t> next{kNoInlineEntry};
 };
 
+// A segment describes 4096 offsets; it owns no payload and proves no coverage.
+// Nodes are stable until rep destruction. CU writers serialize insertion and
+// counter updates; maintenance reads only release-published atomics.
+struct LifecycleSegment {
+  explicit LifecycleSegment(uint32_t index) : id(index) {}
+  const uint32_t id;
+  std::atomic<uint32_t> consume_observations{0};
+  std::atomic<uint64_t> allocated_data_bytes{0};
+  std::atomic<LifecycleSegment*> next{nullptr};
+};
+static_assert(sizeof(LifecycleSegment) <= 64);
+struct LifecycleCu {
+  std::atomic<LifecycleSegment*> head{nullptr};
+  LifecycleSegment* recent = nullptr;  // CU writer only
+  ~LifecycleCu() {
+    auto* node = head.load(std::memory_order_relaxed);
+    while (node) {
+      auto* next = node->next.load(std::memory_order_relaxed);
+      delete node;
+      node = next;
+    }
+  }
+};
+
 struct Cu {
   char prefix[16];  // InlineSkipList key must start here.
+  // Tracks publication of DATA and consume entries for merged cursors. The
+  // writer already serializes updates per CU; readers use this epoch to
+  // refresh the other stream only when a concurrent write could have landed
+  // behind its cached cursor.
+  std::atomic<uint64_t> mutation_generation{0};
   std::atomic<uint8_t> inline_head{kNoInlineEntry};
   std::atomic<uint8_t> inline_count{0};
   std::array<InlineCuEntry, kInlineCuEntries> inline_entries{};
   std::atomic<Radix*> root{nullptr};
   std::atomic<Page*> last_page{nullptr};
   std::atomic<DeltaCuConsumeIndex*> consume{nullptr};
+  // Reverse link to the separately allocated ordered-read state. Writers use
+  // it under writer; point Gets load it directly to avoid a second CU seek.
+  std::atomic<ReadCu*> read{nullptr};
+  std::atomic<LifecycleCu*> lifecycle{nullptr};
   SpinMutex writer;
-  // Writer-owned upper bound, including failed encodes. It proves only that
-  // strictly later identities cannot duplicate data from a previous scope.
+  // Writer-owned sequence high-water mark, including failed encodes. A
+  // strictly newer identity cannot duplicate an entry already installed.
   SequenceNumber installed_upper_bound = 0;
 };
 using CuList = InlineSkipList<CuCompare>;
@@ -248,18 +440,32 @@ using CuList = InlineSkipList<CuCompare>;
 constexpr uint16_t kConsumeInstall = 0x8000;
 constexpr uint16_t kBatchInstall = 0x4000;
 constexpr uint16_t kInlineInstall = 0x2000;
+// EncodeEntry holds the CU writer through InsertKey. This records that the
+// slot was empty and had no overflow chain at allocation time, so the insert
+// path can publish it directly without reloading the slot/bitmap.
+constexpr uint16_t kDirectInstall = 0x0800;
+// The batch sequence starts after every sequence already installed in this
+// CU, and no DATA has appeared earlier in the batch. Such a consume cannot
+// duplicate a DATA internal key, so InsertKey may skip both DATA probes.
+constexpr uint16_t kFreshConsumeInstall = 0x1000;
+// The sequence exceeds every sequence already seen in this CU, so an exact
+// duplicate cannot exist in either the DATA or consume index.
+constexpr uint16_t kFreshDataInstall = 0x0400;
 struct CuBatchContext {
   CuBatchContext()
       : window(kInvalidBatchWindow), inline_count(0), locked(false),
         pending(false), saw_data(false), affine_monotone(true) {}
   Cu* cu = nullptr;
   Page* page = nullptr;
+  // Cached under cu->writer; read generations change only at batch end.
+  ReadState* write_state = nullptr;
   // Snapshotted under cu->writer and maintained by this batch while it holds
   // that lock, avoiding per-entry atomic reads on the common Put path.
   DeltaCuConsumeIndex* consume_root = nullptr;
+  // If pending is false, span.sequence also holds the batch-local maximum
+  // sequence observed so far; a new consume overwrites the full Span.
   DeltaCuConsumeIndex::Span span;
   const uint64_t* original_sequence = nullptr;
-  SequenceNumber previous_upper_bound = 0;
   uint32_t limit = 0;  // Zero denotes the exclusive 2^32 endpoint.
   // Keep the original 96-byte WriteBatch scratch contract. Window is 24 bits
   // plus an out-of-domain sentinel; remaining bits are writer-owned flags.
@@ -295,6 +501,11 @@ class DeltaCuRep final : public MemTableRep {
         read_arena_(4096, nullptr),
         read_cus_(CuCompare(), &read_arena_) {}
   ~DeltaCuRep() override {
+    CuList::Iterator data(&cus_);
+    for (data.SeekToFirst(); data.Valid(); data.Next()) {
+      const auto* cu = reinterpret_cast<const Cu*>(data.key());
+      delete cu->lifecycle.load(std::memory_order_relaxed);
+    }
     ReadCuList::Iterator cu(&read_cus_);
     for (cu.SeekToFirst(); cu.Valid(); cu.Next())
       const_cast<ReadCu*>(reinterpret_cast<const ReadCu*>(cu.key()))->~ReadCu();
@@ -306,6 +517,69 @@ class DeltaCuRep final : public MemTableRep {
     batch->original_sequence = original_sequence;
     return batch;
   }
+  void AppendDeltaLifecycleSegments(
+      std::vector<DeltaLifecycleSegment>* output) const override {
+    CuList::Iterator iterator(&cus_);
+    for (iterator.SeekToFirst(); iterator.Valid(); iterator.Next()) {
+      const auto* cu = reinterpret_cast<const Cu*>(iterator.key());
+      auto* life = cu->lifecycle.load(std::memory_order_acquire);
+      if (!life) continue;
+      for (auto* node = life->head.load(std::memory_order_acquire); node;
+           node = node->next.load(std::memory_order_acquire)) {
+        DeltaLifecycleSegment hint{};
+        memcpy(hint.cu.data(), cu->prefix, 16);
+        hint.segment = node->id;
+        hint.consume_observations =
+            node->consume_observations.load(std::memory_order_acquire);
+        hint.allocated_data_bytes =
+            node->allocated_data_bytes.load(std::memory_order_acquire);
+        output->push_back(hint);
+      }
+    }
+  }
+
+  LifecycleSegment* Lifecycle(Cu* cu, uint32_t offset) {
+    auto* life = cu->lifecycle.load(std::memory_order_relaxed);
+    if (!life) {
+      life = new LifecycleCu;
+      cu->lifecycle.store(life, std::memory_order_release);
+    }
+    const uint32_t id = offset >> 12;
+    if (life->recent && life->recent->id == id) return life->recent;
+    auto* link = life->recent && life->recent->id < id
+                     ? &life->recent->next : &life->head;
+    auto* node = link->load(std::memory_order_relaxed);
+    while (node && node->id < id) {
+      link = &node->next;
+      node = link->load(std::memory_order_relaxed);
+    }
+    if (!node || node->id != id) {
+      auto* inserted = new LifecycleSegment(id);
+      inserted->next.store(node, std::memory_order_relaxed);
+      link->store(inserted, std::memory_order_release);
+      node = inserted;
+    }
+    life->recent = node;
+    return node;
+  }
+  void RecordDataAllocation(Cu* cu, uint32_t offset, size_t bytes) {
+    auto& total = Lifecycle(cu, offset)->allocated_data_bytes;
+    total.store(total.load(std::memory_order_relaxed) + bytes,
+                std::memory_order_release);
+  }
+  void RecordConsumeCandidate(Cu* cu, uint32_t first, uint32_t last) {
+    for (uint64_t offset = first; offset <= last;) {
+      const uint64_t end = std::min(uint64_t(last) + 1,
+                                   ((offset >> 12) + 1) << 12);
+      auto& count = Lifecycle(cu, static_cast<uint32_t>(offset))
+                        ->consume_observations;
+      count.store(static_cast<uint32_t>(std::min(uint64_t{4096},
+                      count.load(std::memory_order_relaxed) + end - offset)),
+                  std::memory_order_release);
+      offset = end;
+    }
+  }
+
   void FlushConsume(CuBatchContext* batch) {
     if (!batch->pending) return;
     auto* root = batch->consume_root;
@@ -313,6 +587,7 @@ class DeltaCuRep final : public MemTableRep {
     const bool inserted = root->AddSpanLocked(batch->span);
     assert(inserted);
     (void)inserted;
+    RecordConsumeCandidate(batch->cu, batch->span.first, batch->span.last);
     batch->pending = false;
   }
   void EndBatchContext(void* context) override {
@@ -322,6 +597,9 @@ class DeltaCuRep final : public MemTableRep {
       batch->cu->installed_upper_bound = std::max(
           batch->cu->installed_upper_bound,
           batch->original_sequence ? *batch->original_sequence : UINT64_MAX);
+      // A WriteBatch publishes its key sequence after EndBatchContext, so one
+      // per-CU generation store here is sufficient for every installed key.
+      PublishMutation(batch->cu);
       CompactReadIndex(batch->cu);
       if (read_retirement_pending_.load(std::memory_order_acquire))
         TryReclaimReadStates();
@@ -348,7 +626,11 @@ class DeltaCuRep final : public MemTableRep {
       if (!batch->locked) {
         cu->writer.lock();
         batch->locked = true;
-        batch->previous_upper_bound = cu->installed_upper_bound;
+        batch->write_state = nullptr;
+        // When no consume span is pending, span.sequence doubles as this
+        // batch's local DATA sequence high-water mark. The CU's persistent
+        // bound is written once at EndBatchContext instead of once per key.
+        batch->span.sequence = cu->installed_upper_bound;
         batch->saw_data = false;
         batch->affine_monotone = true;
         batch->consume_root =
@@ -360,8 +642,16 @@ class DeltaCuRep final : public MemTableRep {
     } else {
       cu = FindCu(key.data());
       cu->writer.lock();
-      cu->installed_upper_bound =
-          std::max(cu->installed_upper_bound, packed >> 8);
+    }
+    const SequenceNumber sequence = packed >> 8;
+    bool fresh_data = false;
+    if (batch && batch->original_sequence) {
+      fresh_data = sequence > batch->span.sequence;
+    } else if (!batch) {
+      if (sequence > cu->installed_upper_bound) {
+        fresh_data = true;
+        cu->installed_upper_bound = sequence;
+      }
     }
     const uint32_t offset = Offset(key.data() + 16);
     const uint32_t window = offset >> 8;
@@ -370,7 +660,7 @@ class DeltaCuRep final : public MemTableRep {
       assert(value.empty() && len >= 38 && len <= 46);
       const bool fresh = batch && batch->original_sequence &&
                          !batch->saw_data &&
-                         (packed >> 8) > batch->previous_upper_bound;
+                         (packed >> 8) > cu->installed_upper_bound;
       Page* page = nullptr;
       if (!fresh) {
         page = batch && batch->window == window ? batch->page
@@ -382,12 +672,16 @@ class DeltaCuRep final : public MemTableRep {
       }
       *buf = context->scratch;
       EncodeNativeMemTableEntry(*buf, key, value, packed);
+      const uint16_t fresh_flag = fresh ? kFreshConsumeInstall : 0;
       return new (context) Install{page, *buf, uint16_t(len - 38),
-                                   uint16_t(kConsumeInstall | batch_flag),
+                                   uint16_t(kConsumeInstall | batch_flag |
+                                            fresh_flag),
                                    batch ? static_cast<void*>(batch) : cu};
     }
     if (batch) {
       FlushConsume(batch);
+      if (batch->original_sequence && sequence > batch->span.sequence)
+        batch->span.sequence = sequence;
       batch->saw_data = true;
     }
     const bool inline_available =
@@ -407,6 +701,7 @@ class DeltaCuRep final : public MemTableRep {
                         : cu->inline_count.load(std::memory_order_relaxed)),
                   uint16_t(kInlineInstall | batch_flag),
                   batch ? static_cast<void*>(batch) : cu};
+      RecordDataAllocation(cu, offset, len);
       *buf = install->entry;
       EncodeNativeMemTableEntry(*buf, key, value, packed);
       return install;
@@ -420,32 +715,45 @@ class DeltaCuRep final : public MemTableRep {
     }
     auto* install =
         new (context) Install{page, nullptr, 0, uint16_t(offset & 255), cu};
-    if (!page->complex.load(std::memory_order_relaxed)) {
-      if (page->Entry(install->slot) || len >= kSlabBytes) {
-        MakeComplex(page);
-      } else if (page->slab_count == 0 ||
-                 page->used + len > page->slab_capacity) {
-        // The 16-bit reference reserves the upper four bits for the slab
-        // index; slab 16 would wrap to slab 0. Convert before publishing it.
-        if (page->slab_count >= kSlabs - 1) {
+    RefList* page_overflow = page->complex.load(std::memory_order_relaxed);
+    const char* base = page->Entry(install->slot);
+    if (!page_overflow && (base || len >= kSlabBytes)) {
+      MakeComplex(page);
+      page_overflow = page->complex.load(std::memory_order_relaxed);
+    }
+    // Keep one short direct value for every unused slot even after another
+    // slot requires the page overflow skiplist. Slots with another version,
+    // an existing overflow run, or a value larger than one slab use overflow.
+    bool use_slab = len < kSlabBytes && base == nullptr &&
+                    (!page_overflow || !page->HasOverflow(install->slot));
+    if (use_slab &&
+        (page->slab_count == 0 || page->used + len > page->slab_capacity)) {
+      // The 16-bit reference reserves the upper four bits for the slab index;
+      // slab 16 would wrap to slab 0. Convert before publishing it.
+      if (page->slab_count >= kSlabs - 1) {
+        if (!page_overflow) {
           MakeComplex(page);
-        } else {
-          unsigned capacity = kSlabBytes;
-          if (page->slab_count == 0) {
-            capacity = kInitialSlabBytes;
-            while (capacity < len + 1) capacity *= 2;
-          }
-          char* slab = allocator_->Allocate(capacity);
-          page->slabs[page->slab_count++].store(slab,
-                                                std::memory_order_relaxed);
-          page->slab_capacity = static_cast<uint16_t>(capacity);
-          // Zero is the empty reference. Reserve it in the first slab only.
-          page->used = page->slab_count == 1 ? 1 : 0;
+          page_overflow = page->complex.load(std::memory_order_relaxed);
         }
+        use_slab = false;
+      } else {
+        unsigned capacity = kSlabBytes;
+        if (page->slab_count == 0) {
+          capacity = kInitialSlabBytes;
+          while (capacity < len + 1) capacity *= 2;
+        }
+        char* slab = allocator_->Allocate(capacity);
+        RecordDataAllocation(cu, offset, capacity);
+        page->slabs[page->slab_count++].store(slab,
+                                              std::memory_order_relaxed);
+        page->slab_capacity = static_cast<uint16_t>(capacity);
+        // Zero is the empty reference. Reserve it in the first slab only.
+        page->used = page->slab_count == 1 ? 1 : 0;
       }
     }
-    if (page->complex.load(std::memory_order_relaxed)) {
+    if (!use_slab) {
       *buf = allocator_->Allocate(len);
+      RecordDataAllocation(cu, offset, len);
     } else {
       install->reference =
           uint16_t((page->slab_count - 1) * kSlabBytes + page->used);
@@ -455,6 +763,8 @@ class DeltaCuRep final : public MemTableRep {
     }
     install->entry = *buf;
     EncodeNativeMemTableEntry(*buf, key, value, packed);
+    if (fresh_data) install->slot |= kFreshDataInstall;
+    if (use_slab) install->slot |= kDirectInstall;
     install->slot |= batch_flag;
     if (batch) install->owner = batch;
     return install;
@@ -485,9 +795,11 @@ class DeltaCuRep final : public MemTableRep {
         assert(batch->inline_count < kInlineCuEntries);
         ++batch->inline_count;
       }
-      if (inserted) IndexEntry(*i);
+      if (inserted) {
+        MarkHasData();
+        RecordMutation(cu, batch);
+      }
       AbortAllocation(handle);
-      if (inserted) data_count_.fetch_add(1, std::memory_order_relaxed);
       return inserted;
     }
     if (i->slot & kConsumeInstall) {
@@ -495,9 +807,12 @@ class DeltaCuRep final : public MemTableRep {
       Slice user = ExtractUserKey(internal);
       const auto sequence = GetInternalKeySeqno(internal);
       const uint32_t offset = Offset(user.data() + 16);
-      bool duplicate = DataContainsInline(i->cu(), i->entry) ||
-                       (i->page && DataContains(
-                                       i->page, offset & 255, i->entry));
+      bool duplicate = false;
+      if (!(i->slot & kFreshConsumeInstall)) {
+        TEST_SYNC_POINT_CALLBACK("DeltaCuRep::Consume:DuplicateProbe", nullptr);
+        duplicate = DataContainsInline(i->cu(), i->entry) ||
+                    (i->page && DataContains(i->page, offset & 255, i->entry));
+      }
       bool inserted = false;
       if (!duplicate) {
         auto* root = batch
@@ -527,7 +842,7 @@ class DeltaCuRep final : public MemTableRep {
             batch->affine_monotone = false;
           const bool fresh_monotone = batch->affine_monotone &&
               batch->original_sequence && !batch->saw_data &&
-              sequence > batch->previous_upper_bound;
+              sequence > batch->cu->installed_upper_bound;
           if (batch->pending && fresh_monotone &&
               batch->span.sequence == sequence &&
               uint64_t(batch->span.last) + 1 == offset &&
@@ -545,7 +860,8 @@ class DeltaCuRep final : public MemTableRep {
                 batch->span.affine = true;
               }
               root->ExtendSpan(&batch->span, offset, i->entry + 38);
-              IndexEntry(*i);
+              IndexEntry(*i, offset);
+              RecordMutation(i->cu(), batch);
               return true;
             }
           }
@@ -559,7 +875,8 @@ class DeltaCuRep final : public MemTableRep {
             if (uint64_t(batch->span.last) + 1 == offset &&
                 (batch->limit == 0 || offset < batch->limit)) {
               root->ExtendSpan(&batch->span, offset, i->entry + 38);
-              IndexEntry(*i);
+              IndexEntry(*i, offset);
+              RecordMutation(i->cu(), batch);
               return true;
             }
           }
@@ -569,13 +886,15 @@ class DeltaCuRep final : public MemTableRep {
           batch->pending = inserted;
         } else {
           inserted = root->AddLocked(user, sequence, i->entry + 38);
+          if (inserted) RecordConsumeCandidate(i->cu(), offset, offset);
         }
       }
-      if (inserted) IndexEntry(*i);
-      AbortAllocation(handle);
       if (inserted) {
-        consume_count_.fetch_add(1, std::memory_order_relaxed);
+        IndexEntry(*i, offset);
+        MarkHasConsume();
+        RecordMutation(i->cu(), batch);
       }
+      AbortAllocation(handle);
       return inserted;
     }
     if (!i->page) {
@@ -583,51 +902,72 @@ class DeltaCuRep final : public MemTableRep {
       assert(key.size() == 28);
       i->owner = FindCu(key.data());
       i->cu()->writer.lock();
-      i->cu()->installed_upper_bound = std::max(
-          i->cu()->installed_upper_bound,
-          GetInternalKeySeqno(GetLengthPrefixedSlice(i->entry)));
+      const SequenceNumber sequence =
+          GetInternalKeySeqno(GetLengthPrefixedSlice(i->entry));
+      const bool fresh_data = sequence > i->cu()->installed_upper_bound;
+      if (fresh_data) i->cu()->installed_upper_bound = sequence;
       i->page = FindPage(i->cu(), Offset(key.data() + 16) >> 8);
       i->slot = uint16_t(Offset(key.data() + 16) & 255);
+      if (fresh_data) i->slot |= kFreshDataInstall;
       MakeComplex(i->page);
     }
     auto* consume_root = batch
                              ? batch->consume_root
                              : i->cu()->consume.load(std::memory_order_acquire);
-    if (consume_root) {
+    const bool fresh_data = (i->slot & kFreshDataInstall) != 0;
+    if (consume_root && !fresh_data) {
       Slice internal = GetLengthPrefixedSlice(i->entry);
-      if (consume_root->ContainsLocked(ExtractUserKey(internal),
-                                       GetInternalKeySeqno(internal))) {
+      const SequenceNumber sequence = GetInternalKeySeqno(internal);
+      if (consume_root->MayContainSequence(sequence) &&
+          consume_root->ContainsLocked(ExtractUserKey(internal), sequence)) {
         AbortAllocation(handle);
         return false;
       }
     }
-    if (DataContainsInline(i->cu(), i->entry)) {
-      AbortAllocation(handle);
-      return false;
+    if (!fresh_data) {
+      TEST_SYNC_POINT("DeltaCuRep::Data:DuplicateProbe");
+      if (DataContainsInline(i->cu(), i->entry)) {
+        AbortAllocation(handle);
+        return false;
+      }
     }
     Page* p = i->page;
     bool inserted = true;
     const unsigned slot = i->slot & 255;
-    RefList* complex = p->complex.load(std::memory_order_relaxed);
-    if (complex) {
-      const char* base = p->Entry(slot);
-      if (base && cmp_(base, i->entry) == 0) {
-        inserted = false;
-      } else {
-        char* ref = complex->AllocateKey(sizeof(i->entry));
-        memcpy(ref, &i->entry, sizeof(i->entry));
-        inserted = complex->Insert(ref);
-      }
+    if (i->slot & kDirectInstall) {
+      // The CU writer stayed locked from EncodeEntry, so the slot and its
+      // overflow state cannot have changed since the direct-route decision.
+      // This common path needs no page-complexity or slot-state reload.
+      // The following occupancy release publishes this relaxed slot value.
+      p->positions[slot].store(i->reference, std::memory_order_relaxed);
+      p->MarkOccupied(slot);
     } else {
-      p->positions[slot].store(i->reference, std::memory_order_release);
-      auto& word = p->occupied[slot / 64];
-      word.store(
-          word.load(std::memory_order_relaxed) | (uint64_t{1} << (slot & 63)),
-          std::memory_order_release);
+      RefList* complex = p->complex.load(std::memory_order_relaxed);
+      if (complex) {
+        const char* base = p->Entry(slot);
+        if (base && !fresh_data && cmp_(base, i->entry) == 0) {
+          inserted = false;
+        } else if (!base && i->reference != 0 && !p->HasOverflow(slot)) {
+          p->positions[slot].store(i->reference,
+                                   std::memory_order_relaxed);
+          p->MarkOccupied(slot);
+        } else {
+          TEST_SYNC_POINT_CALLBACK("DeltaCuRep::PageOverflow:Insert", nullptr);
+          char* ref = complex->AllocateKey(sizeof(i->entry));
+          memcpy(ref, &i->entry, sizeof(i->entry));
+          inserted = complex->Insert(ref);
+          if (inserted) p->MarkOverflow(slot);
+        }
+      } else {
+        p->positions[slot].store(i->reference, std::memory_order_relaxed);
+        p->MarkOccupied(slot);
+      }
     }
-    if (inserted) IndexEntry(*i);
+    if (inserted) {
+      MarkHasData();
+      RecordMutation(i->cu(), batch);
+    }
     AbortAllocation(handle);
-    if (inserted) data_count_.fetch_add(1, std::memory_order_relaxed);
     return inserted;
   }
   void Insert(KeyHandle h) override { InsertKey(h); }
@@ -652,10 +992,12 @@ class DeltaCuRep final : public MemTableRep {
     void Next() override { Advance(false); }
     void Prev() override { Advance(true); }
     void SeekToFirst() override {
+      single_cu_ = false;
       cu_.SeekToFirst();
       StartCu(false);
     }
     void SeekToLast() override {
+      single_cu_ = false;
       cu_.SeekToLast();
       StartCu(true);
     }
@@ -668,7 +1010,37 @@ class DeltaCuRep final : public MemTableRep {
     void SeekForPrev(const Slice& key, const char* encoded) override {
       SeekImpl(encoded ? GetLengthPrefixedSlice(encoded) : key, true);
     }
+    void SeekSingleCu(const Cu* cu, const Slice& internal,
+                      const char* encoded) {
+      single_cu_ = true;
+      current_ = nullptr;
+      if (!cu) return;
+      const Slice target =
+          encoded ? GetLengthPrefixedSlice(encoded) : internal;
+      const Slice user = ExtractUserKey(target);
+      const uint32_t offset = user.size() >= 20 ? Offset(user.data() + 16) : 0;
+      current_cu_ = cu;
+      SetInlineCandidate(cu, false, user.size() >= 20 ? &target : nullptr);
+      page_ = nullptr;
+      page_current_ = nullptr;
+      slot_ = -1;
+      generic_.reset();
+      Page* page = Bound(cu->root.load(std::memory_order_acquire), offset >> 8,
+                         false);
+      if (page) {
+        const int from =
+            page->window == (offset >> 8) ? int(offset & 255) : -1;
+        if (Select(page, false, from, user.size() >= 20 ? &target : nullptr))
+          ChooseCu(false);
+        else
+          FinishPage(false);
+      } else {
+        ChooseCu(false);
+      }
+      while (Valid() && rep_->cmp_(current_, target) < 0) Advance(false);
+    }
     void RandomSeek() override {
+      single_cu_ = false;
       cu_.RandomSeek();
       if (!cu_.Valid()) {
         current_ = nullptr;
@@ -736,7 +1108,7 @@ class DeltaCuRep final : public MemTableRep {
     Page* Following(Page* p, bool reverse) const {
       if ((!reverse && p->window == 0xffffff) || (reverse && p->window == 0))
         return nullptr;
-      auto* cu = reinterpret_cast<const Cu*>(cu_.key());
+      const auto* cu = current_cu_;
       return Bound(cu->root.load(std::memory_order_acquire),
                    reverse ? p->window - 1 : p->window + 1, reverse);
     }
@@ -754,6 +1126,10 @@ class DeltaCuRep final : public MemTableRep {
       generic_.reset();
       ChooseCu(reverse);
       if (!Valid()) {
+        if (single_cu_) {
+          current_ = nullptr;
+          return;
+        }
         if (reverse)
           cu_.Prev();
         else
@@ -910,6 +1286,10 @@ class DeltaCuRep final : public MemTableRep {
                     std::memory_order_relaxed);
     }
     void AdvanceCu(bool reverse) {
+      if (single_cu_) {
+        current_ = nullptr;
+        return;
+      }
       if (reverse)
         cu_.Prev();
       else
@@ -917,6 +1297,7 @@ class DeltaCuRep final : public MemTableRep {
       StartCu(reverse);
     }
     void SeekImpl(const Slice& internal, bool reverse) {
+      single_cu_ = false;
       assert(internal.size() >= 8);
       Slice user(internal.data(), internal.size() - 8);
       char prefix[16] = {};
@@ -979,6 +1360,7 @@ class DeltaCuRep final : public MemTableRep {
     const char* inline_current_ = nullptr;
     const char* page_current_ = nullptr;
     bool current_from_inline_ = false;
+    bool single_cu_ = false;
     const char* current_ = nullptr;
     std::optional<RefList::Iterator> generic_;
     std::string scratch_;
@@ -1022,7 +1404,7 @@ class DeltaCuRep final : public MemTableRep {
     }
     void Next() override {
       assert(Valid());
-      if (mode_ == 0 && !packed_changed_->load(std::memory_order_acquire)) {
+      if (mode_ == 0 && !source_changed_->load(std::memory_order_acquire)) {
         const int64_t next = position_ + 1;
         if (next < base_size_) {
           position_ = next;
@@ -1030,11 +1412,19 @@ class DeltaCuRep final : public MemTableRep {
           return;
         }
       }
+      if (mode_ == 4 && !source_changed_->load(std::memory_order_acquire)) {
+        const uint16_t next = block_position_ + 1;
+        if (next < block_->count.load(std::memory_order_acquire)) {
+          block_position_ = next;
+          current_ = block_current_ = block_->entries[next];
+          return;
+        }
+      }
       AdvanceSlow(false);
     }
     void Prev() override {
       assert(Valid());
-      if (mode_ == 1 && !packed_changed_->load(std::memory_order_acquire)) {
+      if (mode_ == 1 && !source_changed_->load(std::memory_order_acquire)) {
         const int64_t next = position_ - 1;
         if (next >= 0) {
           position_ = next;
@@ -1042,17 +1432,26 @@ class DeltaCuRep final : public MemTableRep {
           return;
         }
       }
+      if (mode_ == 5 && !source_changed_->load(std::memory_order_acquire) &&
+          block_position_ != 0) {
+        --block_position_;
+        current_ = block_current_ = block_->entries[block_position_];
+        return;
+      }
       AdvanceSlow(true);
     }
     void SeekToFirst() override {
+      single_cu_ = false;
       cu_.SeekToFirst();
       LoadExtreme(false);
     }
     void SeekToLast() override {
+      single_cu_ = false;
       cu_.SeekToLast();
       LoadExtreme(true);
     }
     void RandomSeek() override {
+      single_cu_ = false;
       cu_.RandomSeek();
       if (!cu_.Valid()) {
         Clear();
@@ -1066,9 +1465,31 @@ class DeltaCuRep final : public MemTableRep {
         position_ = Random::GetTLSInstance()->Next64() % state_->base->size();
         tail_->SeekToLast();
         if (tail_->Valid()) tail_->Next();
+        blocks_->SeekToLast();
+        if (blocks_->Valid()) blocks_->Next();
+        ClearBlockPosition();
       } else {
         position_ = BaseSize();
-        tail_->RandomSeek();
+        if (Random::GetTLSInstance()->OneIn(2)) {
+          blocks_->RandomSeek();
+          if (blocks_->Valid()) {
+            ReadBlock* block = CurrentBlock();
+            const uint16_t count =
+                block->count.load(std::memory_order_acquire);
+            PositionAtBlock(Random::GetTLSInstance()->Next() % count);
+          }
+          if (block_current_) {
+            tail_->SeekToLast();
+            if (tail_->Valid()) tail_->Next();
+          } else {
+            tail_->RandomSeek();
+          }
+        } else {
+          blocks_->SeekToLast();
+          if (blocks_->Valid()) blocks_->Next();
+          ClearBlockPosition();
+          tail_->RandomSeek();
+        }
       }
       Select(false);
       if (!Valid()) SeekToFirst();
@@ -1078,6 +1499,16 @@ class DeltaCuRep final : public MemTableRep {
     }
     void SeekForPrev(const Slice& internal, const char* encoded) override {
       SeekImpl(internal, encoded, true);
+    }
+    // Point Get already knows the CU prefix. Seek within that ReadCu and stop
+    // at its end instead of seeking the separate read_cus_ directory.
+    void SeekSingleCu(const ReadCu* cu, const Slice& internal,
+                      const char* encoded) {
+      single_cu_ = true;
+      Clear();
+      Load(cu);
+      const char* entry = encoded ? encoded : EncodeKey(&scratch_, internal);
+      Bound(entry, false);
     }
     bool GetCurrentConsumeSpan(ConsumeSpan* out) const override {
       if (!Valid() || !out) return false;
@@ -1105,9 +1536,15 @@ class DeltaCuRep final : public MemTableRep {
         Reposition(reverse);
         return;
       }
-      if (mode_ < 2) {
-        if (packed_changed_->load(std::memory_order_acquire)) {
+      if (mode_ < 2 || mode_ >= 4) {
+        if (source_changed_->load(std::memory_order_acquire)) {
           Reposition(reverse);
+          return;
+        }
+        if (mode_ >= 4) {
+          AdvanceBlock(reverse);
+          Select(reverse);
+          if (!Valid()) AdvanceCu(reverse);
           return;
         }
         position_ += reverse ? -1 : 1;
@@ -1117,11 +1554,13 @@ class DeltaCuRep final : public MemTableRep {
           AdvanceCu(reverse);
         return;
       }
-      if (from_tail_) {
+      if (from_tail_ == 1) {
         if (reverse)
           tail_->Prev();
         else
           tail_->Next();
+      } else if (from_tail_ == 2) {
+        AdvanceBlock(reverse);
       } else {
         position_ += reverse ? -1 : 1;
       }
@@ -1132,12 +1571,17 @@ class DeltaCuRep final : public MemTableRep {
     void Clear() {
       current_ = nullptr;
       tail_.reset();
+      blocks_.reset();
+      ClearBlockPosition();
       state_ = nullptr;
       hazard_->state.store(nullptr, std::memory_order_seq_cst);
     }
     void Load() {
-      tail_.reset();
       const auto* cu = reinterpret_cast<const ReadCu*>(cu_.key());
+      Load(cu);
+    }
+    void Load(const ReadCu* cu) {
+      tail_.reset();
       // The old generation remains pinned until the new pointer is announced.
       // The seq_cst publish/recheck pairs with writer exchange and hazard scan:
       // either the reader protects the old state, or it observes the new one
@@ -1155,22 +1599,143 @@ class DeltaCuRep final : public MemTableRep {
       base_size_ =
           state_->base ? static_cast<int64_t>(state_->base->size()) : 0;
       tail_.emplace(&state_->tail);
+      blocks_.emplace(&state_->blocks);
+    }
+    ReadBlock* CurrentBlock() const {
+      return blocks_ ? blocks_->block() : nullptr;
+    }
+    void ClearBlockPosition() {
+      block_ = nullptr;
+      block_position_ = 0;
+      block_current_ = nullptr;
+    }
+    void PositionAtBlock(uint16_t position) {
+      block_ = CurrentBlock();
+      if (!block_) {
+        ClearBlockPosition();
+        return;
+      }
+      const uint16_t count = block_->count.load(std::memory_order_acquire);
+      if (position >= count) {
+        ClearBlockPosition();
+        return;
+      }
+      block_position_ = position;
+      block_current_ = block_->entries[position];
+    }
+    void PositionAtBlockFirst() { PositionAtBlock(0); }
+    void PositionAtBlockLast() {
+      ReadBlock* block = CurrentBlock();
+      if (!block) {
+        ClearBlockPosition();
+        return;
+      }
+      const uint16_t count = block->count.load(std::memory_order_acquire);
+      PositionAtBlock(count == 0 ? 0 : count - 1);
+    }
+    void AdvanceBlock(bool reverse) {
+      if (!block_) return;
+      if (reverse) {
+        if (block_position_ != 0) {
+          PositionAtBlock(block_position_ - 1);
+          return;
+        }
+        blocks_->Prev();
+        PositionAtBlockLast();
+      } else {
+        const uint16_t count = block_->count.load(std::memory_order_acquire);
+        if (uint16_t(block_position_ + 1) < count) {
+          PositionAtBlock(block_position_ + 1);
+          return;
+        }
+        blocks_->Next();
+        PositionAtBlockFirst();
+      }
+    }
+    void SeekBlock(const char* entry, bool reverse) {
+      if (reverse) {
+        blocks_->SeekForPrev(entry);
+        ReadBlock* block = CurrentBlock();
+        if (!block) {
+          ClearBlockPosition();
+          return;
+        }
+        const uint16_t count = block->count.load(std::memory_order_acquire);
+        uint16_t left = 0;
+        uint16_t right = count;
+        while (left < right) {
+          const uint16_t middle = left + (right - left) / 2;
+          if (rep_->cmp_(block->entries[middle], entry) <= 0)
+            left = middle + 1;
+          else
+            right = middle;
+        }
+        if (left == 0) {
+          ClearBlockPosition();
+          return;
+        }
+        PositionAtBlock(left - 1);
+        return;
+      }
+
+      blocks_->SeekForPrev(entry);
+      if (!blocks_->Valid()) {
+        blocks_->SeekToFirst();
+        PositionAtBlockFirst();
+        return;
+      }
+      ReadBlock* block = CurrentBlock();
+      const uint16_t count = block->count.load(std::memory_order_acquire);
+      uint16_t left = 0;
+      uint16_t right = count;
+      while (left < right) {
+        const uint16_t middle = left + (right - left) / 2;
+        if (rep_->cmp_(block->entries[middle], entry) < 0)
+          left = middle + 1;
+        else
+          right = middle;
+      }
+      if (left < count) {
+        PositionAtBlock(left);
+      } else {
+        blocks_->Next();
+        PositionAtBlockFirst();
+      }
     }
     void Select(bool reverse) {
       const char* packed = position_ >= 0 && position_ < BaseSize()
                                ? base_data_[position_]
                                : nullptr;
-      const char* added = tail_->Valid() ? Deref(tail_->key()) : nullptr;
+      const char* fallback = tail_->Valid() ? Deref(tail_->key()) : nullptr;
+      const char* added = fallback;
+      uint8_t source = fallback ? 1 : 0;
+      if (block_current_ &&
+          (!added || (reverse ? rep_->cmp_(block_current_, added) > 0
+                              : rep_->cmp_(block_current_, added) < 0))) {
+        added = block_current_;
+        source = 2;
+      }
       const bool sealed = rep_->read_only_.load(std::memory_order_acquire);
-      packed_changed_ = sealed ? &sealed_tail_changed : &state_->tail_nonempty;
+      source_changed_ = sealed ? &sealed_tail_changed : &state_->tail_nonempty;
       const bool packed_only =
           sealed ? !added
                  : !state_->tail_nonempty.load(std::memory_order_acquire);
       mode_ = uint8_t((packed_only ? 0 : 2) | unsigned(reverse));
-      from_tail_ =
+      const bool use_tail =
           added && (!packed || (reverse ? rep_->cmp_(added, packed) > 0
                                         : rep_->cmp_(added, packed) < 0));
-      current_ = from_tail_ ? added : packed;
+      from_tail_ = use_tail ? source : 0;
+      current_ = use_tail ? added : packed;
+      // An ordered-only generation needs no per-key three-way merge. The
+      // first unordered insertion invalidates this mode; rebind around the
+      // current key before advancing so a newly published middle key is seen.
+      if (base_size_ == 0 && block_current_ && !fallback &&
+          (sealed ||
+           !state_->unordered_nonempty.load(std::memory_order_acquire))) {
+        mode_ = uint8_t(4 | unsigned(reverse));
+        source_changed_ = sealed ? &sealed_tail_changed
+                                 : &state_->unordered_nonempty;
+      }
     }
     void LoadExtreme(bool reverse) {
       if (!cu_.Valid()) {
@@ -1183,11 +1748,22 @@ class DeltaCuRep final : public MemTableRep {
         tail_->SeekToLast();
       else
         tail_->SeekToFirst();
+      if (reverse) {
+        blocks_->SeekToLast();
+        PositionAtBlockLast();
+      } else {
+        blocks_->SeekToFirst();
+        PositionAtBlockFirst();
+      }
       Select(reverse);
       if (!Valid())
         AdvanceCu(reverse);  // A concurrent first insert may be pending.
     }
     void AdvanceCu(bool reverse) {
+      if (single_cu_) {
+        Clear();
+        return;
+      }
       do {
         if (reverse)
           cu_.Prev();
@@ -1203,6 +1779,13 @@ class DeltaCuRep final : public MemTableRep {
           tail_->SeekToLast();
         else
           tail_->SeekToFirst();
+        if (reverse) {
+          blocks_->SeekToLast();
+          PositionAtBlockLast();
+        } else {
+          blocks_->SeekToFirst();
+          PositionAtBlockFirst();
+        }
         Select(reverse);
       } while (!Valid());
     }
@@ -1213,6 +1796,7 @@ class DeltaCuRep final : public MemTableRep {
         tail_->SeekForPrev(ref);
       else
         tail_->Seek(ref);
+      SeekBlock(entry, reverse);
       if (state_->base) {
         const auto& base = *state_->base;
         if (reverse) {
@@ -1241,11 +1825,13 @@ class DeltaCuRep final : public MemTableRep {
       const char* previous = current_;
       Bound(previous, reverse);
       if (current_ && rep_->cmp_(current_, previous) == 0) {
-        if (from_tail_) {
+        if (from_tail_ == 1) {
           if (reverse)
             tail_->Prev();
           else
             tail_->Next();
+        } else if (from_tail_ == 2) {
+          AdvanceBlock(reverse);
         } else {
           position_ += reverse ? -1 : 1;
         }
@@ -1254,6 +1840,7 @@ class DeltaCuRep final : public MemTableRep {
       if (!Valid()) AdvanceCu(reverse);
     }
     void SeekImpl(const Slice& internal, const char* encoded, bool reverse) {
+      single_cu_ = false;
       const Slice user =
           ExtractUserKey(encoded ? GetLengthPrefixedSlice(encoded) : internal);
       char prefix[16] = {};
@@ -1278,13 +1865,243 @@ class DeltaCuRep final : public MemTableRep {
     ReadHazard* hazard_;
     ReadState* state_ = nullptr;
     std::optional<RefList::Iterator> tail_;
+    std::optional<ReadBlockDirectory::Iterator> blocks_;
+    ReadBlock* block_ = nullptr;
+    uint16_t block_position_ = 0;
+    const char* block_current_ = nullptr;
     const char* const* base_data_ = nullptr;
     int64_t base_size_ = 0, position_ = 0;
     const char* current_ = nullptr;
-    bool from_tail_ = false;
-    uint8_t mode_ = 0;  // Packed forward/reverse = 0/1, merged = 2/3.
-    const std::atomic<bool>* packed_changed_ = &sealed_tail_changed;
+    uint8_t from_tail_ = 0;  // 0 packed, 1 fallback skiplist, 2 ordered block.
+    bool single_cu_ = false;
+    // Packed forward/reverse = 0/1, merged = 2/3, ordered leaves = 4/5.
+    uint8_t mode_ = 0;
+    const std::atomic<bool>* source_changed_ = &sealed_tail_changed;
     std::string scratch_;
+  };
+
+  // DATA already has an ordered CU/Page index. The per-CU read skiplist only
+  // needs consume entries; merge the two ordered streams at read time instead
+  // of allocating one duplicate skiplist node for every DATA write.
+  class MergedIter final : public MemTableRep::Iterator {
+   public:
+    explicit MergedIter(const DeltaCuRep* rep)
+        : rep_(rep), data_(rep), consumes_(rep) {}
+    bool Valid() const override { return current_ != nullptr; }
+    const char* key() const override {
+      assert(Valid());
+      return current_;
+    }
+    void Next() override { Advance(false); }
+    void Prev() override { Advance(true); }
+    void SeekToFirst() override {
+      direction_set_ = true;
+      reverse_ = false;
+      track_mutations_ = true;
+      data_.SeekToFirst();
+      consumes_.SeekToFirst();
+      Select(false);
+      ResetObservedGeneration();
+    }
+    void SeekToLast() override {
+      direction_set_ = true;
+      reverse_ = true;
+      track_mutations_ = true;
+      data_.SeekToLast();
+      consumes_.SeekToLast();
+      Select(true);
+      ResetObservedGeneration();
+    }
+    void RandomSeek() override {
+      direction_set_ = true;
+      reverse_ = false;
+      track_mutations_ = true;
+      data_.RandomSeek();
+      const char* target = nullptr;
+      if (data_.Valid()) {
+        target = data_.key();
+      } else {
+        consumes_.RandomSeek();
+        if (consumes_.Valid()) target = consumes_.key();
+      }
+      if (target) {
+        // Continue from an exact union key: each source must be repositioned
+        // at or after the same target, or a random child position could hide
+        // part of the suffix in the other source.
+        data_.Seek(Slice(), target);
+        consumes_.Seek(Slice(), target);
+      }
+      Select(false);
+      ResetObservedGeneration();
+    }
+    void Seek(const Slice& internal, const char* encoded) override {
+      SeekImpl(internal, encoded, false);
+    }
+    void SeekForPrev(const Slice& internal, const char* encoded) override {
+      SeekImpl(internal, encoded, true);
+    }
+    bool GetCurrentConsumeSpan(ConsumeSpan* span) const override {
+      return Valid() && !from_data_ && consumes_.GetCurrentConsumeSpan(span);
+    }
+    void SeekSingleCu(const Cu* cu, const ReadCu* read,
+                      const Slice& internal, const char* encoded) {
+      direction_set_ = true;
+      reverse_ = false;
+      track_mutations_ = false;
+      data_.SeekSingleCu(cu, internal, encoded);
+      if (read) consumes_.SeekSingleCu(read, internal, encoded);
+      Select(false);
+      ResetObservedGeneration();
+    }
+
+   private:
+    void SeekImpl(const Slice& internal, const char* encoded, bool reverse) {
+      direction_set_ = true;
+      reverse_ = reverse;
+      track_mutations_ = true;
+      uint64_t before;
+      uint64_t after;
+      auto mutation_generation = [&] {
+        return encoded ? rep_->MutationGenerationForEntry(encoded)
+                       : rep_->MutationGenerationForInternal(internal);
+      };
+      do {
+        before = mutation_generation();
+        if (reverse) {
+          data_.SeekForPrev(internal, encoded);
+          consumes_.SeekForPrev(internal, encoded);
+        } else {
+          data_.Seek(internal, encoded);
+          consumes_.Seek(internal, encoded);
+        }
+        Select(reverse);
+        after = mutation_generation();
+      } while (before != after);
+      observed_generation_ = after;
+    }
+    void Select(bool reverse) {
+      const bool data_valid = data_.Valid();
+      const bool consume_valid = consumes_.Valid();
+      equal_ = false;
+      if (!data_valid) {
+        from_data_ = false;
+        current_ = consume_valid ? consumes_.key() : nullptr;
+      } else if (!consume_valid) {
+        from_data_ = true;
+        current_ = data_.key();
+      } else {
+        const int order = rep_->cmp_(data_.key(), consumes_.key());
+        equal_ = order == 0;
+        from_data_ = reverse ? order >= 0 : order <= 0;
+        current_ = from_data_ ? data_.key() : consumes_.key();
+      }
+    }
+    void Advance(bool reverse) {
+      assert(Valid());
+      if (!track_mutations_) {
+        AdvanceSources(reverse);
+        return;
+      }
+      const char* previous = current_;
+      const uint64_t before = CurrentGeneration(previous);
+      if ((direction_set_ && reverse_ != reverse) ||
+          before != observed_generation_) {
+        RepositionAfter(previous, reverse);
+        return;
+      }
+      // One acquire per steady-state step is enough: a mutation published
+      // before this step triggers a refresh. Writes racing the step remain
+      // visible on the next step, as for other mutable memtable cursors.
+      AdvanceSources(reverse);
+      observed_generation_ = CurrentGeneration(current_);
+    }
+    void AdvanceSources(bool reverse) {
+      if (equal_) {
+        if (reverse) {
+          data_.Prev();
+          consumes_.Prev();
+        } else {
+          data_.Next();
+          consumes_.Next();
+        }
+      } else if (from_data_) {
+        if (reverse)
+          data_.Prev();
+        else
+          data_.Next();
+      } else if (reverse) {
+        consumes_.Prev();
+      } else {
+        consumes_.Next();
+      }
+      direction_set_ = true;
+      reverse_ = reverse;
+      Select(reverse);
+    }
+    void RepositionAfter(const char* previous, bool reverse) {
+      // Re-seek both streams only when this CU changed or the caller reversed
+      // direction. The generation check catches writes that land behind a
+      // cached DataIter position, while the stable loop retries a publication
+      // racing the refresh itself.
+      for (;;) {
+        const uint64_t before = CurrentGeneration(previous);
+        if (reverse) {
+          data_.SeekForPrev(Slice(), previous);
+          if (data_.Valid() && rep_->cmp_(data_.key(), previous) == 0)
+            data_.Prev();
+          consumes_.SeekForPrev(Slice(), previous);
+          if (consumes_.Valid() &&
+              rep_->cmp_(consumes_.key(), previous) == 0)
+            consumes_.Prev();
+        } else {
+          data_.Seek(Slice(), previous);
+          if (data_.Valid() && rep_->cmp_(data_.key(), previous) == 0)
+            data_.Next();
+          consumes_.Seek(Slice(), previous);
+          if (consumes_.Valid() &&
+              rep_->cmp_(consumes_.key(), previous) == 0)
+            consumes_.Next();
+        }
+        direction_set_ = true;
+        reverse_ = reverse;
+        Select(reverse);
+        const uint64_t after = CurrentGeneration(previous);
+        if (before == after) {
+          observed_generation_ = after;
+          return;
+        }
+      }
+    }
+    uint64_t CurrentGeneration(const char* entry) {
+      if (!entry) {
+        generation_cu_ = nullptr;
+        return 0;
+      }
+      const Slice user = rep_->UserKey(entry);
+      if (!generation_cu_ ||
+          memcmp(generation_cu_->prefix, user.data(), 16) != 0) {
+        generation_cu_ = rep_->LookupConsumeCu(user);
+      }
+      return generation_cu_
+                 ? generation_cu_->mutation_generation.load(
+                       std::memory_order_acquire)
+                 : 0;
+    }
+    void ResetObservedGeneration() {
+      observed_generation_ = CurrentGeneration(current_);
+    }
+
+    const DeltaCuRep* rep_;
+    DataIter data_;
+    Iter consumes_;
+    const char* current_ = nullptr;
+    bool from_data_ = false;
+    bool equal_ = false;
+    bool direction_set_ = false;
+    bool reverse_ = false;
+    bool track_mutations_ = true;
+    uint64_t observed_generation_ = 0;
+    const Cu* generation_cu_ = nullptr;
   };
 
   Iterator* GetDataIterator(Arena* arena = nullptr) override {
@@ -1353,7 +2170,7 @@ class DeltaCuRep final : public MemTableRep {
     spans->clear();
     *found = false;
     if (key.size() != 28 ||
-        consume_count_.load(std::memory_order_relaxed) == 0)
+        !has_consume_.load(std::memory_order_acquire))
       return Status::OK();
     const auto* state = LookupConsumeCu(key);
     if (!state) return Status::OK();
@@ -1386,7 +2203,7 @@ class DeltaCuRep final : public MemTableRep {
                                   bool* found) const override {
     *found = false;
     if (key.size() != 28 || after >= through ||
-        consume_count_.load(std::memory_order_relaxed) == 0)
+        !has_consume_.load(std::memory_order_acquire))
       return Status::OK();
     const auto* state = LookupConsumeCu(key);
     const DeltaCuConsumeIndex* root =
@@ -1396,12 +2213,12 @@ class DeltaCuRep final : public MemTableRep {
   }
   bool SupportsDirectConsume() const override { return true; }
   bool IsConsumeOnly() const override {
-    return consume_count_.load(std::memory_order_relaxed) != 0 &&
-           data_count_.load(std::memory_order_relaxed) == 0;
+    return has_consume_.load(std::memory_order_acquire) &&
+           !has_data_.load(std::memory_order_acquire);
   }
 
   bool Contains(const char* key) const override {
-    Iter i(this);
+    MergedIter i(this);
     i.Seek(Slice(), key);
     return i.Valid() && cmp_(i.key(), key) == 0;
   }
@@ -1409,21 +2226,39 @@ class DeltaCuRep final : public MemTableRep {
            bool (*callback)(void*, const char*), Status*) override {
     const Slice user = key.user_key();
     assert(user.size() == 28);
-    Iter iter(this);
-    for (iter.Seek(key.internal_key(), key.memtable_key().data());
+    const Cu* cu = LookupConsumeCu(user);
+    if (!cu) return;
+    const ReadCu* read =
+        cu->read.load(std::memory_order_acquire);
+    if (!read) {
+      // A CU gets a ReadCu only when its first consume is published, and
+      // ReadCu objects never disappear. Data-only point Gets therefore need
+      // just the native DATA index; constructing a consume iterator here would
+      // also acquire a read-state hazard slot for work that cannot match.
+      DataIter data(this);
+      data.SeekSingleCu(cu, key.internal_key(), key.memtable_key().data());
+      for (; data.Valid() && UserKey(data.key()) == user &&
+             callback(arg, data.key());
+           data.Next()) {
+      }
+      return;
+    }
+    MergedIter iter(this);
+    for (iter.SeekSingleCu(cu, read, key.internal_key(),
+                           key.memtable_key().data());
          iter.Valid() && UserKey(iter.key()) == user &&
          callback(arg, iter.key()); iter.Next()) {
     }
   }
   Iterator* GetIterator(Arena* arena) override {
-    void* memory = arena ? arena->AllocateAligned(sizeof(Iter))
-                         : operator new(sizeof(Iter));
-    return new (memory) Iter(this);
+    void* memory = arena ? arena->AllocateAligned(sizeof(MergedIter))
+                         : operator new(sizeof(MergedIter));
+    return new (memory) MergedIter(this);
   }
   void UniqueRandomSample(uint64_t, uint64_t target,
                           std::unordered_set<const char*>* entries) override {
     entries->clear();
-    Iter i(this);
+    MergedIter i(this);
     for (uint64_t n = 0; n < target * 5 && entries->size() < target; ++n) {
       i.RandomSeek();
       if (i.Valid()) entries->insert(i.key());
@@ -1431,28 +2266,42 @@ class DeltaCuRep final : public MemTableRep {
   }
 
  private:
-  // Writer-side last-CU lookup avoids adding even a pointer to the original
-  // write-buffer-owned CU. Unique IDs also cover reuse of a rep/CU address.
-  ReadCu* LookupReadCu(const Cu* cu, ReadCu* installed = nullptr) const {
-    struct Cache {
-      uint64_t id = 0;
-      const Cu* cu = nullptr;
-      ReadCu* read = nullptr;
-    };
-    thread_local Cache cache;
+  // Called under the CU writer. ReadCu is immutable as an object after its
+  // first installation, and remains alive for the entire rep lifetime.
+  ReadCu* LookupReadCu(Cu* cu, ReadCu* installed = nullptr) const {
     if (installed) {
-      cache = {read_id_, cu, installed};
+      cu->read.store(installed, std::memory_order_release);
       return installed;
     }
-    if (cache.id == read_id_ && cache.cu == cu && cache.read) return cache.read;
-    ReadCuList::Iterator it(&read_cus_);
-    it.Seek(cu->prefix);
-    ReadCu* result =
-        it.Valid() && memcmp(it.key(), cu->prefix, 16) == 0
-            ? const_cast<ReadCu*>(reinterpret_cast<const ReadCu*>(it.key()))
-            : nullptr;
-    cache = {read_id_, cu, result};
-    return result;
+    return cu->read.load(std::memory_order_relaxed);
+  }
+  void MarkHasData() {
+    MarkPresence(&has_data_, kPresenceHasData);
+  }
+  void MarkHasConsume() {
+    MarkPresence(&has_consume_, kPresenceHasConsume);
+  }
+  void PublishMutation(Cu* cu) {
+    // EncodeEntry/InsertKey hold this CU's writer for every published record,
+    // so a relaxed load plus release store avoids an RMW on the hot path.
+    const uint64_t generation =
+        cu->mutation_generation.load(std::memory_order_relaxed);
+    cu->mutation_generation.store(generation + 1, std::memory_order_release);
+  }
+  void RecordMutation(Cu* cu, CuBatchContext* batch) {
+    if (!batch) PublishMutation(cu);
+  }
+  void MarkPresence(std::atomic<bool>* presence, uint8_t bit) {
+    struct Cache {
+      uint64_t id = 0;
+      uint8_t flags = 0;
+    };
+    thread_local Cache cache;
+    if (cache.id != read_id_) cache = {read_id_, 0};
+    if (cache.flags & bit) return;
+    if (!presence->load(std::memory_order_relaxed))
+      presence->store(true, std::memory_order_release);
+    cache.flags |= bit;
   }
   // Called with the retirement mutex held. A generation can be deleted only
   // after publication of its replacement and a scan of all hazard records.
@@ -1463,8 +2312,19 @@ class DeltaCuRep final : public MemTableRep {
       auto* state = slot->state.load(std::memory_order_seq_cst);
       if (state) pinned.push_back(state);
     }
+    const bool sort_pins = pinned.size() > 8 && retired_reads_.size() > 8;
+    const std::less<ReadState*> less;
+    if (sort_pins) {
+      std::sort(pinned.begin(), pinned.end(), less);
+      pinned.erase(std::unique(pinned.begin(), pinned.end()), pinned.end());
+    }
     auto end = std::remove_if(retired_reads_.begin(), retired_reads_.end(),
                               [&](const std::unique_ptr<ReadState>& state) {
+                                if (sort_pins) {
+                                  return !std::binary_search(
+                                      pinned.begin(), pinned.end(),
+                                      state.get(), less);
+                                }
                                 return std::find(pinned.begin(), pinned.end(),
                                                  state.get()) == pinned.end();
                               });
@@ -1476,25 +2336,54 @@ class DeltaCuRep final : public MemTableRep {
     std::unique_lock<std::mutex> lock(read_retirement_mutex_, std::try_to_lock);
     if (lock.owns_lock()) ReclaimReadStates();
   }
-  // All maintenance runs under the existing CU writer. Mutable nodes are
-  // geometrically merged: a stream of tiny batches cannot repeatedly copy the
-  // whole CU. Entries remain stable for the memtable's entire lifetime.
+  // Ordered leaves are already a compact searchable index. Consolidate only
+  // when unordered nodes pay for copying both the base and ordered leaves.
+  // Entries remain stable for the memtable's entire lifetime.
   void CompactReadIndex(Cu* cu) {
     ReadCu* read = LookupReadCu(cu);
     if (!read) return;
     ReadState* old = read->writing;
     const size_t base_size = old->base ? old->base->size() : 0;
-    if (old->count < std::max(size_t{4096}, base_size)) return;
+    const size_t ordered_count = old->count - old->unordered_count;
+    if (old->unordered_count <
+        std::max(kReadIndexCompactMin, base_size + ordered_count))
+      return;
     auto packed = std::make_shared<std::vector<const char*>>();
     packed->reserve(base_size + old->count);
     RefList::Iterator tail(&old->tail);
     tail.SeekToFirst();
+    ReadBlockDirectory::Iterator blocks(&old->blocks);
+    blocks.SeekToFirst();
+    ReadBlock* block = blocks.block();
+    uint16_t block_position = 0;
+    auto block_entry = [&]() -> const char* {
+      if (!block) return nullptr;
+      const uint16_t count = block->count.load(std::memory_order_acquire);
+      return block_position < count ? block->entries[block_position] : nullptr;
+    };
+    auto advance_block = [&] {
+      if (!block) return;
+      const uint16_t count = block->count.load(std::memory_order_acquire);
+      if (++block_position < count) return;
+      blocks.Next();
+      block = blocks.block();
+      block_position = 0;
+    };
     size_t pos = 0;
-    while (pos < base_size || tail.Valid()) {
-      if (tail.Valid() && (pos == base_size ||
-                           cmp_(Deref(tail.key()), (*old->base)[pos]) < 0)) {
-        packed->push_back(Deref(tail.key()));
-        tail.Next();
+    while (pos < base_size || tail.Valid() || block) {
+      const char* fallback_entry = tail.Valid() ? Deref(tail.key()) : nullptr;
+      const char* ordered_entry = block_entry();
+      const bool take_block =
+          ordered_entry &&
+          (!fallback_entry || cmp_(ordered_entry, fallback_entry) < 0);
+      const char* added = take_block ? ordered_entry : fallback_entry;
+      if (added && (pos == base_size ||
+                    cmp_(added, (*old->base)[pos]) < 0)) {
+        packed->push_back(added);
+        if (take_block)
+          advance_block();
+        else
+          tail.Next();
       } else {
         packed->push_back((*old->base)[pos++]);
       }
@@ -1510,35 +2399,68 @@ class DeltaCuRep final : public MemTableRep {
     ReclaimReadStates();
     TEST_SYNC_POINT("DeltaCuRep::ReadIndex:Compacted");
   }
-  void IndexEntry(const Install& install) {
+  char* AllocateReadKeyCopy(size_t bytes) {
+    struct Cache {
+      uint64_t id = 0;
+      char* next = nullptr;
+      size_t remaining = 0;
+    };
+    constexpr size_t kCacheSlots = 64;
+    // Small allocations take ConcurrentArena's shared path at this size.
+    // Amortize that lock across more pinned consume keys; the bounded tail is
+    // per active thread and remains outside the memtable/WBM arena.
+    constexpr size_t kBlockBytes = 2048;
+    static_assert((kCacheSlots & (kCacheSlots - 1)) == 0);
+    assert(bytes <= kBlockBytes);
+    thread_local std::array<Cache, kCacheSlots> caches{};
+    auto& cache = caches[read_id_ & (kCacheSlots - 1)];
+    if (cache.id != read_id_) cache = {read_id_, nullptr, 0};
+    if (cache.remaining < bytes) {
+      cache.next = read_arena_.Allocate(kBlockBytes);
+      cache.remaining = kBlockBytes;
+    }
+    char* result = cache.next;
+    cache.next += bytes;
+    cache.remaining -= bytes;
+    return result;
+  }
+  void IndexEntry(const Install& install, uint32_t offset) {
     Cu* cu = install.cu();
-    ReadCu* read = LookupReadCu(cu);
-    const bool first = read == nullptr;
-    if (!read) {
-      // The directory allocator is concurrent, while entry/node allocators are
-      // owned by one CU writer. No second read index is charged to allocator_.
-      read = new (read_cus_.AllocateKey(sizeof(ReadCu))) ReadCu;
-      memcpy(read->prefix, cu->prefix, sizeof(read->prefix));
-      read->writing = new ReadState(&cmp_);
-      read->current.store(read->writing, std::memory_order_relaxed);
+    auto* batch = install.slot & kBatchInstall
+                      ? static_cast<CuBatchContext*>(install.owner)
+                      : nullptr;
+    ReadCu* read = nullptr;
+    ReadState* state = batch ? batch->write_state : nullptr;
+    bool first = false;
+    if (!state) {
+      read = LookupReadCu(cu);
+      first = read == nullptr;
+      if (!read) {
+        // The directory allocator is concurrent, while entry/node allocators
+        // are owned by one CU writer. No second read index is charged to
+        // allocator_.
+        read = new (read_cus_.AllocateKey(sizeof(ReadCu))) ReadCu;
+        memcpy(read->prefix, cu->prefix, sizeof(read->prefix));
+        read->writing = new ReadState(&cmp_);
+        read->current.store(read->writing, std::memory_order_relaxed);
+      }
+      state = read->writing;
+      if (batch) batch->write_state = state;
     }
     const bool consume = (install.slot & kConsumeInstall) != 0;
     size_t bytes = consume ? 38 + install.reference : 0;
     const char* entry = install.entry;
     if (consume) {
-      if (!read->entries) read->entries.reset(new Arena(4096));
-      char* owned = read->entries->Allocate(bytes);
+      // Consume entries originate in the short-lived batch scratch area.
+      // Copy them into the rep-wide arena, whose lifetime matches every
+      // ReadCu, instead of giving each consuming CU its own Arena (including
+      // Arena's 2 KiB inline block). ConcurrentArena also allows different CU
+      // writers to install consume entries in parallel.
+      char* owned = AllocateReadKeyCopy(bytes);
       memcpy(owned, entry, bytes);
       entry = owned;
     }
-    ReadState* state = read->writing;
-    char* ref = state->tail.AllocateKey(sizeof(entry));
-    memcpy(ref, &entry, sizeof(entry));
-    state->tail_nonempty.store(true, std::memory_order_release);
-    const bool inserted = state->tail.InsertWithHint(ref, &state->hint);
-    assert(inserted);
-    (void)inserted;
-    ++state->count;
+    AppendReadEntry(state, entry, offset);
     if (first) {
       const bool added =
           read_cus_.InsertConcurrently(reinterpret_cast<const char*>(read));
@@ -1550,16 +2472,71 @@ class DeltaCuRep final : public MemTableRep {
     if (!(install.slot & kBatchInstall)) CompactReadIndex(cu);
   }
 
+  void AppendReadEntry(ReadState* state, const char* entry, uint32_t offset) {
+    // The CU writer serializes this state. A strictly increasing key extends
+    // the current leaf; when full, one new directory node starts the next
+    // leaf. No per-entry skip-list allocation is made on this common path.
+    ReadBlock* block = state->append_block;
+    bool start_block = block == nullptr;
+    if (block) {
+      const uint16_t count = block->count.load(std::memory_order_relaxed);
+      const int order = offset > state->append_offset ? -1
+                        : offset < state->append_offset
+                            ? 1
+                            : cmp_(block->entries[count - 1], entry);
+      if (order < 0 && count < kReadBlockEntries) {
+        block->entries[count] = entry;
+        block->count.store(count + 1, std::memory_order_release);
+        state->append_offset = offset;
+        if (state->count++ == 0)
+          state->tail_nonempty.store(true, std::memory_order_release);
+        return;
+      }
+      start_block = order < 0;
+    }
+    if (start_block) {
+      auto* next =
+          new (state->nodes.AllocateAligned(sizeof(ReadBlock))) ReadBlock;
+      next->entries[0] = entry;
+      next->count.store(1, std::memory_order_release);
+      state->blocks.Append(next);
+      state->append_block = next;
+      state->append_offset = offset;
+      if (state->count++ == 0)
+        state->tail_nonempty.store(true, std::memory_order_release);
+      return;
+    }
+    char* ref = state->tail.AllocateKey(sizeof(entry));
+    memcpy(ref, &entry, sizeof(entry));
+    const bool inserted = state->tail.InsertWithHintIfLast(ref, &state->hint);
+    assert(inserted);
+    (void)inserted;
+    if (state->unordered_count++ == 0)
+      state->unordered_nonempty.store(true, std::memory_order_release);
+    if (state->count++ == 0)
+      state->tail_nonempty.store(true, std::memory_order_release);
+  }
+
   // AllVersions scans a CU in key order, so consecutive consume lookups on a
-  // memtable almost always address the same CU. Keep this cache per caller
-  // thread: readers may scan different CUs concurrently and the cached object
-  // remains valid for the lifetime of its source memtable.
+  // memtable almost always address the same CU. A small per-caller cache also
+  // reduces eviction when requests alternate between bucket reps.
+  uint64_t MutationGenerationForEntry(const char* entry) const {
+    if (!entry) return 0;
+    const Slice user = UserKey(entry);
+    const Cu* cu = LookupConsumeCu(user);
+    return cu ? cu->mutation_generation.load(std::memory_order_acquire) : 0;
+  }
+  uint64_t MutationGenerationForInternal(const Slice& internal) const {
+    const Cu* cu = LookupConsumeCu(ExtractUserKey(internal));
+    return cu ? cu->mutation_generation.load(std::memory_order_acquire) : 0;
+  }
   const Cu* LookupConsumeCu(const Slice& key) const {
     struct Cache {
       uint64_t id = 0;
       const Cu* cu = nullptr;
     };
-    thread_local Cache cache;
+    thread_local std::array<Cache, kCuCacheSlots> caches{};
+    auto& cache = caches[CuCacheIndex(read_id_, key.data())];
     if (cache.id == read_id_ && cache.cu != nullptr &&
         memcmp(cache.cu->prefix, key.data(), 16) == 0) {
       return cache.cu;
@@ -1576,38 +2553,71 @@ class DeltaCuRep final : public MemTableRep {
   }
 
   Cu* FindCu(const char* key) {
-    Cu* cu = last_cu_.load(std::memory_order_acquire);
-    if (cu && memcmp(cu->prefix, key, 16) == 0) return cu;
+    // The old process-wide last-CU pointer bounced between writer cores as
+    // they interleaved batches. Keep a small direct-mapped cache per caller to
+    // reduce bucket-rep evictions. read_id_ prevents stale pointers from being
+    // dereferenced after rep destruction.
+    struct Cache {
+      uint64_t id = 0;
+      Cu* cu = nullptr;
+    };
+    thread_local std::array<Cache, kCuCacheSlots> caches{};
+    auto& cache = caches[CuCacheIndex(read_id_, key)];
+    if (cache.id == read_id_ && cache.cu &&
+        memcmp(cache.cu->prefix, key, 16) == 0) {
+      return cache.cu;
+    }
     CuList::Iterator i(&cus_);
     i.Seek(key);
+    Cu* cu;
     if (i.Valid() && memcmp(i.key(), key, 16) == 0) {
       cu = const_cast<Cu*>(reinterpret_cast<const Cu*>(i.key()));
     } else {
-      std::lock_guard<SpinMutex> lock(cu_creation_);
-      i.Seek(key);
-      if (i.Valid() && memcmp(i.key(), key, 16) == 0) {
-        cu = const_cast<Cu*>(reinterpret_cast<const Cu*>(i.key()));
+      // Allocate and publish independently: first writes to different CUs
+      // must not serialize on one creation lock. Concurrent insertion
+      // arbitrates the rare same-prefix race; the loser uses the winner's
+      // fully published CU after a fresh seek.
+      Cu* candidate = new (cus_.AllocateKey(sizeof(Cu))) Cu;
+      memcpy(candidate->prefix, key, 16);
+      if (cus_.InsertConcurrently(reinterpret_cast<char*>(candidate))) {
+        cu = candidate;
       } else {
-        cu = new (cus_.AllocateKey(sizeof(Cu))) Cu;
-        memcpy(cu->prefix, key, 16);
-        bool inserted = cus_.InsertConcurrently(reinterpret_cast<char*>(cu));
-        assert(inserted);
-        (void)inserted;
+        i.Seek(key);
+        assert(i.Valid() && memcmp(i.key(), key, 16) == 0);
+        cu = const_cast<Cu*>(reinterpret_cast<const Cu*>(i.key()));
       }
     }
-    last_cu_.store(cu, std::memory_order_release);
+    cache = {read_id_, cu};
     return cu;
   }
   bool DataContainsInline(const Cu* cu, const char* entry) const {
+    // Most inserts are ordered after the CU's first four inline entries. One
+    // comparison against their maximum proves absence without walking the
+    // inline chain; out-of-order keys and duplicates still use the full scan.
+    struct Cache {
+      uint64_t id = 0;
+      const Cu* cu = nullptr;
+      uint8_t count = 0;
+      const char* tail = nullptr;
+    };
+    thread_local Cache cache;
+    const uint8_t count = cu->inline_count.load(std::memory_order_relaxed);
+    if (cache.id == read_id_ && cache.cu == cu && cache.count == count &&
+        cache.tail && cmp_(cache.tail, entry) < 0) {
+      return false;
+    }
     uint8_t index = cu->inline_head.load(std::memory_order_acquire);
+    const char* tail = nullptr;
     while (index != kNoInlineEntry) {
       const auto& node = cu->inline_entries[index];
       const char* current = node.entry.load(std::memory_order_relaxed);
       const int order = cmp_(current, entry);
       if (order == 0) return true;
       if (order > 0) return false;
+      tail = current;
       index = node.next.load(std::memory_order_acquire);
     }
+    cache = {read_id_, cu, count, tail};
     return false;
   }
   bool InsertInline(Cu* cu, char* entry) {
@@ -1648,7 +2658,7 @@ class DeltaCuRep final : public MemTableRep {
     const char* base = page->Entry(slot);
     if (base && cmp_(base, entry) == 0) return true;
     auto* overflow = page->complex.load(std::memory_order_acquire);
-    if (!overflow) return false;
+    if (!overflow || !page->HasOverflow(slot)) return false;
     RefList::Iterator iter(overflow);
     const char* ref = reinterpret_cast<const char*>(&entry);
     iter.Seek(ref);
@@ -1690,6 +2700,10 @@ class DeltaCuRep final : public MemTableRep {
     if (p->complex.load(std::memory_order_relaxed)) return;
     auto* list = new (allocator_->AllocateAligned(sizeof(RefList)))
         RefList(RefCompare{&cmp_}, allocator_);
+    auto* overflow = new (allocator_->AllocateAligned(
+        sizeof(Page::OverflowBitmap))) Page::OverflowBitmap;
+    for (auto& word : *overflow) word.store(0, std::memory_order_relaxed);
+    p->overflow.store(overflow, std::memory_order_relaxed);
     p->complex.store(list, std::memory_order_release);
   }
   const KeyComparator& cmp_;
@@ -1708,10 +2722,10 @@ class DeltaCuRep final : public MemTableRep {
   mutable std::vector<std::unique_ptr<ReadState>> retired_reads_;
   mutable std::atomic<bool> read_retirement_pending_{false};
   std::atomic<bool> read_only_{false};
-  SpinMutex cu_creation_;
-  std::atomic<Cu*> last_cu_{nullptr};
-  std::atomic<uint64_t> data_count_{0};
-  std::atomic<uint64_t> consume_count_{0};
+  // Sticky fast-path guards. Writers only publish the transition to true;
+  // normal insertions pay a shared read rather than a contended atomic RMW.
+  std::atomic<bool> has_data_{false};
+  std::atomic<bool> has_consume_{false};
 };
 }  // namespace
 

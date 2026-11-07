@@ -228,6 +228,38 @@ TEST_F(VersionStorageInfoTest, MaxBytesForLevelStatic) {
   ASSERT_EQ(0, logger_->log_count);
 }
 
+TEST_F(VersionStorageInfoTest,
+       DeltaNonBottommostConsumeTracksVisibilityWithoutRepeatedCompaction) {
+  ioptions_.enable_delta_local_lifecycle = true;
+  Add(0, 1, "b", "c", 1000);
+  Add(1, 2, "a", "d", 1000);
+  auto* consume = vstorage_.LevelFiles(0).front();
+  consume->num_deletions = 16;
+  consume->fd.largest_seqno = 300;
+  UpdateVersionStorageInfo();
+  vstorage_.ComputeCompactionScore(ioptions_, mutable_cf_options_);
+  vstorage_.UpdateOldestSnapshot(300);
+  ASSERT_TRUE(vstorage_.FilesMarkedForCompaction().empty());
+  vstorage_.UpdateOldestSnapshot(301);
+  ASSERT_EQ(1U, vstorage_.FilesMarkedForCompaction().size());
+  ASSERT_EQ(consume, vstorage_.FilesMarkedForCompaction().front().second);
+  // An output that already processed this boundary must wait for progress.
+  consume->bottommost_reclaim_snapshot = 301;
+  // Compaction outputs publish this metadata with a new Version, whose
+  // ComputeFilesMarkedForCompaction() refreshes the cached boundary.
+  vstorage_.ComputeFilesMarkedForCompaction();
+  ASSERT_TRUE(vstorage_.FilesMarkedForCompaction().empty());
+  vstorage_.UpdateOldestSnapshot(302);
+  ASSERT_EQ(1U, vstorage_.FilesMarkedForCompaction().size());
+  consume->being_compacted = true;
+  vstorage_.ComputeFilesMarkedForCompaction();
+  ASSERT_TRUE(vstorage_.FilesMarkedForCompaction().empty());
+  consume->being_compacted = false;
+  ioptions_.enable_delta_local_lifecycle = false;
+  vstorage_.ComputeCompactionScore(ioptions_, mutable_cf_options_);
+  ASSERT_TRUE(vstorage_.FilesMarkedForCompaction().empty());
+}
+
 TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic_1) {
   ioptions_.level_compaction_dynamic_level_bytes = true;
   mutable_cf_options_.max_bytes_for_level_base = 1000;
