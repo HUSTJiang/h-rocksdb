@@ -223,7 +223,9 @@ Status CSNLOGCtlData::CSNLogGetCommitSeqNo(uint64_t lsn, CommitSequenceNumber &c
     }
 
     CSN_RWLOCK_RELEASE(pageno);
-    ROCKS_LOG_DEBUG(log, "CSNLogGetCommitSeqNo lsn %lu csn %lu", lsn, csn);
+    if (log != nullptr && log->GetInfoLogLevel() <= InfoLogLevel::DEBUG_LEVEL) {
+        ROCKS_LOG_DEBUG(log, "CSNLogGetCommitSeqNo lsn %lu csn %lu", lsn, csn);
+    }
     return status;
 }
 

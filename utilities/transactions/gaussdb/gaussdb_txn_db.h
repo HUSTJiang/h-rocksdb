@@ -184,8 +184,12 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
     }
 
     bool ret = GetCSN(csn) < snap_csn;
-    ROCKS_LOG_DEBUG(info_log_, "IsInSnapshot return %s csn %lu snap csn %lu",
-                    ret ? "true" : "false", GetCSN(csn), snap_csn);
+    if (info_log_ != nullptr &&
+        info_log_->GetInfoLogLevel() <= InfoLogLevel::DEBUG_LEVEL) {
+      ROCKS_LOG_DEBUG(info_log_,
+                      "IsInSnapshot return %s csn %lu snap csn %lu",
+                      ret ? "true" : "false", GetCSN(csn), snap_csn);
+    }
 
     return ret;
   }

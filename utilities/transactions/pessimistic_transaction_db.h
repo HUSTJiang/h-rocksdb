@@ -145,7 +145,9 @@ class PessimisticTransactionDB : public TransactionDB {
 
   Transaction* GetTransactionByName(const TransactionName& name) override;
 
-  void RegisterTransaction(Transaction* txn);
+  // Registers a named transaction and verifies uniqueness atomically with the
+  // insertion, so SetName() needs only one name_map_mutex_ acquisition.
+  Status RegisterTransaction(Transaction* txn);
   void UnregisterTransaction(Transaction* txn);
 
   // not thread safe. current use case is during recovery (single thread)

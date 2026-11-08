@@ -10,6 +10,7 @@
 
 #include "rocksdb/utilities/write_batch_with_index.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 
@@ -1406,6 +1407,72 @@ TEST_P(WriteBatchWithIndexTest, TestGetFromBatchAndDB) {
 
   s = batch_->GetFromBatchAndDB(db_, read_opts_, "x", &value);
   ASSERT_TRUE(s.IsNotFound());
+}
+
+TEST_P(WriteBatchWithIndexTest, TestGetFromBatchAndDBFastPaths) {
+#ifdef NDEBUG
+  // TEST_SYNC_POINT is compiled out in release builds, so this test can only
+  // verify the selected path when sync points are enabled.
+  return;
+#else
+  ASSERT_OK(OpenDB());
+  ASSERT_OK(db_->Put(write_opts_, "db", "db-value"));
+
+  std::atomic<int> empty_batch{0};
+  std::atomic<int> stack_iter{0};
+  std::atomic<int> multi_empty_batch{0};
+  std::atomic<int> multi_stack_iter{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "GenericRead::EmptyBatch",
+      [&](void*) { empty_batch.fetch_add(1); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "GenericRead::StackIterator",
+      [&](void*) { stack_iter.fetch_add(1); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "GenericRead::MultiEmptyBatch",
+      [&](void*) { multi_empty_batch.fetch_add(1); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "GenericRead::MultiStackIterator",
+      [&](void*) { multi_stack_iter.fetch_add(1); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto cleanup = MakeScopeGuard([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  std::string value;
+  ASSERT_OK(batch_->GetFromBatchAndDB(db_, read_opts_, "db", &value));
+  ASSERT_EQ("db-value", value);
+  ASSERT_EQ(1, empty_batch.load());
+
+  ASSERT_OK(batch_->Put("batch", "batch-value"));
+  ASSERT_OK(batch_->GetFromBatchAndDB(db_, read_opts_, "batch", &value));
+  ASSERT_EQ("batch-value", value);
+  ASSERT_EQ(1, stack_iter.load());
+
+  std::vector<Slice> keys{Slice("db")};
+  std::vector<PinnableSlice> values(1);
+  std::vector<Status> statuses(1);
+
+  WriteBatchWithIndex empty_batch_wb(BytewiseComparator(), 0, false);
+  empty_batch_wb.MultiGetFromBatchAndDB(
+      db_, read_opts_, db_->DefaultColumnFamily(), keys.size(), keys.data(),
+      values.data(), statuses.data(), false);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("db-value", values[0].ToString());
+  ASSERT_EQ(1, multi_empty_batch.load());
+
+  values[0].Reset();
+  statuses[0] = Status::OK();
+  batch_->MultiGetFromBatchAndDB(
+      db_, read_opts_, db_->DefaultColumnFamily(), keys.size(), keys.data(),
+      values.data(), statuses.data(), false);
+  // "db" only exists in the DB, but the batch is non-empty, so the generic
+  // MultiGet path must still use the shared stack iterator.
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("db-value", values[0].ToString());
+  ASSERT_EQ(1, multi_stack_iter.load());
+#endif  // NDEBUG
 }
 
 TEST_P(WriteBatchWithIndexTest, TestGetFromBatchAndDBMerge) {

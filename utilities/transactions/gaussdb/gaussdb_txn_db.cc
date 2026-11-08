@@ -571,6 +571,11 @@ Transaction* GaussdbTxnDB::BeginReadOnlyDerivedTransaction(
   static const WriteOptions const_write_options;
   Transaction* txn =
       new GaussdbTxn(this, const_write_options, txn_options, base_txn);
+#ifndef NDEBUG
+  // This map only backs DestructTransactionInvariantCheck(), which is called
+  // from an assert in ~GaussdbTxn(). In release builds that assert disappears,
+  // so maintaining the map would be pure global-mutex overhead and the entries
+  // would never be erased.
   {
     std::lock_guard<std::mutex> lock(derived_txns_map_mutex_);
     auto res = derived_txns_num_.emplace(std::make_pair(base_txn, 1));
@@ -578,6 +583,7 @@ Transaction* GaussdbTxnDB::BeginReadOnlyDerivedTransaction(
       res.first->second += 1;
     }
   }
+#endif
 
   return txn;
 }

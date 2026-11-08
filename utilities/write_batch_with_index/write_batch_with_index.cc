@@ -568,7 +568,19 @@ Status WriteBatchWithIndex::GetFromBatchAndDBImpl(
                                           &batch_value, &s);
     }
   } else {
-    result = wbwii.GetFromBatch(this, key, &batch_value, &s);
+    if (rep->write_batch.Count() == 0) {
+      result = WBWIIteratorImpl::kNotFound;
+      TEST_SYNC_POINT("GenericRead::EmptyBatch");
+    } else {
+      // Match the IndexPoint path: keep the iterator on the stack instead of
+      // allocating one per point lookup in WriteBatchWithIndexInternal::
+      // GetFromBatch().
+      WBWIIteratorImpl iter(GetColumnFamilyID(column_family), &rep->skip_list,
+                            &rep->write_batch, &rep->comparator);
+      TEST_SYNC_POINT("GenericRead::StackIterator");
+      result = wbwii.GetFromBatch(iter, key, wbwii.GetMergeContext(),
+                                  &batch_value, &s);
+    }
   }
 
   if (result == WBWIIteratorImpl::kFound) {
@@ -664,18 +676,23 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDBImpl(
   autovector<std::pair<WBWIIteratorImpl::Result, MergeContext>,
              MultiGetContext::MAX_BATCH_SIZE>
       merges;
-  // Instantiated only for the index specialization: other CFs retain their
-  // original per-key lookup path and do not construct this local object.
-  using LocalIterator =
-      std::conditional_t<IndexPoint, std::optional<WBWIIteratorImpl>, bool>;
-  LocalIterator local_iter{};
-  if constexpr (IndexPoint) {
-    if (num_keys != 0 && rep->write_batch.Count() != 0) {
-      local_iter.emplace(GetColumnFamilyID(column_family), &rep->skip_list,
-                         &rep->write_batch, &rep->comparator);
+  // Construct the batch iterator on the stack and reuse it for every key.
+  // The generic path used to allocate one WBWIIteratorImpl per key through
+  // WriteBatchWithIndexInternal::GetFromBatch().
+  std::optional<WBWIIteratorImpl> local_iter;
+  if (num_keys != 0 && rep->write_batch.Count() != 0) {
+    local_iter.emplace(GetColumnFamilyID(column_family), &rep->skip_list,
+                       &rep->write_batch, &rep->comparator);
+    if constexpr (IndexPoint) {
       TEST_SYNC_POINT("IndexPointRead::MultiStackIterator");
     } else {
+      TEST_SYNC_POINT("GenericRead::MultiStackIterator");
+    }
+  } else {
+    if constexpr (IndexPoint) {
       TEST_SYNC_POINT("IndexPointRead::MultiEmptyBatch");
+    } else {
+      TEST_SYNC_POINT("GenericRead::MultiEmptyBatch");
     }
   }
   // Since the lifetime of the WriteBatch is the same as that of the transaction
@@ -688,17 +705,17 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDBImpl(
     PinnableSlice* pinnable_val = &values[i];
     pinnable_val->Reset();
     WBWIIteratorImpl::Result result;
-    if constexpr (IndexPoint) {
-      if (local_iter) {
+    if (local_iter) {
+      if constexpr (IndexPoint) {
         result = wbwii.GetFromBatchForIndex(*local_iter, keys[i],
                                             &merge_context, &batch_value, s);
       } else {
-        *s = Status::OK();
-        result = WBWIIteratorImpl::kNotFound;
+        result = wbwii.GetFromBatch(*local_iter, keys[i], &merge_context,
+                                    &batch_value, s);
       }
     } else {
-      result =
-          wbwii.GetFromBatch(this, keys[i], &merge_context, &batch_value, s);
+      *s = Status::OK();
+      result = WBWIIteratorImpl::kNotFound;
     }
 
     if (result == WBWIIteratorImpl::kFound) {
