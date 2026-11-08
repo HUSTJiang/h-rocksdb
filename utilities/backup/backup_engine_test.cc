@@ -3138,6 +3138,9 @@ TEST_F(BackupEngineTest, ProgressCallbackDuringBackup) {
 
 TEST_F(BackupEngineTest, GarbageCollectionBeforeBackup) {
   DestroyDBWithoutCheck(dbname_, options_);
+  // This test depends on the DB's first SST number; keep the open-time scan
+  // that selects the initial file numbering.
+  options_.skip_delete_obsolete_files_on_db_open = false;
   OpenDBAndBackupEngine(true);
 
   ASSERT_OK(backup_chroot_env_->CreateDirIfMissing(backupdir_ + "/shared"));

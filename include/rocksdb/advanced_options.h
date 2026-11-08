@@ -257,16 +257,21 @@ constexpr uint64_t kDefaultCudescSstLocalStorageBudget = uint64_t{10} << 30;
 
 struct AdvancedColumnFamilyOptions {
   // Placement for newly built SSTs of this column family.
-  // false preserves the original (e.g. OBS) backend. Does not move existing
-  // SSTs. Requires enable_sst_tiering or an explicitly routed Env.
+  // true (default) writes new SSTs to the local backend while capacity allows;
+  // false preserves the original (e.g. OBS) backend. Changing this option does
+  // not move existing SSTs; a capacity-triggered drain may. Requires
+  // enable_sst_tiering or an explicitly routed Env.
   // Dynamically changeable through SetOptions.
-  bool sst_local_storage = false;
-  // Admission threshold for this CF, across all its SST paths. Zero is
-  // unlimited; every other value is a literal byte limit, independent of name.
-  // New SSTs go local while actual local bytes are below the threshold, and
-  // otherwise use the original backend. In-flight outputs may exceed it.
-  // Reader-pinned obsolete copies count until physical deletion succeeds.
-  // Mutable through SetOptions; does not migrate existing SSTs.
+  bool sst_local_storage = true;
+  // Admission threshold for this CF, across all its SST paths. Zero (default)
+  // is unlimited; every other value is a literal byte limit, independent of
+  // name. New SSTs go local while active local bytes are below the threshold.
+  // If the threshold is already reached, that output uses the original backend
+  // and a concurrent asynchronous drain migrates the currently local SSTs.
+  // In-flight local outputs may exceed the threshold once. Retired
+  // reader-pinned copies are physical space, not active capacity, so they
+  // cannot keep it exhausted.
+  // Mutable through SetOptions; does not migrate existing SSTs by itself.
   uint64_t sst_local_storage_budget = 0;
   // For the CF named "delta", DBOptions::enable_delta_cf_acceleration
   // selects lifecycle optimizations independently of SST placement and

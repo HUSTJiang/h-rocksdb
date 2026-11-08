@@ -6189,6 +6189,8 @@ TEST_F(DBBasicTest, LastSstFileNotInManifest) {
   // on recovery, the last sst file should be deleted,
   // and new sst files shouldn't reuse its file number.
   Options options = CurrentOptions();
+  // This test relies on open-time cleanup of SSTs absent from the manifest.
+  options.skip_delete_obsolete_files_on_db_open = false;
   DestroyAndReopen(options);
   Close();
 
@@ -6313,6 +6315,9 @@ TEST_F(DBBasicTest, BestEffortsRecoveryTryMultipleManifests) {
 
 TEST_F(DBBasicTest, RecoverWithNoCurrentFile) {
   Options options = CurrentOptions();
+  // Recovery must rewrite CURRENT; the rewrite is driven by the open-time
+  // unreferenced-SST scan, which is skipped by default for faster opens.
+  options.skip_delete_obsolete_files_on_db_open = false;
   options.env = env_;
   DestroyAndReopen(options);
   CreateAndReopenWithCF({"pikachu"}, options);

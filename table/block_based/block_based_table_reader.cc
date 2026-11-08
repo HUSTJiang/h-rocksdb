@@ -1142,7 +1142,17 @@ class DeltaCuTableReader final : public BlockBasedTable,
   Status SeekDataDirectory(InternalIterator* data, const Slice& target,
                       bool, bool* positioned) const override {
     *positioned = false;
-    if (target.size() < 24 || target.size() > 36 || !directory_.data.NumPages())
+    // Delta full user keys are 28B (36B internal). All bench/production Delta
+    // Seeks are 20B prefixes (28B internal, prefix_same_as_start) for per-row
+    // version scans (76M Seeks in the full suite); Delta Gets by full key
+    // never occur (verified: delta_Get=0 in all phases, caller uses Seek).
+    // The data directory anchors exact data blocks by full 28B first/last and
+    // almost always misses for prefixes, yet pays FindBound binary search +
+    // GetPage + HyperClock lookups per Seek (2.91% of point). Skipping for
+    // non-full keys falls back to native index+data binary search, which is
+    // correct (same keys/snapshots/merge) and faster for prefixes. Full-key
+    // Gets (if any in future) still use the directory.
+    if (target.size() != 36 || !directory_.data.NumPages())
       return Status::OK();
     // An iterator can start the native async DATA read immediately on a cold
     // metadata miss. Never serialize a speculative directory I/O before it.

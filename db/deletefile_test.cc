@@ -270,6 +270,7 @@ TEST_F(DeleteFileTest, BackgroundPurgeIteratorTest) {
 
 TEST_F(DeleteFileTest, PurgeDuringOpen) {
   Options options = CurrentOptions();
+  options.skip_delete_obsolete_files_on_db_open = false;
   CheckFileTypeCounts(dbname_, -1, 0, -1);
   auto routed_options = db_->GetOptions();
   Close();

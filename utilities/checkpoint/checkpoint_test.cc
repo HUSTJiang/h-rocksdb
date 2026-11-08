@@ -102,6 +102,11 @@ class CheckpointTest : public testing::Test {
   // Return the current option configuration.
   Options CurrentOptions() {
     Options options;
+    // This fixture uses a plain Env for checkpoint file accounting; keep SST
+    // tiering disabled unless a test explicitly enables it.
+    options.enable_sst_tiering = false;
+    options.sst_local_storage = false;
+    options.sst_local_storage_budget = 0;
     options.env = env_;
     options.create_if_missing = true;
     return options;

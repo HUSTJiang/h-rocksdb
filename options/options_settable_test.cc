@@ -415,7 +415,7 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
       "xlog_db_id=1;xlog_bucket_id=2;"
       "avoid_manifest_update_during_recovery=false;"
       "init_manifest_writer_when_new_db=false;"
-      "skip_delete_obsolete_files_on_db_open=false;"
+      "skip_delete_obsolete_files_on_db_open=true;"
       "enable_sst_tiering=false;"
       "enable_index_cf_acceleration=false;"
       "index_cf_cache_index_and_filter_blocks=false;"

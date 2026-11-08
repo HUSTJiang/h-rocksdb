@@ -344,16 +344,21 @@ class TieredSstTest : public testing::Test {
     ASSERT_OK(DB::Open(options_, "/db", &raw));
     db_.reset(raw);
   }
-  void ColdReloadRoutes() {
+  void ColdReloadRoutes(
+      const std::string& db_dir = "",
+      const std::vector<std::string>& sst_paths = {}) {
     fs_.reset();
     local_ = std::make_shared<TestBackend>(local_->backend());
     remote_ = std::make_shared<TestBackend>(remote_->backend());
     remote_env_ = NewCompositeEnv(remote_);
     options_.env = remote_env_.get();
     options_.sst_local_file_system = local_;
-    fs_ = NewTieredSstFileSystem(remote_, local_);
+    fs_ = NewTieredSstFileSystem(remote_, local_, db_dir, db_dir);
     ASSERT_OK(fs_->CreateDirIfMissing("/db", IOOptions(), nullptr));
     ASSERT_OK(fs_->CreateDirIfMissing("/db/delta", IOOptions(), nullptr));
+    if (!sst_paths.empty()) {
+      ASSERT_OK(fs_->RegisterDbPaths(sst_paths));
+    }
   }
   void CloseBudgetDb() {
     for (auto* handle : budget_handles_) delete handle;
@@ -372,17 +377,20 @@ class TieredSstTest : public testing::Test {
     db_.reset(raw);
     budget_cf_ = budget_handles_[1];
   }
-  void PutFile(const std::string& name, SstFilePlacement placement,
-               const std::string& value) {
+  void PutFileOn(FileSystem* fs, const std::string& name,
+                 SstFilePlacement placement, const std::string& value) {
     FileOptions opts;
     opts.sst_file_placement = placement;
     std::unique_ptr<FSWritableFile> file;
-    ASSERT_OK(fs_->NewWritableFile(name, opts, &file, nullptr));
+    ASSERT_OK(fs->NewWritableFile(name, opts, &file, nullptr));
     ASSERT_OK(file->Append(value, IOOptions(), nullptr));
     ASSERT_OK(file->Sync(IOOptions(), nullptr));
     ASSERT_OK(file->Close(IOOptions(), nullptr));
-    ASSERT_OK(
-        RegisterSstFilePlacement(fs_.get(), name, placement, value.size()));
+    ASSERT_OK(RegisterSstFilePlacement(fs, name, placement, value.size()));
+  }
+  void PutFile(const std::string& name, SstFilePlacement placement,
+               const std::string& value) {
+    PutFileOn(fs_.get(), name, placement, value);
   }
   std::string ReadFile(const std::string& name) {
     std::unique_ptr<FSRandomAccessFile> file;
@@ -444,8 +452,8 @@ TEST_F(TieredSstTest, ExplicitFilesReadWithoutLocationParameterAndReopen) {
   ASSERT_EQ(value, "local-data");
 }
 
-TEST_F(TieredSstTest, DefaultPlacementIsAlwaysOriginalBackend) {
-  ASSERT_FALSE(ColumnFamilyOptions().sst_local_storage);
+TEST_F(TieredSstTest, FileOptionsDefaultPlacementUsesOriginalBackend) {
+  ASSERT_TRUE(ColumnFamilyOptions().sst_local_storage);
   PutFile("/db/delta/000101.sst", SstFilePlacement::kDefault, "default-obs");
   ASSERT_EQ(remote_->writes, 1U);
   ASSERT_EQ(local_->writes, 0U);
@@ -554,8 +562,10 @@ TEST_F(TieredSstTest, ExistingImmutableIdentityCannotBeOverwritten) {
   ASSERT_EQ(local_->writes, 0U);
 }
 
-TEST_F(TieredSstTest, EveryCfDefaultsToOriginalBackendWithAccelerationOnOrOff) {
-  ASSERT_FALSE(ColumnFamilyOptions().sst_local_storage);
+TEST_F(TieredSstTest,
+       EveryCfCanBePinnedToOriginalBackendWithAccelerationOnOrOff) {
+  ASSERT_TRUE(ColumnFamilyOptions().sst_local_storage);
+  options_.sst_local_storage = false;
   for (bool accelerated : {false, true}) {
     options_.enable_delta_cf_acceleration = accelerated;
     options_.enable_index_cf_acceleration = accelerated;
@@ -927,6 +937,51 @@ TEST_F(TieredSstTest, ReaderOpenUsesNoStorageProbesAndNoPayloadWrapper) {
   ASSERT_EQ(local_->list_queries, ll);
   ASSERT_EQ(remote_->list_queries, rl);
   ASSERT_EQ(remote_->reads, 0U);
+}
+
+TEST_F(TieredSstTest, AllLocalDirectoryListingAvoidsRemoteUntilRemoteHistory) {
+  const std::string dir = "/db/delta";
+  const std::string local_f = dir + "/000101.sst";
+  const std::string remote_f = dir + "/000102.sst";
+  // A DB-open wrapper knows the DB/WAL roots and the registered CF paths.
+  fs_ = NewTieredSstFileSystem(remote_, local_, "/db", "/db");
+  ASSERT_OK(fs_->RegisterDbPaths({"/db", "/db/delta"}));
+  PutFile(local_f, SstFilePlacement::kLocal, "local-only");
+
+  std::vector<std::string> names;
+  ASSERT_OK(fs_->GetChildren(dir, IOOptions(), &names, nullptr));
+  const auto remote_lists = remote_->list_queries.load();
+  names.clear();
+  ASSERT_OK(fs_->GetChildren(dir, IOOptions(), &names, nullptr));
+  ASSERT_EQ(remote_->list_queries, remote_lists);
+  ASSERT_NE(std::find(names.begin(), names.end(), "000101.sst"), names.end());
+
+  // The local journal alone proves this cold directory has no remote history.
+  ColdReloadRoutes("/db", {"/db", "/db/delta"});
+  names.clear();
+  ASSERT_OK(fs_->GetChildren(dir, IOOptions(), &names, nullptr));
+  ASSERT_EQ(remote_->list_queries, 0U);
+  ASSERT_NE(std::find(names.begin(), names.end(), "000101.sst"), names.end());
+
+  // Publishing any remote copy permanently marks the directory as mixed, so
+  // the original backend must be listed from then on.
+  PutFile(remote_f, SstFilePlacement::kLocal, "becomes-remote");
+  ASSERT_OK(PushSstFileToRemote(fs_.get(), remote_f));
+  names.clear();
+  ASSERT_OK(fs_->GetChildren(dir, IOOptions(), &names, nullptr));
+  ASSERT_EQ(remote_->list_queries, 1U);
+  ASSERT_NE(std::find(names.begin(), names.end(), "000101.sst"), names.end());
+  ASSERT_NE(std::find(names.begin(), names.end(), "000102.sst"), names.end());
+
+  // A cold filesystem recovers the remote history from the local journal
+  // before deciding whether the directory can take the all-local fast path.
+  ColdReloadRoutes("/db", {"/db", "/db/delta"});
+  names.clear();
+  ASSERT_OK(fs_->GetChildren(dir, IOOptions(), &names, nullptr));
+  ASSERT_EQ(remote_->list_queries, 1U);
+  ASSERT_NE(std::find(names.begin(), names.end(), "000101.sst"), names.end());
+  ASSERT_NE(std::find(names.begin(), names.end(), "000102.sst"), names.end());
+  ASSERT_EQ(ReadFile(remote_f), "becomes-remote");
 }
 
 TEST_F(TieredSstTest, ColdRoutingRecoveryUsesJournalNotOldMemoryState) {
@@ -1682,7 +1737,7 @@ TEST_F(TieredSstTest, OptionsRoundTripAndInvalidConfiguration) {
       ConfigOptions(), parsed, "sst_local_storage_budget=0", &parsed));
   ASSERT_EQ(parsed.sst_local_storage_budget, 0U);
   DBOptions db;
-  ASSERT_FALSE(db.enable_sst_tiering);
+  ASSERT_TRUE(db.enable_sst_tiering);
   ASSERT_OK(GetDBOptionsFromString(ConfigOptions(), db,
                                    "enable_sst_tiering=true", &db));
   ASSERT_TRUE(db.enable_sst_tiering);
@@ -1700,6 +1755,7 @@ TEST_F(TieredSstTest, OptionsRoundTripAndInvalidConfiguration) {
 }
 
 TEST_F(TieredSstTest, LegacyRemoteDatabaseCanAddLocalSsts) {
+  options_.sst_local_storage = false;
   ASSERT_NO_FATAL_FAILURE(Open());
   for (int i = 0; i < 100; ++i) {
     ASSERT_OK(db_->Put(WriteOptions(), "k" + std::to_string(i),
@@ -1778,7 +1834,12 @@ TEST_F(TieredSstTest,
   FileOptions fo;
   fo.sst_file_placement = SstFilePlacement::kLocal;
   fo.sst_local_storage_budget = 100;
+  // i0: local below budget. i1: budget drops to 50 while 64 local bytes
+  // exist, so this output must go remote and one drain must migrate i0.
+  // After the drain resets capacity, i2 with a 100-byte budget is local again.
   for (int i = 0; i < 3; ++i) {
+    if (i == 1) fo.sst_local_storage_budget = 50;
+    if (i == 2) fo.sst_local_storage_budget = 100;
     const auto name = "/db/delta/000" + std::to_string(200 + i) + ".sst";
     std::unique_ptr<FSWritableFile> f;
     ASSERT_OK(fs_->NewWritableFile(name, fo, &f, nullptr));
@@ -1786,19 +1847,28 @@ TEST_F(TieredSstTest,
     ASSERT_OK(f->Close(IOOptions(), nullptr));
     SstFilePlacement where;
     ASSERT_OK(GetSstFilePlacement(fs_.get(), name, &where));
-    ASSERT_EQ(where,
-              i < 2 ? SstFilePlacement::kLocal : SstFilePlacement::kRemote);
+    ASSERT_EQ(where, i == 1 ? SstFilePlacement::kRemote
+                            : SstFilePlacement::kLocal);
     ASSERT_OK(RegisterSstFilePlacement(fs_.get(), name, where, 64));
+    if (i == 1) {
+      SstDrainStatus status;
+      ASSERT_OK(WaitForSstDrain(fs_.get(), "", 5000, &status));
+      ASSERT_FALSE(status.draining);
+      SstFilePlacement migrated;
+      ASSERT_OK(GetSstFilePlacement(fs_.get(), "/db/delta/000200.sst",
+                                    &migrated));
+      ASSERT_EQ(migrated, SstFilePlacement::kRemote);
+    }
   }
   LocalSstSpace space;
   ASSERT_OK(GetLocalSstSpace(fs_.get(), "", &space));
-  EXPECT_EQ(space.bytes, 128U);
+  EXPECT_EQ(space.bytes, 64U);
   EXPECT_EQ(space.unknown_size_files, 0U);
   EXPECT_EQ(local_->writes, 2U);
-  EXPECT_EQ(remote_->writes, 1U);
+  EXPECT_EQ(remote_->writes, 2U);
 }
 
-TEST_F(TieredSstTest, BudgetIncludesRetiredCopiesAndReusesFreedCapacity) {
+TEST_F(TieredSstTest, CapacityUsesActiveCopiesAndResetsAfterMigration) {
   PutFile("/db/delta/000220.sst", SstFilePlacement::kLocal,
           std::string(64, 'x'));
   ASSERT_OK(RegisterSstFilePlacement(fs_.get(), "/db/delta/000220.sst",
@@ -1809,6 +1879,10 @@ TEST_F(TieredSstTest, BudgetIncludesRetiredCopiesAndReusesFreedCapacity) {
   SstTransferResult moved;
   ASSERT_OK(PushSstFileToRemote(fs_.get(), "/db/delta/000220.sst", &moved));
   ASSERT_TRUE(moved.local_copy_retained);
+  SstDrainStatus status;
+  ASSERT_OK(GetSstDrainStatus(fs_.get(), "delta", &status));
+  ASSERT_EQ(status.active_bytes, 0U);
+  ASSERT_EQ(status.local_bytes, 64U);
   auto create = [&](const std::string& name, SstFilePlacement expected) {
     FileOptions fo;
     fo.sst_file_placement = SstFilePlacement::kLocal;
@@ -1823,16 +1897,31 @@ TEST_F(TieredSstTest, BudgetIncludesRetiredCopiesAndReusesFreedCapacity) {
     ASSERT_EQ(where, expected);
     ASSERT_OK(RegisterSstFilePlacement(fs_.get(), name, where, 64, "delta"));
   };
+  // A pinned retired copy is physical space, not active capacity. This output
+  // is local and fills the active budget exactly.
   ASSERT_NO_FATAL_FAILURE(
-      create("/db/delta/000221.sst", SstFilePlacement::kRemote));
+      create("/db/delta/000221.sst", SstFilePlacement::kLocal));
+  ASSERT_OK(GetSstDrainStatus(fs_.get(), "delta", &status));
+  ASSERT_EQ(status.active_bytes, 64U);
+  // The next pre-write check sees the budget reached: this output is remote
+  // and one drain migrates the active local copy.
+  ASSERT_NO_FATAL_FAILURE(
+      create("/db/delta/000222.sst", SstFilePlacement::kRemote));
+  ASSERT_OK(WaitForSstDrain(fs_.get(), "delta", 10000, &status));
+  ASSERT_FALSE(status.draining);
+  ASSERT_FALSE(status.remote_only);
+  ASSERT_EQ(status.active_bytes, 0U);
   LocalSstSpace space;
   ASSERT_OK(GetLocalSstSpace(fs_.get(), "/db/delta", &space));
   ASSERT_EQ(space.bytes, 64U);
   old.reset();
   ASSERT_OK(RetrySstTransferCleanup(fs_.get(), "/db/delta/000220.sst", &moved));
   ASSERT_FALSE(moved.local_copy_retained);
+  ASSERT_OK(GetSstDrainStatus(fs_.get(), "delta", &status));
+  ASSERT_EQ(status.active_bytes, 0U);
+  ASSERT_EQ(status.local_bytes, 0U);
   ASSERT_NO_FATAL_FAILURE(
-      create("/db/delta/000222.sst", SstFilePlacement::kLocal));
+      create("/db/delta/000223.sst", SstFilePlacement::kLocal));
 }
 
 TEST_F(TieredSstTest,
@@ -1875,6 +1964,9 @@ TEST_F(TieredSstTest, ColdOpenAccountsManifestLocalBytesBeforeAnyNewOutput) {
   ASSERT_OK(
       db_->Put(WriteOptions(), budget_cf_, "first", std::string(8192, 'a')));
   ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
+  SstDrainStatus drained;
+  ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), "", 10000, &drained));
+  ASSERT_FALSE(drained.draining);
   CloseBudgetDb();
   auto local = std::make_shared<TestBackend>(local_->backend());
   auto remote = std::make_shared<TestBackend>(remote_->backend());
@@ -1889,11 +1981,15 @@ TEST_F(TieredSstTest, ColdOpenAccountsManifestLocalBytesBeforeAnyNewOutput) {
   ASSERT_OK(GetLocalSstSpace(db_->GetFileSystem(), "", &space));
   ASSERT_GT(space.bytes, 8192U);
   ASSERT_EQ(space.unknown_size_files, 0U);
+  // The recovered active local bytes already reach the budget, so this new
+  // output is remote and its admission drains the recovered local SST.
   ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "second",
                      "remote after cold recovery"));
   ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
   ASSERT_EQ(local_->writes, 0U);
-  ASSERT_EQ(remote_->writes, 1U);
+  ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), "", 10000, &drained));
+  ASSERT_FALSE(drained.draining);
+  ASSERT_EQ(remote_->writes, 2U);
 }
 
 TEST_F(TieredSstTest, CompactionFallbackAndReclaimedInputRestoreLocalCapacity) {
@@ -1902,15 +1998,37 @@ TEST_F(TieredSstTest, CompactionFallbackAndReclaimedInputRestoreLocalCapacity) {
   ASSERT_NO_FATAL_FAILURE(OpenBudgetDb());
   ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "a", std::string(8192, 'a')));
   ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
+  SstDrainStatus drained;
+  ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), "", 10000, &drained));
+  ASSERT_FALSE(drained.draining);
+  // Capacity was reached by the first local output, so the second flush goes
+  // remote and drains the first one.
   ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "b", std::string(8192, 'b')));
   ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
+  ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), "", 10000, &drained));
+  ASSERT_FALSE(drained.draining);
+  ASSERT_FALSE(drained.remote_only);
+  ASSERT_EQ(drained.active_bytes, 0U);
   CompactRangeOptions compact;
   compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
   ASSERT_OK(db_->CompactRange(compact, budget_cf_, nullptr, nullptr));
   ASSERT_OK(static_cast<DBImpl*>(db_.get())->TEST_WaitForBackgroundWork());
+  ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), "", 10000, &drained));
+  // Capacity was reset by the previous drain, so compaction output is local.
+  ASSERT_FALSE(drained.draining);
+  ASSERT_GT(drained.active_bytes, 0U);
+  // A new flush sees the compacted output occupying local capacity: it goes
+  // remote, starts a drain, and the next flush can use local storage again.
+  ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "c", std::string(8192, 'c')));
+  ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
+  ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), "", 10000, &drained));
+  ASSERT_FALSE(drained.draining);
+  ASSERT_FALSE(drained.remote_only);
+  ASSERT_EQ(drained.active_bytes, 0U);
+  ASSERT_EQ(drained.failed_transfers, 0U);
   LocalSstSpace space;
   ASSERT_OK(GetLocalSstSpace(db_->GetFileSystem(), "", &space));
-  ASSERT_EQ(space.bytes, 0U);
+  ASSERT_EQ(space.unknown_size_files, 0U);
   for (const auto& file : Files()) {
     SstFilePlacement where;
     ASSERT_OK(GetSstFilePlacement(db_->GetFileSystem(),
@@ -1918,23 +2036,33 @@ TEST_F(TieredSstTest, CompactionFallbackAndReclaimedInputRestoreLocalCapacity) {
     ASSERT_EQ(where, SstFilePlacement::kRemote);
   }
   const auto local_before = local_->writes.load();
-  ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "c", std::string(8192, 'c')));
+  ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "d", std::string(8192, 'd')));
   ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
   ASSERT_EQ(local_->writes, local_before + 1);
 }
 
 TEST_F(TieredSstTest,
-       NativeBudgetFallbackPersistsActualRouteAndCanReturnLocal) {
+       NativeBudgetTriggersMigrationAndCanReturnLocal) {
   options_.sst_local_storage = true;
   options_.sst_local_storage_budget = 1;
   ASSERT_NO_FATAL_FAILURE(OpenBudgetDb());
   ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "a", std::string(8192, 'a')));
   ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
+  SstDrainStatus drained;
+  ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), "", 10000, &drained));
+  ASSERT_FALSE(drained.draining);
   ASSERT_EQ(local_->writes, 1U);
   ASSERT_EQ(remote_->writes, 0U);
+  // The pre-write check sees the budget reached: this output goes remote and
+  // starts the asynchronous migration of the existing local SST.
   ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "c", std::string(8192, 'c')));
   ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
-  ASSERT_EQ(remote_->writes, 1U);
+  ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), "", 10000, &drained));
+  ASSERT_FALSE(drained.draining);
+  ASSERT_FALSE(drained.remote_only);
+  ASSERT_EQ(drained.active_bytes, 0U);
+  ASSERT_EQ(local_->writes, 1U);
+  ASSERT_EQ(remote_->writes, 2U);
   ASSERT_OK(
       db_->SetOptions(budget_cf_, {{"sst_local_storage_budget", "1048576"}}));
   ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "b", std::string(8192, 'b')));
@@ -2052,10 +2180,15 @@ TEST_F(TieredSstTest, PerCfBudgetsAreIndependentOfNames) {
       key[27] = 1;
       ASSERT_OK(db_->Put(WriteOptions(), handle, key, "payload"));
       ASSERT_OK(db_->Flush(FlushOptions(), handle));
+      // Phase 0 and 2 start below the budget and write local. Phase 1 sees
+      // the previous local SST, writes this output remote, and drains the old
+      // one. Phase 3 has no budget limit and writes local again.
       ASSERT_EQ(local_->writes.load() - local_before,
-                phase == 0 || phase == 3 ? 1U : 0U);
+                phase == 1 ? 0U : 1U);
+      SstDrainStatus drained;
+      ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), "", 10000, &drained));
       ASSERT_EQ(remote_->writes.load() - remote_before,
-                phase == 0 || phase == 3 ? 0U : 1U);
+                phase == 1 ? 2U : 0U);
       std::string value;
       key[19] = 1;
       ASSERT_OK(db_->Get(ReadOptions(), handle, key, &value));
@@ -2077,26 +2210,31 @@ TEST_F(TieredSstTest, PerCfBudgetsAreIndependentOfNames) {
   }
 }
 
-TEST_F(TieredSstTest, RoutingIsDisabledByDefault) {
-  options_.enable_sst_tiering = DBOptions().enable_sst_tiering;
-  ASSERT_FALSE(options_.enable_sst_tiering);
+TEST_F(TieredSstTest, RoutingDefaultsToEnabledAndUnlimited) {
+  ASSERT_TRUE(DBOptions().enable_sst_tiering);
+  ASSERT_TRUE(ColumnFamilyOptions().sst_local_storage);
+  ASSERT_EQ(ColumnFamilyOptions().sst_local_storage_budget, 0U);
   ASSERT_NO_FATAL_FAILURE(Open());
-  ASSERT_EQ(db_->GetEnv(), remote_env_.get());
-  ASSERT_TRUE(
-      db_->SetOptions({{"sst_local_storage", "true"}}).IsInvalidArgument());
+  ASSERT_OK(db_->Put(WriteOptions(), "key", "value"));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_EQ(local_->writes, 1U);
+  ASSERT_EQ(remote_->writes, 0U);
+}
+
+TEST_F(TieredSstTest, LocalStorageFallsBackWhenTieringExplicitlyDisabled) {
+  options_.enable_sst_tiering = false;
+  options_.sst_local_storage = true;
+  ASSERT_NO_FATAL_FAILURE(Open());
   ASSERT_FALSE(db_->GetOptions().sst_local_storage);
   ASSERT_OK(db_->Put(WriteOptions(), "key", "value"));
   ASSERT_OK(db_->Flush(FlushOptions()));
   ASSERT_EQ(local_->writes, 0U);
   ASSERT_EQ(remote_->writes, 1U);
-  ColumnFamilyOptions cf(options_);
-  cf.sst_local_storage = true;
-  ColumnFamilyHandle* handle = nullptr;
-  ASSERT_TRUE(
-      db_->CreateColumnFamily(cf, "local", &handle).IsInvalidArgument());
-  ASSERT_EQ(handle, nullptr);
-  db_.reset();
-  options_.sst_local_storage = true;
+}
+
+TEST_F(TieredSstTest, LocalBudgetRequiresRoutingFilesystem) {
+  options_.enable_sst_tiering = false;
+  options_.sst_local_storage_budget = 1U << 20;
   DB* raw = nullptr;
   ASSERT_TRUE(DB::Open(options_, "/db", &raw).IsInvalidArgument());
   ASSERT_EQ(raw, nullptr);
@@ -2136,7 +2274,7 @@ TEST_F(TieredSstTest, DeltaLifecycleProfileIsOptInAndKeepsCheckpointContract) {
   ASSERT_GE(effective.max_write_buffer_number, 3);
   ASSERT_GE(effective.min_write_buffer_number_to_merge, 2);
   ASSERT_EQ(effective.experimental_mempurge_threshold, 0.5);
-  ASSERT_FALSE(db_->GetOptions().sst_local_storage);
+  ASSERT_TRUE(db_->GetOptions().sst_local_storage);
   const std::string key(28, '\0');
   ASSERT_OK(db_->Put(WriteOptions(), handle, key, "payload"));
   ASSERT_OK(db_->Flush(FlushOptions(), handle));
@@ -6527,6 +6665,29 @@ void DeltaLifecycleTest::ExerciseConcurrentCopyMergeCheckpoint(bool binary) {
   ASSERT_EQ(errors, 0U);
   ASSERT_EQ(consumed, writers * batches);
   ASSERT_GT(overlaps, 0U);
+  // Flush timing may coalesce the whole concurrent workload into a single
+  // delta SST, in which case no later output ever observes the exhausted
+  // budget. Two explicit batches make the capacity fallback deterministic:
+  // after the first output occupies the 32KB budget the second one must be
+  // routed to the original backend (directly or through the drain).
+  const unsigned fallback_cu = writers * batches + 1;
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    auto tx = begin();
+    ASSERT_NE(tx, nullptr);
+    for (unsigned row = 0; row < rows; ++row)
+      ASSERT_OK(tx->PutUnlock(handles_[2], key(fallback_cu + pass, row),
+                              std::string(512, 'f')));
+    ASSERT_TRUE(commit(tx.get()));
+    ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  }
+  {
+    auto cleanup = begin();
+    ASSERT_NE(cleanup, nullptr);
+    for (unsigned pass = 0; pass < 2; ++pass)
+      for (unsigned row = 0; row < rows; ++row)
+        ASSERT_OK(cleanup->Delete(handles_[2], key(fallback_cu + pass, row)));
+    ASSERT_TRUE(commit(cleanup.get()));
+  }
   next_xid_ = xid.load() + 1;
   next_csn_ = csn.load() + 1;
   // Release the simulated long PG retention boundary. No further data input

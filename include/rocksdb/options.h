@@ -1486,14 +1486,16 @@ struct DBOptions {
   // file system. The obsolete files will be deleted by an async periodic task
   // instead of by db open thread.
   //
-  // Default: false
-  bool skip_delete_obsolete_files_on_db_open = false;
+  // Default: true
+  bool skip_delete_obsolete_files_on_db_open = true;
   bool skip_delete_obsolete_files_on_db_close = false;  // not used right now
 
   // Enable local/remote SST routing without replacing the caller's Env.
   // Keep enabled when reopening a database containing local SSTs, even
   // after sst_local_storage is disabled for subsequent outputs.
-  bool enable_sst_tiering = false;
+  //
+  // Default: true
+  bool enable_sst_tiering = true;
   // nullptr selects FileSystem::Default(), or the same in-memory filesystem
   // for an in-memory/remapped namespace. An explicit backend takes precedence.
   std::shared_ptr<FileSystem> sst_local_file_system;

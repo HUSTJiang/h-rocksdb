@@ -6518,6 +6518,9 @@ TEST_P(RenameCurrentTest, Open) {
   Destroy(last_options_);
   Options options = GetDefaultOptions();
   options.create_if_missing = true;
+  // Reopening after a CURRENT rename failure needs the open-time file scan to
+  // choose a fresh manifest number.
+  options.skip_delete_obsolete_files_on_db_open = false;
   SetupSyncPoints();
   SyncPoint::GetInstance()->EnableProcessing();
   Status s = TryReopen(options);
@@ -6532,6 +6535,9 @@ TEST_P(RenameCurrentTest, Flush) {
   Options options = GetDefaultOptions();
   options.max_manifest_file_size = 1;
   options.create_if_missing = true;
+  // Reopening after a CURRENT rename failure needs the open-time file scan to
+  // choose a fresh manifest number.
+  options.skip_delete_obsolete_files_on_db_open = false;
   Reopen(options);
   ASSERT_OK(Put("key", "value"));
   SetupSyncPoints();
@@ -6551,6 +6557,9 @@ TEST_P(RenameCurrentTest, Compaction) {
   Options options = GetDefaultOptions();
   options.max_manifest_file_size = 1;
   options.create_if_missing = true;
+  // Reopening after a CURRENT rename failure needs the open-time file scan to
+  // choose a fresh manifest number.
+  options.skip_delete_obsolete_files_on_db_open = false;
   Reopen(options);
   ASSERT_OK(Put("a", "a_value"));
   ASSERT_OK(Put("c", "c_value"));
@@ -7621,6 +7630,9 @@ TEST_F(DBTest2, BestEffortsRecoveryWithSstUniqueIdVerification) {
   const int num_l0 = num_l0_compaction_trigger - 1;
   Options options = CurrentOptions();
   options.level0_file_num_compaction_trigger = num_l0_compaction_trigger;
+  // Best-efforts recovery relies on open-time cleanup of files that are not
+  // referenced by the recovered manifest.
+  options.skip_delete_obsolete_files_on_db_open = false;
 
   for (int k = 0; k < num_l0; ++k) {
     // Allow mismatch for now

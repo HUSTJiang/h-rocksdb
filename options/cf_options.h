@@ -246,7 +246,7 @@ struct MutableCFOptions {
 
   void Dump(Logger* log) const;
 
-  bool sst_local_storage = false;
+  bool sst_local_storage = true;
   uint64_t sst_local_storage_budget = 0;
 
   // Memtable related options

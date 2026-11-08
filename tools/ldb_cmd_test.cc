@@ -1073,6 +1073,10 @@ TEST_F(LdbCmdTest, FileTemperatureUpdateManifest) {
   opts.level0_file_num_compaction_trigger = 10;
   opts.create_if_missing = true;
   opts.env = env.get();
+  // This test instruments every SST open through FileTemperatureTestFS. SST
+  // tiering would route local outputs around that filesystem.
+  opts.enable_sst_tiering = false;
+  opts.sst_local_storage = false;
 
   DB* db = nullptr;
   std::string dbname = test::PerThreadDBPath(env.get(), "ldb_cmd_test");

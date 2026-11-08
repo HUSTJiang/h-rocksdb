@@ -62,7 +62,10 @@ class ColumnFamilyTestBase : public testing::Test {
     dbname_ = test::PerThreadDBPath("column_family_test");
     db_options_.create_if_missing = true;
     db_options_.fail_if_options_file_error = true;
+    db_options_.enable_sst_tiering = false;
     db_options_.env = env_;
+    column_family_options_.sst_local_storage = false;
+    column_family_options_.sst_local_storage_budget = 0;
     EXPECT_OK(DestroyDB(dbname_, Options(db_options_, column_family_options_)));
   }
 

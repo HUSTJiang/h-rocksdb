@@ -898,6 +898,8 @@ TEST_F(DBSecondaryTest, OpenWithSubsetOfColumnFamilies) {
 TEST_F(DBSecondaryTest, SwitchToNewManifestDuringOpen) {
   Options options;
   options.env = env_;
+  // Manifest switching is detected by the open-time obsolete-file scan.
+  options.skip_delete_obsolete_files_on_db_open = false;
   Reopen(options);
   Close();
 
@@ -915,6 +917,7 @@ TEST_F(DBSecondaryTest, SwitchToNewManifestDuringOpen) {
     Options options1;
     options1.env = env_;
     options1.max_open_files = -1;
+    options1.skip_delete_obsolete_files_on_db_open = false;
     Status s = TryOpenSecondary(options1);
     ASSERT_TRUE(s.IsTryAgain());
 
@@ -1035,12 +1038,15 @@ TEST_F(DBSecondaryTest, MissingTableFile) {
 TEST_F(DBSecondaryTest, PrimaryDropColumnFamily) {
   Options options;
   options.env = env_;
+  // Dropped-CF SSTs are reclaimed through the open-time obsolete-file scan.
+  options.skip_delete_obsolete_files_on_db_open = false;
   const std::string kCfName1 = "pikachu";
   CreateAndReopenWithCF({kCfName1}, options);
 
   Options options1;
   options1.env = env_;
   options1.max_open_files = -1;
+  options1.skip_delete_obsolete_files_on_db_open = false;
   OpenSecondaryWithColumnFamilies({kCfName1}, options1);
   ASSERT_EQ(2, handles_secondary_.size());
 

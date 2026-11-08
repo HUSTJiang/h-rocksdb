@@ -23,6 +23,7 @@
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/gaussdb/all_versions_iterator.h"
 #include "rocksdb/slice_transform.h"
+#include "rocksdb/statistics.h"
 #include "rocksdb/table.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "rocksdb/write_batch.h"
@@ -88,10 +89,14 @@ struct Config {
   unsigned seconds = 30, warmup = 100, sample = 64;
   uint64_t reads = 0, seed = 20261107, cache_bytes = UINT64_C(6) << 30;
   bool memtable_tail = false;
+  bool verify = true, phase = false, stats = false;
+  bool reference_values = false;
   unsigned batch_rows = 256, order_batch = 4, wal = 1, sync = 0;
   unsigned merge_every_rows = 60000, merge_tail = 1;
   std::string Manifest() const {
-    return "read-chain-v2:" + std::to_string(warehouses) + ":" +
+    // Uniform keeps the frozen v2 identity so existing fixtures stay usable.
+    // Only the reference value profile changes stored bytes and gets v3.
+    std::string base = "read-chain-v2:" + std::to_string(warehouses) + ":" +
            std::to_string(districts) + ":" + std::to_string(customers) + ":" +
            std::to_string(items) + ":" + std::to_string(orders) + ":" +
            std::to_string(lines) + ":" + std::to_string(cu_rows) + ":" +
@@ -99,6 +104,8 @@ struct Config {
            std::to_string(consume_percent) + ":" + std::to_string(seed) + ":" +
            std::to_string(delta_value_bytes) + ":" +
            std::to_string(cudesc_value_bytes);
+    if (reference_values) base = "read-chain-v3:" + base.substr(13) + ":reference-values";
+    return base;
   }
 };
 void Help() {
@@ -120,6 +127,8 @@ void Help() {
          "  --orders=1000 --lines=10 --cu_rows=60000\n"
          "  --delta_percent=25 --events=3 --consume_percent=50\n"
          "  --delta_value_bytes=128 --cudesc_value_bytes=256\n"
+         "  --value_profile=uniform|reference (reference: per-table widths)\n"
+         "  --verify=1 --phase=0 --stats=0 (phase/stats are diagnostics)\n"
          "  --memtable_tail=0 (1: prepare_read only; leave final event in "
          "memory)\n"
          "All CFs share one HyperClock cache. prepare refuses an existing "
@@ -148,6 +157,20 @@ Config Parse(int argc, char** argv) {
     }
     if (name == "benchmarks") {
       c.benchmarks = v;
+      continue;
+    }
+    if (name == "value_profile") {
+      Require(v == "uniform" || v == "reference",
+              "value_profile must be uniform or reference");
+      c.reference_values = v == "reference";
+      continue;
+    }
+    if (name == "verify" || name == "phase" || name == "stats") {
+      Require(v == "0" || v == "1", "expected 0 or 1: " + arg);
+      bool enabled = v == "1";
+      if (name == "verify") c.verify = enabled;
+      if (name == "phase") c.phase = enabled;
+      if (name == "stats") c.stats = enabled;
       continue;
     }
     if (name == "lines") lines_explicit = true;
@@ -251,6 +274,7 @@ struct Counters {
   uint64_t queries = 0, rows = 0, index_get = 0, index_seek = 0, index_next = 0;
   uint64_t delta_seek = 0, delta_next = 0, delta_entries = 0, cudesc_get = 0;
   uint64_t bytes = 0, checksum = 0;
+  uint64_t index_get_ns = 0, delta_ns = 0, cudesc_ns = 0, scan_ns = 0;
   std::array<uint64_t, 16> classes{};
   void Merge(const Counters& b) {
 #define SUM(f) f += b.f
@@ -264,11 +288,20 @@ struct Counters {
     SUM(delta_entries);
     SUM(cudesc_get);
     SUM(bytes);
+    SUM(index_get_ns);
+    SUM(delta_ns);
+    SUM(cudesc_ns);
+    SUM(scan_ns);
     checksum ^= b.checksum;
 #undef SUM
     for (unsigned i = 0; i < classes.size(); ++i) classes[i] += b.classes[i];
   }
 };
+uint64_t ElapsedNs(Clock::time_point begin) {
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      Clock::now() - begin)
+                      .count());
+}
 class Fixture {
  public:
   explicit Fixture(Config config) : c(std::move(config)) {
@@ -290,6 +323,10 @@ class Fixture {
     options.create_missing_column_families = prepare;
     options.enable_delta_cf_acceleration = true;
     options.delta_cf_use_cu_memtable = true;
+    if (c.stats) {
+      stats_ = CreateDBStatistics();
+      options.statistics = stats_;
+    }
     auto cache =
         HyperClockCacheOptions(c.cache_bytes, 4096, 8).MakeSharedCache();
     std::vector<ColumnFamilyDescriptor> desc;
@@ -367,6 +404,18 @@ class Fixture {
     auto key = DeltaPrefix(t, row);
     Big(&key, event);
     return key;
+  }
+  // Uniform values keep the original frozen workload. The reference profile
+  // uses per-table widths derived from the reference schemas: inserts carry a
+  // full row image, updates only the changed column group, and delete events
+  // are small markers. It is a width model, not a byte-level KVPack encoding.
+  unsigned DeltaValueSize(Table t, char type) const {
+    static const unsigned kInsert[] = {128, 192, 768, 128, 384,
+                                       96,  48,  128, 96};
+    static const unsigned kUpdate[] = {40, 48, 64, 40, 48, 40, 32, 40, 40};
+    if (!c.reference_values) return c.delta_value_bytes;
+    unsigned bytes = type == 'I' ? kInsert[t] : kUpdate[t];
+    return std::max(24U, bytes);
   }
   std::string DescKey(Table t, uint64_t cu, unsigned col) const {
     auto key = Meta(t);
@@ -455,7 +504,7 @@ class Fixture {
           Big(&value, row);
           Big(&value, Aux(t, row));
           Big(&value, event);
-          value.resize(c.delta_value_bytes, char(event));
+          value.resize(DeltaValueSize(t, 'I'), char(event));
           put(DeltaCF, DeltaKey(t, row, event), value);
         }
       }
@@ -474,12 +523,14 @@ class Fixture {
             "fixture options do not match stored manifest");
     std::cout << "fixture=" << manifest
               << " threads=8 cache=HyperClock shared_bytes=" << c.cache_bytes
-              << " snapshot=per_query compactions=disabled\n";
+              << " snapshot=per_query compactions="
+              << (c.mode == "read" ? "disabled" : "enabled") << "\n";
     for (unsigned i = 1; i < 4; ++i) {
       std::cout << "cf=" << kNames[i];
       for (const auto* property :
            {"rocksdb.cur-size-all-mem-tables", "rocksdb.live-sst-files-size",
-            "rocksdb.num-files-at-level0"}) {
+            "rocksdb.num-files-at-level0", "rocksdb.estimate-num-keys",
+            "rocksdb.total-sst-files-size"}) {
         std::string v;
         if (db->GetProperty(handles[i], property, &v))
           std::cout << " " << property << "=" << v;
@@ -487,9 +538,41 @@ class Fixture {
       std::cout << '\n';
     }
   }
+  void PrintStats(const std::string& label) {
+    if (!stats_) return;
+    std::cout << "stats=" << label;
+    for (const auto& ticker :
+         std::initializer_list<std::pair<Tickers, const char*>>{
+             {BLOCK_CACHE_HIT, "cache_hit"},
+             {BLOCK_CACHE_MISS, "cache_miss"},
+             {BLOOM_FILTER_USEFUL, "bloom_useful"},
+             {MEMTABLE_HIT, "memtable_hit"},
+             {MEMTABLE_MISS, "memtable_miss"},
+             {NUMBER_KEYS_READ, "keys_read"},
+             {NUMBER_KEYS_WRITTEN, "keys_written"},
+             {COMPACT_READ_BYTES, "compact_read_bytes"},
+             {COMPACT_WRITE_BYTES, "compact_write_bytes"},
+             {FLUSH_WRITE_BYTES, "flush_write_bytes"},
+             {STALL_MICROS, "stall_us"}}) {
+      std::cout << " " << ticker.second << "="
+                << stats_->getTickerCount(ticker.first);
+    }
+    for (const auto& histogram :
+         std::initializer_list<std::pair<Histograms, const char*>>{
+             {DB_GET, "get"}, {DB_SEEK, "seek"},
+             {COMPACTION_TIME, "compact"}, {FLUSH_TIME, "flush"}}) {
+      HistogramData data;
+      stats_->histogramData(histogram.first, &data);
+      std::cout << " " << histogram.second << "_us:count=" << data.count
+                << ",p50=" << data.median << ",p95=" << data.percentile95
+                << ",p99=" << data.percentile99 << ",max=" << data.max;
+    }
+    std::cout << std::endl;
+  }
   Config c;
   std::array<uint64_t, TableCount> counts;
   test::NativeKVPackComparator comparator;
+  std::shared_ptr<Statistics> stats_;
   std::atomic<uint64_t> next_xid{3}, next_csn{100}, oldest_xid{3};
   std::mutex xid_mutex;
   std::array<uint64_t, kThreads> active_xids;
@@ -527,7 +610,7 @@ class Reader {
   Reader(Fixture& fixture, unsigned id, bool check_history = true)
       : f(fixture),
         rng(Mix(f.c.seed + id + 1)),
-        check_history_(check_history) {}
+        check_history_(fixture.c.verify && check_history) {}
   uint64_t Random(uint64_t n) {
     rng += UINT64_C(0x9e3779b97f4a7c15);
     return Mix(rng) % n;
@@ -565,6 +648,7 @@ class Reader {
         std::unique_ptr<Iterator>(f.db->NewIterator(delta, f.handles[DeltaCF]));
     ++stats.delta_seek;
     uint64_t aux = f.Aux(t, row), entries = 0, last = 0;
+    auto delta_begin = f.c.phase ? Clock::now() : Clock::time_point{};
     for (it->Seek(prefix); it->Valid() && it->key().starts_with(prefix);
          it->Next()) {
       ++stats.delta_next;
@@ -580,6 +664,7 @@ class Reader {
       stats.checksum += Mix(event ^ aux);
     }
     Check(it->status());
+    if (f.c.phase) stats.delta_ns += ElapsedNs(delta_begin);
     if (check_history_) {
       uint64_t expected =
           f.HasDelta(t, row) ? f.c.events - unsigned(f.Consumed(t, row)) : 0;
@@ -591,6 +676,7 @@ class Reader {
       return s.table == t && s.cu == f.Cu(row);
     });
     unsigned first = found == seen.end() ? 0 : found->columns + 1;
+    auto cudesc_begin = f.c.phase ? Clock::now() : Clock::time_point{};
     for (unsigned col = first; col <= columns; ++col) {
       std::string v;
       ++stats.cudesc_get;
@@ -600,6 +686,7 @@ class Reader {
       stats.bytes += v.size();
       stats.checksum += Decode(v) + col;
     }
+    if (f.c.phase) stats.cudesc_ns += ElapsedNs(cudesc_begin);
     if (found == seen.end())
       seen.push_back({t, f.Cu(row), columns});
     else
@@ -610,7 +697,9 @@ class Reader {
   uint64_t Get(Table t, uint64_t row, unsigned columns, const ReadOptions& ro) {
     std::string value;
     ++stats.index_get;
+    auto begin = f.c.phase ? Clock::now() : Clock::time_point{};
     Check(f.db->Get(ro, f.handles[IndexCF], Key(t, f.Fields(t, row)), &value));
+    if (f.c.phase) stats.index_get_ns += ElapsedNs(begin);
     stats.bytes += value.size();
     Require(Decode(value) == row, "Index TID mismatch");
     return Row(t, row, columns, ro);
@@ -626,6 +715,7 @@ class Reader {
     auto it = std::unique_ptr<Iterator>(
         f.db->NewIterator(options, f.handles[IndexCF]));
     ++stats.index_seek;
+    auto begin = f.c.phase ? Clock::now() : Clock::time_point{};
     for (it->Seek(start); it->Valid() && it->key().starts_with(prefix);
          it->Next()) {
       ++stats.index_next;
@@ -634,6 +724,7 @@ class Reader {
       callback(Decode(value));
     }
     Check(it->status());
+    if (f.c.phase) stats.scan_ns += ElapsedNs(begin);
   }
   void Point(unsigned q, const ReadOptions& ro) {
     static const Table tables[] = {Warehouse, District,  Customer, Item,
@@ -803,12 +894,28 @@ void Run(Fixture& f, const std::string& name, unsigned profile) {
                 << (i == 15 ? "stock_level" : "q" + std::to_string(i + 1))
                 << "=" << total.classes[i];
   std::cout << std::endl;
+  if (f.c.phase) {
+    std::printf(
+        "  phase: index_Get=%.6f delta_read=%.6f cudesc_Get=%.6f "
+        "index_scan=%.6f (seconds, summed over 8 workers)\n",
+        total.index_get_ns / 1e9, total.delta_ns / 1e9,
+        total.cudesc_ns / 1e9, total.scan_ns / 1e9);
+  }
+  f.PrintStats(name);
 }
 // These profiles measure native DB operations, not the SQL transaction manager.
 struct WriteCounters {
   uint64_t units = 0, inserted = 0, updated = 0, deleted = 0;
   uint64_t writes = 0, bytes = 0, begins = 0, commits = 0, unique_seeks = 0;
   uint64_t merges = 0, merged_rows = 0, merge_ns = 0, base_rows = 0;
+  // Diagnostic phase attribution. Zero unless --phase=1. The read side is
+  // carried by Counters; these cover native write/commit sections.
+  uint64_t write_ns = 0, unique_ns = 0, index_put_ns = 0, txn_ns = 0;
+  uint64_t merge_scan_ns = 0, cudesc_put_ns = 0, delta_delete_ns = 0;
+  uint64_t mixed_line_ns = 0, mixed_stock_ns = 0, mixed_order_ns = 0;
+  uint64_t mixed_scalar_ns = 0, mixed_history_ns = 0;
+  uint64_t del_line_ns = 0, del_stock_ns = 0, del_order_ns = 0;
+  uint64_t del_scalar_ns = 0, del_history_ns = 0;
   std::array<uint64_t, 4> puts{}, deletes{};
   void Merge(const WriteCounters& s) {
     units += s.units;
@@ -824,6 +931,23 @@ struct WriteCounters {
     commits += s.commits;
     unique_seeks += s.unique_seeks;
     bytes += s.bytes;
+    write_ns += s.write_ns;
+    unique_ns += s.unique_ns;
+    index_put_ns += s.index_put_ns;
+    txn_ns += s.txn_ns;
+    merge_scan_ns += s.merge_scan_ns;
+    cudesc_put_ns += s.cudesc_put_ns;
+    delta_delete_ns += s.delta_delete_ns;
+    mixed_line_ns += s.mixed_line_ns;
+    mixed_stock_ns += s.mixed_stock_ns;
+    mixed_order_ns += s.mixed_order_ns;
+    mixed_scalar_ns += s.mixed_scalar_ns;
+    mixed_history_ns += s.mixed_history_ns;
+    del_line_ns += s.del_line_ns;
+    del_stock_ns += s.del_stock_ns;
+    del_order_ns += s.del_order_ns;
+    del_scalar_ns += s.del_scalar_ns;
+    del_history_ns += s.del_history_ns;
     for (unsigned i = 0; i < 4; ++i) {
       puts[i] += s.puts[i];
       deletes[i] += s.deletes[i];
@@ -855,7 +979,9 @@ class Writer {
   }
   void Write(WriteBatch& batch) {
     if (!batch.Count()) return;
+    auto begin = f.c.phase ? Clock::now() : Clock::time_point{};
     Check(f.db->Write(options, &batch));
+    if (f.c.phase) stats.write_ns += ElapsedNs(begin);
     ++stats.writes;
     batch.Clear();
   }
@@ -867,7 +993,7 @@ class Writer {
     Big(&value, row);
     Big(&value, aux);
     Big(&value, event);
-    value.resize(f.c.delta_value_bytes, type);
+    value.resize(f.DeltaValueSize(t, type), type);
     Put(batch, DeltaCF, f.DeltaPrefix(t, row) + Encoded(event), value);
   }
   static std::string Encoded(uint64_t n) {
@@ -928,15 +1054,26 @@ class Writer {
   // remains a separate native Write, rather than one giant combined batch.
   void Mixed() {
     unsigned n = f.c.order_batch;
+    auto mark = [&] { return f.c.phase ? Clock::now() : Clock::time_point{}; };
+    auto begin = mark();
     Insert(Line, 10 * n);
+    if (f.c.phase) stats.mixed_line_ns += ElapsedNs(begin);
+    begin = mark();
     for (unsigned i = 0; i < 10 * n; ++i) Update(Stock);
+    if (f.c.phase) stats.mixed_stock_ns += ElapsedNs(begin);
+    begin = mark();
     for (unsigned i = 0; i < n; ++i)
       Insert(Orders, 1);  // Fresh-key UPSERT branch.
     Insert(NewOrder, n);
+    if (f.c.phase) stats.mixed_order_ns += ElapsedNs(begin);
+    begin = mark();
     for (unsigned i = 0; i < n / 4; ++i) Update(Warehouse);
     for (unsigned i = 0; i < n / 4; ++i) Update(District);
     for (unsigned i = 0; i < n / 2; ++i) Update(Customer);
+    if (f.c.phase) stats.mixed_scalar_ns += ElapsedNs(begin);
+    begin = mark();
     for (unsigned i = 0; i < n; ++i) Insert(History, 1);
+    if (f.c.phase) stats.mixed_history_ns += ElapsedNs(begin);
     ++stats.units;
   }
   void RemoveRange(Table t, uint64_t drow, uint64_t first, uint64_t end) {
@@ -1017,15 +1154,26 @@ class Writer {
     if (cycle >= blocks * f.c.districts) return false;
     uint64_t d = cycle / blocks, first = (cycle % blocks) * f.c.order_batch + 1;
     uint64_t drow = uint64_t(id) * f.c.districts + d;
+    auto mark = [&] { return f.c.phase ? Clock::now() : Clock::time_point{}; };
+    auto begin = mark();
     RemoveRange(Line, drow, first, first + 1);
+    if (f.c.phase) stats.del_line_ns += ElapsedNs(begin);
+    begin = mark();
     for (unsigned i = 0; i < 10 * f.c.order_batch; ++i) Update(Stock);
+    if (f.c.phase) stats.del_stock_ns += ElapsedNs(begin);
+    begin = mark();
     RemoveRange(NewOrder, drow, first, first + f.c.order_batch);
     UpdateOrders(drow, first, first + f.c.order_batch);
+    if (f.c.phase) stats.del_order_ns += ElapsedNs(begin);
+    begin = mark();
     for (unsigned i = 0; i < f.c.order_batch / 4; ++i) Update(Warehouse);
     for (unsigned i = 0; i < f.c.order_batch / 4; ++i) Update(District);
     for (unsigned i = 0; i < f.c.order_batch / 2; ++i) Update(Customer);
+    if (f.c.phase) stats.del_scalar_ns += ElapsedNs(begin);
+    begin = mark();
     for (unsigned i = 0; i < f.c.order_batch; ++i)
       RemoveHistory(drow * f.c.customers + first - 1 + i);
+    if (f.c.phase) stats.del_history_ns += ElapsedNs(begin);
     ++stats.units;
     return true;
   }
@@ -1037,7 +1185,9 @@ class Writer {
     samples[cf] = {key, value};
   }
   void TxnFlush(Transaction* txn) {
+    auto begin = f.c.phase ? Clock::now() : Clock::time_point{};
     Check(txn->FlushWriteBufferToDB());
+    if (f.c.phase) stats.write_ns += ElapsedNs(begin);
     ++stats.writes;
   }
   std::unique_ptr<Transaction> BeginIngestTxn() {
@@ -1053,8 +1203,10 @@ class Writer {
   }
   void CommitIngestTxn(std::unique_ptr<Transaction>& txn) {
     if (!txn) return;
+    auto begin = f.c.phase ? Clock::now() : Clock::time_point{};
     Check(txn->Prepare());
     Check(txn->CommitWithCsn(f.next_csn.fetch_add(1)));
+    if (f.c.phase) stats.txn_ns += ElapsedNs(begin);
     ++stats.commits;
     txn.reset();
     f.Deactivate(id);
@@ -1078,6 +1230,7 @@ class Writer {
     unique.iterate_lower_bound = &lo;
     unique.iterate_upper_bound = &hi;
     unique.prefix_same_as_start = true;
+    auto unique_begin = f.c.phase ? Clock::now() : Clock::time_point{};
     {
       auto versions = std::unique_ptr<AllVersionsIterator>(
           f.ingest_db->GetAllVersionsForDelta(unique, f.handles[IndexCF]));
@@ -1088,8 +1241,11 @@ class Writer {
       Require(!versions->Valid(), "index build duplicate key");
       Check(versions->status());
     }
+    if (f.c.phase) stats.unique_ns += ElapsedNs(unique_begin);
+    auto put_begin = f.c.phase ? Clock::now() : Clock::time_point{};
     TxnPut(txn, IndexCF, key, Encoded(row));
     TxnFlush(txn);
+    if (f.c.phase) stats.index_put_ns += ElapsedNs(put_begin);
   }
   void MergeCU(Table t, uint64_t first, uint64_t end) {
     auto begin = Clock::now();
@@ -1099,6 +1255,7 @@ class Writer {
     Slice bound(upper);
     ro.iterate_upper_bound = &bound;
     std::vector<std::string> consumed;
+    auto scan_begin = f.c.phase ? Clock::now() : Clock::time_point{};
     {
       auto it =
           std::unique_ptr<Iterator>(txn->GetIterator(ro, f.handles[DeltaCF]));
@@ -1116,10 +1273,12 @@ class Writer {
       }
       Check(it->status());
     }
+    if (f.c.phase) stats.merge_scan_ns += ElapsedNs(scan_begin);
     Require(consumed.size() == end - first, "merge missing Delta rows");
     // Column bodies are outside RocksDB. Publish their synthetic descriptors,
     // then consume exact event keys in the same native transaction.
     static const unsigned columns[] = {9, 11, 21, 5, 17, 8, 4, 10, 8};
+    auto cudesc_begin = f.c.phase ? Clock::now() : Clock::time_point{};
     for (unsigned col = 0; col <= columns[t]; ++col) {
       auto value =
           Encoded(f.Cu(first)) + Encoded(col) + Encoded(first) + Encoded(end);
@@ -1127,12 +1286,15 @@ class Writer {
       TxnPut(txn.get(), CudescCF, f.DescKey(t, f.Cu(first), col), value);
       TxnFlush(txn.get());
     }
+    if (f.c.phase) stats.cudesc_put_ns += ElapsedNs(cudesc_begin);
+    auto del_begin = f.c.phase ? Clock::now() : Clock::time_point{};
     for (const auto& key : consumed) {
       Check(txn->Delete(f.handles[DeltaCF], key));
       ++stats.deletes[DeltaCF];
       stats.bytes += key.size();
       if (samples[DeltaCF].first == key) samples[DeltaCF] = {};
     }
+    if (f.c.phase) stats.delta_delete_ns += ElapsedNs(del_begin);
     TxnFlush(txn.get());
     CommitIngestTxn(txn);
     // Keep a consumed key for a latest-snapshot, post-measurement check.
@@ -1174,7 +1336,7 @@ class Writer {
         if (!index_phase) {
           for (uint64_t row = first; row < end; ++row) {
             auto value = Encoded(row) + Encoded(f.Aux(t, row)) + Encoded(1);
-            value.resize(f.c.delta_value_bytes, 'I');
+            value.resize(f.DeltaValueSize(t, 'I'), 'I');
             TxnPut(txn.get(), DeltaCF, f.DeltaKey(t, row, 1), value);
           }
           TxnFlush(txn.get());
@@ -1255,6 +1417,7 @@ class Writer {
     }
   }
   void Verify() {
+    if (!f.c.verify) return;
     if (!consumed_sample.empty()) {
       std::string value;
       auto ro = IngestRead();
@@ -1428,7 +1591,36 @@ double RunWrite(Fixture& f, unsigned profile, bool index_phase = false) {
   std::cout << "  txn_begin=" << writes.begins
             << " txn_commit=" << writes.commits
             << " index_unique_allversions_seek=" << writes.unique_seeks << "\n";
-  std::cout << "  last-write verification=passed; WAL=" << f.c.wal
+  if (f.c.phase) {
+    std::printf(
+        "  phase_write: write=%.6f unique=%.6f index_put=%.6f txn=%.6f "
+        "merge_scan=%.6f cudesc_put=%.6f delta_delete=%.6f\n",
+        writes.write_ns / 1e9, writes.unique_ns / 1e9,
+        writes.index_put_ns / 1e9, writes.txn_ns / 1e9,
+        writes.merge_scan_ns / 1e9, writes.cudesc_put_ns / 1e9,
+        writes.delta_delete_ns / 1e9);
+    std::printf(
+        "  phase_read: index_Get=%.6f delta=%.6f cudesc=%.6f scan=%.6f\n",
+        reads.index_get_ns / 1e9, reads.delta_ns / 1e9,
+        reads.cudesc_ns / 1e9, reads.scan_ns / 1e9);
+    if (profile == 21)
+      std::printf(
+          "  phase_mixed: line=%.6f stock=%.6f order=%.6f scalar=%.6f "
+          "history=%.6f\n",
+          writes.mixed_line_ns / 1e9, writes.mixed_stock_ns / 1e9,
+          writes.mixed_order_ns / 1e9, writes.mixed_scalar_ns / 1e9,
+          writes.mixed_history_ns / 1e9);
+    if (profile == 22)
+      std::printf(
+          "  phase_delete: line=%.6f stock=%.6f order=%.6f scalar=%.6f "
+          "history=%.6f\n",
+          writes.del_line_ns / 1e9, writes.del_stock_ns / 1e9,
+          writes.del_order_ns / 1e9, writes.del_scalar_ns / 1e9,
+          writes.del_history_ns / 1e9);
+  }
+  f.PrintStats(name);
+  std::cout << "  last-write verification="
+            << (f.c.verify ? "passed" : "skipped") << "; WAL=" << f.c.wal
             << " sync=" << f.c.sync << std::endl;
   return seconds;
 }
@@ -1467,6 +1659,7 @@ void WriteMain(Fixture& f, unsigned profile) {
   double foreground = RunWrite(f, profile);
   if (profile == 20) foreground += RunWrite(f, profile, true);
   std::cout << "combined_foreground_seconds=" << foreground << std::endl;
+  f.PrintStats("write-done");
   auto drain_begin = Clock::now();
   FlushOptions flush;
   flush.wait = true;

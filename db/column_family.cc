@@ -209,6 +209,19 @@ const uint64_t kDefaultPeriodicCompSecs = 0xfffffffffffffffe;
 ColumnFamilyOptions SanitizeOptions(const ImmutableDBOptions& db_options,
                                     const ColumnFamilyOptions& src) {
   ColumnFamilyOptions result = src;
+  // Local SST placement is only meaningful when a TieredSstFileSystem is
+  // actually installed. With the flag defaulting to true, a caller that
+  // disables tiering (or uses a single local backend) would otherwise request
+  // an impossible placement. Fall back to the original backend instead of
+  // rejecting the otherwise-valid database configuration.
+  const bool routed =
+      db_options.env != nullptr &&
+      std::string(db_options.env->GetFileSystem()->Name()) ==
+          "TieredSstFileSystem";
+  if (!routed) {
+    result.sst_local_storage = false;
+    result.sst_local_storage_budget = 0;
+  }
   size_t clamp_max = std::conditional<
       sizeof(size_t) == 4, std::integral_constant<size_t, 0xffffffff>,
       std::integral_constant<uint64_t, 64ull << 30>>::type::value;
@@ -667,10 +680,9 @@ ColumnFamilyData::ColumnFamilyData(
     table_cache_.reset(new TableCache(ioptions_, file_options, _table_cache,
                                       block_cache_tracer, io_tracer,
                                       db_session_id,
-                                      db_id + ":" +
-                                          (db_options.db_paths.empty()
-                                               ? std::string()
-                                               : db_options.db_paths[0].path) +
+                                      (db_options.db_paths.empty()
+                                           ? std::string("default")
+                                           : db_options.db_paths[0].path) +
                                           ":" + std::to_string(id)));
     blob_file_cache_.reset(
         new BlobFileCache(_table_cache, ioptions(), soptions(), id_,
@@ -1486,13 +1498,18 @@ void ColumnFamilyData::ResetThreadLocalSuperVersions() {
 
 Status ColumnFamilyData::ValidateOptions(
     const DBOptions& db_options, const ColumnFamilyOptions& cf_options) {
-  if ((cf_options.sst_local_storage ||
-       cf_options.sst_local_storage_budget != 0) &&
-      !db_options.enable_sst_tiering &&
-      (db_options.env == nullptr ||
-       std::string(db_options.env->GetFileSystem()->Name()) !=
-           "TieredSstFileSystem")) {
-    return Status::InvalidArgument("sst_local_storage requires enable_sst_tiering");
+  const bool routed =
+      db_options.env != nullptr &&
+      std::string(db_options.env->GetFileSystem()->Name()) ==
+          "TieredSstFileSystem";
+  // sst_local_storage may be left at its default (true) by callers that do not
+  // use tiering; SanitizeOptions() resolves that to the original backend. An
+  // explicit nonzero budget with tiering disabled cannot be honored, so keep
+  // rejecting that combination.
+  if (cf_options.sst_local_storage_budget != 0 &&
+      !db_options.enable_sst_tiering && !routed) {
+    return Status::InvalidArgument(
+        "sst_local_storage_budget requires enable_sst_tiering");
   }
   Status s;
   s = CheckCompressionSupported(cf_options);
@@ -1571,6 +1588,13 @@ Status ColumnFamilyData::SetOptions(
   Status s = GetColumnFamilyOptionsFromMap(config_opts, cf_opts, options_map,
                                            &cf_opts);
   if (s.ok()) {
+    const bool routed =
+        db_opts.env != nullptr &&
+        std::string(db_opts.env->GetFileSystem()->Name()) ==
+            "TieredSstFileSystem";
+    if (!routed) {
+      cf_opts.sst_local_storage = false;
+    }
     s = ValidateOptions(db_opts, cf_opts);
   }
   if (s.ok()) {

@@ -1028,13 +1028,17 @@ TEST_F(DBWALTest, RecoveryWithLogDataForSomeCFs) {
   // Test for regression of WAL cleanup missing files that don't contain data
   // for every column family.
   do {
-    CreateAndReopenWithCF({"pikachu"}, CurrentOptions());
+    Options options = CurrentOptions();
+    // WAL cleanup during recovery is driven by the open-time obsolete-file
+    // scan, which is skipped by default for faster opens.
+    options.skip_delete_obsolete_files_on_db_open = false;
+    CreateAndReopenWithCF({"pikachu"}, options);
     ASSERT_OK(Put(1, "foo", "v1"));
     ASSERT_OK(Put(1, "foo", "v2"));
     uint64_t earliest_log_nums[2];
     for (int i = 0; i < 2; ++i) {
       if (i > 0) {
-        ReopenWithColumnFamilies({"default", "pikachu"}, CurrentOptions());
+        ReopenWithColumnFamilies({"default", "pikachu"}, options);
       }
       VectorLogPtr log_files;
       ASSERT_OK(dbfull()->GetSortedWalFiles(log_files));
@@ -1636,6 +1640,9 @@ TEST_F(DBWALTest, FixSyncWalOnObseletedWalWithNewManifestCausingMissingWAL) {
   // Small size to force manifest creation
   options.max_manifest_file_size = 1;
   options.track_and_verify_wals_in_manifest = true;
+  // The test expects the WAL recreated by Flush to remain present until the
+  // background purge runs.
+  options.skip_delete_obsolete_files_on_db_open = false;
   DestroyAndReopen(options);
 
   // Accumulate memtable m1 and create the 1st wal (i.e, 4.log)
@@ -2123,6 +2130,8 @@ TEST_F(DBWALTest, TruncateLastLogAfterRecoverWithFlush) {
   options.env = env_;
   options.avoid_flush_during_recovery = false;
   options.avoid_flush_during_shutdown = true;
+  // Recovery flush is followed by the open-time obsolete-file purge.
+  options.skip_delete_obsolete_files_on_db_open = false;
   if (mem_env_) {
     ROCKSDB_GTEST_SKIP("Test requires non-mem environment");
     return;
@@ -2171,6 +2180,8 @@ TEST_F(DBWALTest, TruncateLastLogAfterRecoverWALEmpty) {
   Options options = CurrentOptions();
   options.env = env_;
   options.avoid_flush_during_recovery = false;
+  // The empty WAL is truncated by the open-time obsolete-file purge.
+  options.skip_delete_obsolete_files_on_db_open = false;
   if (mem_env_ || encrypted_env_) {
     ROCKSDB_GTEST_SKIP("Test requires non-mem/non-encrypted  environment");
     return;

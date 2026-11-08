@@ -160,8 +160,11 @@ struct FileOptions : EnvOptions {
   // A creation hint, not a read hint. TieredSstFileSystem remembers the
   // placement independently of later option changes.
   SstFilePlacement sst_file_placement = SstFilePlacement::kDefault;
-  // Optional local admission threshold, using actual registered local bytes.
-  // No output estimate or reservation. Zero preserves explicit placement.
+  // Optional local admission threshold, using bytes of SSTs whose current
+  // route is local. A non-zero budget is checked before creating the output;
+  // if reached, this output goes to the original backend and an asynchronous
+  // drain migrates the currently local SSTs of the scope. No output estimate
+  // or reservation is used. Zero preserves the explicit placement.
   uint64_t sst_local_storage_budget = 0;
   // DB/CF accounting identity. Empty retains routing-domain accounting.
   std::string sst_local_storage_scope;

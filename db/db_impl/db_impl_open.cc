@@ -52,7 +52,9 @@ DBOptions SanitizeOptions(const std::string& dbname, const DBOptions& src,
   // Only wrap the caller's filesystem when SST routing is explicitly enabled.
   if (result.enable_sst_tiering &&
       std::string(result.env->GetFileSystem()->Name()) != "TieredSstFileSystem") {
-    const auto& original_fs = result.env->GetFileSystem();
+    const auto original_fs = result.env->GetFileSystem();
+    const bool explicit_local_fs =
+        static_cast<bool>(result.sst_local_file_system);
     // In-memory and remapped filesystems own isolated namespaces. Preserve
     // those namespaces unless the caller explicitly supplies a second backend;
     // never mix host disk files into them through the default local backend.
@@ -69,10 +71,23 @@ DBOptions SanitizeOptions(const std::string& dbname, const DBOptions& src,
       }
       local_fs = isolated ? original_fs : FileSystem::Default();
     }
-    auto fs = NewTieredSstFileSystem(original_fs, local_fs);
-    result.sst_tiering_env_guard =
-        std::make_shared<CompositeEnvWrapper>(result.env, fs);
-    result.env = result.sst_tiering_env_guard.get();
+    // When the original and local backends are the same filesystem, routing
+    // cannot change placement. Avoid installing the wrapper so local-only
+    // databases keep the original zero-overhead I/O path. Legacy Env
+    // implementations also keep their own file interception; routing their SST
+    // payloads to the default filesystem would bypass it (and duplicate the
+    // same host filesystem). An explicitly supplied local backend still opts
+    // in to tiering behavior.
+    const bool legacy_env_fs =
+        original_fs->IsInstanceOf("LegacyFileSystem");
+    if (explicit_local_fs || (local_fs != original_fs && !legacy_env_fs)) {
+      auto fs = NewTieredSstFileSystem(
+          original_fs, local_fs, dbname,
+          result.wal_dir.empty() ? dbname : result.wal_dir);
+      result.sst_tiering_env_guard =
+          std::make_shared<CompositeEnvWrapper>(result.env, fs);
+      result.env = result.sst_tiering_env_guard.get();
+    }
   }
 
   // result.max_open_files means an "infinite" open files.

@@ -112,6 +112,9 @@ class FaultInjectionTest
     sync_use_wal_ = false;
     sync_use_compact_ = true;
     Options options;
+    // Recovery in this fixture intentionally replays partially synced files;
+    // open-time cleanup of unreferenced SSTs would hide those fault cases.
+    options.skip_delete_obsolete_files_on_db_open = false;
     switch (option_config_) {
       case kWalDir:
         options.wal_dir = test::PerThreadDBPath(env_, "fault_test_wal");

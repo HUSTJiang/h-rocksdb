@@ -69,6 +69,7 @@ class AccessObsSemanticFileSystem : public FileSystemWrapper {
 }  // namespace
 
 TEST_F(TieredSstTest, DbPullSyncErrorRecoversWithOldManifestPlacement) {
+  options_.sst_local_storage = false;
   ASSERT_NO_FATAL_FAILURE(Open());
   for (int i = 0; i < 200; ++i) {
     ASSERT_OK(db_->Put(WriteOptions(), "k" + std::to_string(i),
@@ -132,6 +133,12 @@ TEST_F(TieredSstTest, AccessObsSeededThreeCfRoutingModel) {
     db_.reset(raw);
   };
   ASSERT_NO_FATAL_FAILURE(open());
+  auto storage_scope = [&](unsigned cf) {
+    const std::string path = options_.db_paths.empty()
+                                 ? std::string("/db")
+                                 : options_.db_paths[0].path;
+    return path + ":" + std::to_string(handles[cf + 1]->GetID());
+  };
   std::array<std::map<std::string, std::string>, 3> model;
   auto verify = [&] {
     for (unsigned cf = 0; cf < 3; ++cf) {
@@ -179,10 +186,18 @@ TEST_F(TieredSstTest, AccessObsSeededThreeCfRoutingModel) {
         ASSERT_OK(db_->SetOptions(handles[cf + 1],
             {{"sst_local_storage", local ? "true" : "false"},
              {"sst_local_storage_budget", std::to_string(budget)}}));
-        LocalSstSpace before;
-        ASSERT_OK(GetLocalSstSpace(db_->GetFileSystem(), "/db/" + names[cf], &before));
-        const auto expected = local && (budget == 0 || before.bytes < budget)
-                                  ? SstFilePlacement::kLocal : SstFilePlacement::kRemote;
+        // Capacity-triggered migration is asynchronous. Let the previous
+        // scope settle, then predict admission from the per-CF active local
+        // bytes. Retired reader-pinned copies do not consume capacity.
+        SstDrainStatus drain;
+        const auto scope = storage_scope(cf);
+        ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), scope, 5000, &drain));
+        ASSERT_FALSE(drain.draining);
+        const auto expected =
+            local && (budget == 0 ||
+                      (!drain.remote_only && drain.active_bytes < budget))
+                ? SstFilePlacement::kLocal
+                : SstFilePlacement::kRemote;
         const auto old_files = Files();
         std::set<uint64_t> old_numbers;
         for (const auto& file : old_files) old_numbers.insert(file.file_number);
@@ -252,6 +267,200 @@ TEST_F(TieredSstTest, AccessObsSeededThreeCfRoutingModel) {
   ASSERT_TRUE(remote_->FileExists("/db/CURRENT", IOOptions(), nullptr).IsNotFound());
   fprintf(stdout, "sst_route_model seeds=5 operations=1000 flushes=%u transfers=%u cold_reopens=%u\n",
           flushes, moves, reopenings);
+}
+
+TEST_F(TieredSstTest, AccessObsConcurrentCapacityMigrationAndColdRecovery) {
+  fs_.reset();
+  auto make_env = [&] {
+    auto obs = std::make_shared<AccessObsSemanticFileSystem>(remote_, local_);
+    remote_env_ = NewCompositeEnv(obs);
+    options_.env = remote_env_.get();
+    options_.sst_local_file_system = local_;
+    fs_ = NewTieredSstFileSystem(obs, local_);
+  };
+  make_env();
+  options_.compression = kLZ4HCCompression;
+  options_.disable_auto_compactions = true;
+  options_.create_missing_column_families = true;
+  options_.enable_delta_cf_acceleration = false;
+  options_.enable_index_cf_acceleration = false;
+  options_.enable_cudesc_cf_acceleration = false;
+  const std::array<std::string, 3> names{{"index", "delta", "cudesc"}};
+  std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options_)}};
+  for (const auto& name : names) {
+    ColumnFamilyOptions cf(options_);
+    cf.cf_paths = {{"/db/" + name, 0}};
+    cf.sst_local_storage = true;
+    cf.sst_local_storage_budget = 1;
+    descriptors.emplace_back(name, cf);
+  }
+  std::vector<ColumnFamilyHandle*> handles;
+  auto close = [&] {
+    for (auto* handle : handles) delete handle;
+    handles.clear();
+    db_.reset();
+  };
+  auto guard = MakeScopeGuard(close);
+  auto open = [&] {
+    DB* raw = nullptr;
+    ASSERT_OK(DB::Open(options_, "/db", descriptors, &handles, &raw));
+    db_.reset(raw);
+  };
+  ASSERT_NO_FATAL_FAILURE(open());
+  auto scope_for = [&](unsigned cf) {
+    const std::string path =
+        options_.db_paths.empty() ? std::string("/db") : options_.db_paths[0].path;
+    return path + ":" + std::to_string(handles[cf + 1]->GetID());
+  };
+  auto key_for = [](unsigned cf, unsigned i) {
+    std::string key(28, '\0');
+    key[15] = static_cast<char>(cf + 1);
+    key[16] = static_cast<char>(i >> 24);
+    key[17] = static_cast<char>(i >> 16);
+    key[18] = static_cast<char>(i >> 8);
+    key[19] = static_cast<char>(i);
+    key[27] = 1;
+    return key;
+  };
+  auto value_for = [](unsigned cf) { return std::string(512, 'a' + cf); };
+  std::atomic<bool> stop{false};
+  std::atomic<unsigned> failures{0};
+  std::vector<std::thread> threads;
+  for (unsigned cf = 0; cf < 3; ++cf) {
+    threads.emplace_back([&, cf] {
+      for (unsigned i = 0; i < 240; ++i) {
+        Status s = db_->Put(WriteOptions(), handles[cf + 1], key_for(cf, i),
+                            value_for(cf));
+        if (!s.ok()) ++failures;
+        if (i % 48 == 47) {
+          s = db_->Flush(FlushOptions(), handles[cf + 1]);
+          if (!s.ok()) ++failures;
+        }
+      }
+    });
+    threads.emplace_back([&, cf] {
+      for (unsigned round = 0; round < 40 && !stop.load(); ++round) {
+        std::unique_ptr<Iterator> it(
+            db_->NewIterator(ReadOptions(), handles[cf + 1]));
+        for (it->SeekToFirst(); it->Valid(); it->Next()) {
+          const std::string key = it->key().ToString();
+          if (key.size() != 28 ||
+              key[15] != static_cast<char>(cf + 1) ||
+              it->value() != Slice(value_for(cf))) {
+            ++failures;
+            break;
+          }
+        }
+        if (!it->status().ok()) ++failures;
+        std::this_thread::yield();
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  stop.store(true);
+  for (auto* handle : handles) {
+    if (handle->GetName() != kDefaultColumnFamilyName) {
+      ASSERT_OK(db_->Flush(FlushOptions(), handle));
+    }
+  }
+  ASSERT_EQ(failures.load(), 0U);
+  SstDrainStatus status;
+  ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), "", 20000, &status));
+  ASSERT_FALSE(status.draining);
+  ASSERT_FALSE(status.remote_only);
+  ASSERT_GE(status.completed_drains, 1U);
+  ASSERT_EQ(status.failed_transfers, 0U);
+  ASSERT_GT(local_->writes.load(), 0U);
+  ASSERT_GT(remote_->writes.load(), 0U);
+  ASSERT_GT(local_->delta_payload_bytes.load(), 0U);
+  ASSERT_GT(remote_->delta_payload_bytes.load(), 0U);
+  ASSERT_OK(db_->VerifyChecksum());
+
+  // Quiesce one scope at a time: an active local SST makes the next flush go
+  // remote and drain it. After the drain, active capacity is zero again.
+  for (unsigned cf = 0; cf < 3; ++cf) {
+    const auto scope = scope_for(cf);
+    ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), scope, 20000, &status));
+    if (status.active_bytes == 0) continue;
+    std::string trigger = key_for(cf, 10000 + cf);
+    ASSERT_OK(db_->Put(WriteOptions(), handles[cf + 1], trigger,
+                       value_for(cf)));
+    ASSERT_OK(db_->Flush(FlushOptions(), handles[cf + 1]));
+    ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), scope, 20000, &status));
+    ASSERT_FALSE(status.draining);
+    ASSERT_FALSE(status.remote_only);
+    ASSERT_EQ(status.active_bytes, 0U);
+    ASSERT_GE(status.local_bytes, status.active_bytes);
+  }
+  // Capacity was reset by the drains above, so this flush must be local.
+  std::set<uint64_t> old_numbers;
+  for (const auto& file : Files()) old_numbers.insert(file.file_number);
+  const auto local_before = local_->writes.load();
+  ASSERT_OK(db_->Put(WriteOptions(), handles[2], key_for(1, 20000),
+                     value_for(1)));
+  ASSERT_OK(db_->Flush(FlushOptions(), handles[2]));
+  ASSERT_EQ(local_->writes.load(), local_before + 1);
+  bool reset_file_found = false;
+  for (const auto& file : Files()) {
+    if (old_numbers.count(file.file_number)) continue;
+    const auto path = file.db_path + "/" + file.relative_filename;
+    SstFilePlacement where;
+    ASSERT_OK(GetSstFilePlacement(db_->GetFileSystem(), path, &where));
+    ASSERT_EQ(where, SstFilePlacement::kLocal);
+    ASSERT_OK(local_->FileExists(path, IOOptions(), nullptr));
+    reset_file_found = true;
+  }
+  ASSERT_TRUE(reset_file_found);
+  ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), "", 20000, &status));
+  ASSERT_FALSE(status.draining);
+  const uint64_t total_drains = status.completed_drains;
+  const uint64_t local_payload = local_->payload_bytes.load();
+  const uint64_t remote_payload = remote_->payload_bytes.load();
+
+  // Cold recovery: metadata stays local, payloads follow their journal
+  // placement, and every value/checksum survives concurrent migration.
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db_.reset();
+  fs_.reset();
+  local_ = std::make_shared<TestBackend>(local_->backend());
+  remote_ = std::make_shared<TestBackend>(remote_->backend());
+  make_env();
+  ASSERT_NO_FATAL_FAILURE(open());
+  ASSERT_OK(db_->VerifyChecksum());
+  std::array<unsigned, 3> recovered{};
+  for (unsigned cf = 0; cf < 3; ++cf) {
+    std::unique_ptr<Iterator> it(
+        db_->NewIterator(ReadOptions(), handles[cf + 1]));
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      const std::string key = it->key().ToString();
+      ASSERT_EQ(key.size(), 28U);
+      ASSERT_EQ(key[15], static_cast<char>(cf + 1));
+      ASSERT_EQ(it->value(), Slice(value_for(cf)));
+      ++recovered[cf];
+    }
+    ASSERT_OK(it->status());
+    ASSERT_GE(recovered[cf], 240U);
+  }
+  ASSERT_OK(local_->FileExists("/db/CURRENT", IOOptions(), nullptr));
+  ASSERT_TRUE(remote_->FileExists("/db/CURRENT", IOOptions(), nullptr)
+                  .IsNotFound());
+  for (const auto& file : Files()) {
+    const auto path = file.db_path + "/" + file.relative_filename;
+    SstFilePlacement where;
+    ASSERT_OK(GetSstFilePlacement(db_->GetFileSystem(), path, &where));
+    ASSERT_OK((where == SstFilePlacement::kLocal ? local_ : remote_)
+                  ->FileExists(path, IOOptions(), nullptr));
+  }
+  ASSERT_OK(WaitForSstDrain(db_->GetFileSystem(), "", 20000, &status));
+  ASSERT_FALSE(status.draining);
+  fprintf(stdout,
+          "access_obs_capacity drains=%llu values=%u local_payload=%llu remote_payload=%llu\n",
+          static_cast<unsigned long long>(total_drains),
+          recovered[0] + recovered[1] + recovered[2],
+          static_cast<unsigned long long>(local_payload),
+          static_cast<unsigned long long>(remote_payload));
 }
 
 class SstRouteCrashChild : public TieredSstTest {

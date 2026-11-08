@@ -3885,6 +3885,10 @@ TEST_F(DeltaCuRepTest, ConsumeSstGetAndPrefixOverlapAsyncReadsAndFallback) {
     options.create_if_missing = true;
     options.disable_auto_compactions = true;
     options.compression = kNoCompression;
+    // The deferred-read backend must see every SST open. Tiering would place
+    // local SSTs on the default filesystem and bypass this instrumentation.
+    options.enable_sst_tiering = false;
+    options.sst_local_storage = false;
     options.prefix_extractor.reset(NewCappedPrefixTransform(16));
     options.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
     BlockBasedTableOptions table;

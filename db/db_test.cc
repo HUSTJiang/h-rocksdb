@@ -2645,6 +2645,8 @@ TEST_F(DBTest, PurgeInfoLogs) {
   options.keep_log_file_num = 5;
   options.create_if_missing = true;
   options.env = env_;
+  // Log pruning happens during the open-time obsolete-file scan.
+  options.skip_delete_obsolete_files_on_db_open = false;
   for (int mode = 0; mode <= 1; mode++) {
     if (mode == 1) {
       options.db_log_dir = dbname_ + "_logs";

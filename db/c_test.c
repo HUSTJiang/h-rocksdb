@@ -660,6 +660,8 @@ int main(int argc, char** argv) {
 
   options = rocksdb_options_create();
   rocksdb_options_set_comparator(options, cmp);
+  // This test verifies comparator metadata written during open-time cleanup.
+  rocksdb_options_set_skip_delete_obsolete_files_on_db_open(options, 0);
   rocksdb_options_set_error_if_exists(options, 1);
   rocksdb_options_set_env(options, env);
   rocksdb_options_set_info_log(options, NULL);

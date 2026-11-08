@@ -18,9 +18,14 @@ class ColumnFamilyHandle;
 // Non-SST files keep the original backend behavior. No connector is created.
 // Independent processes/nodes need external reader coordination before live
 // transfers; this interface does not implement cross-process leases.
+//
+// db_dir/wal_dir identify directories that can contain metadata. They are
+// never part of the all-local directory listing fast path. Direct users that
+// omit them keep the conservative merge behavior; DB open supplies both.
 std::shared_ptr<FileSystem> NewTieredSstFileSystem(
     const std::shared_ptr<FileSystem>& remote_fs,
-    const std::shared_ptr<FileSystem>& local_fs);
+    const std::shared_ptr<FileSystem>& local_fs,
+    const std::string& db_dir = "", const std::string& wal_dir = "");
 
 struct SstTransferResult {
   // kDefault means placement could not be determined (e.g. invalid input).
@@ -85,6 +90,39 @@ IOStatus RegisterSstFilePlacement(FileSystem* fs, const std::string& file_name,
                                   const std::string& budget_scope = "");
 IOStatus GetSstFilePlacement(FileSystem* fs, const std::string& file_name,
                              SstFilePlacement* placement);
+
+// Capacity-triggered migration state for one DB/CF scope. Capacity is the
+// actual known bytes of SSTs whose current route is local. Retired local
+// copies pinned by readers are reported through local_bytes but never keep
+// capacity exhausted: once a drain migrates every currently local SST, the
+// next output may use local storage again. Before a local output is created
+// the scope is checked without taking the routing map lock. If the budget is
+// already reached, that output goes to the original backend and one
+// asynchronous drain copies all currently local SSTs of the scope to that
+// backend. New outputs stay remote while a drain is running; once the active
+// local bytes fall below the budget, local writes resume. Empty scope in the
+// query functions aggregates all scopes.
+struct SstDrainStatus {
+  bool draining = false;
+  // Set while capacity is still reserved for a running drain. It can remain
+  // true after a failed drain that left active bytes at/above the budget.
+  bool remote_only = false;
+  // Known physical local bytes, including retired reader-pinned copies.
+  uint64_t local_bytes = 0;
+  // Known bytes of SSTs currently routed to local storage (capacity metric).
+  uint64_t active_bytes = 0;
+  uint64_t local_peak_bytes = 0;
+  uint64_t completed_drains = 0;
+  uint64_t failed_transfers = 0;
+};
+IOStatus GetSstDrainStatus(FileSystem* fs, const std::string& budget_scope,
+                           SstDrainStatus* status);
+// Waits until all currently requested migrations for the scope have finished
+// (successful or still retrying is reported through failed_transfers). The
+// timeout is in milliseconds and zero returns the current status immediately.
+IOStatus WaitForSstDrain(FileSystem* fs, const std::string& budget_scope,
+                         uint64_t timeout_ms,
+                         SstDrainStatus* status = nullptr);
 
 // Metadata-only accounting of actual known SST bytes, including retired
 // reader-pinned local copies and completed prefetches. Empty directory means

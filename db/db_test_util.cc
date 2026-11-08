@@ -29,6 +29,18 @@ int64_t MaybeCurrentTime(Env* env) {
   env->GetCurrentTime(&time).PermitUncheckedError();
   return time;
 }
+
+// Upstream fixtures predate tiered SST routing. Tests sometimes construct an
+// Options object directly and hand it to a DBTestBase helper, bypassing the
+// GetOptions()/CurrentOptions() sanitization above. Resolve those through this
+// helper so they keep the original single-backend behavior instead of mixing a
+// default enabled local placement with fixtures that disable tiering.
+Options LegacyFixtureOptions(Options options) {
+  options.enable_sst_tiering = false;
+  options.sst_local_storage = false;
+  options.sst_local_storage_budget = 0;
+  return options;
+}
 }  // anonymous namespace
 
 // Special Env used to delay background operations
@@ -318,6 +330,12 @@ Options DBTestBase::CurrentOptions(
 
 Options DBTestBase::GetDefaultOptions() const {
   Options options;
+  // Upstream DB tests use Env wrappers that instrument or redirect file I/O.
+  // Keep the production default opt-in for SST tiering out of those fixtures;
+  // tiered-specific tests enable it explicitly.
+  options.enable_sst_tiering = false;
+  options.sst_local_storage = false;
+  options.sst_local_storage_budget = 0;
   options.write_buffer_size = 4090 * 4096;
   options.target_file_size_base = 2 * 1024 * 1024;
   options.max_bytes_for_level_base = 10 * 1024 * 1024;
@@ -572,12 +590,17 @@ Options DBTestBase::GetOptions(
   options.env = env_;
   options.create_if_missing = true;
   options.fail_if_options_file_error = true;
+  // Keep the production SST-tiering defaults out of upstream DB fixtures.
+  // Tiered-specific tests opt in explicitly.
+  options.enable_sst_tiering = false;
+  options.sst_local_storage = false;
+  options.sst_local_storage_budget = 0;
   return options;
 }
 
 void DBTestBase::CreateColumnFamilies(const std::vector<std::string>& cfs,
                                       const Options& options) {
-  ColumnFamilyOptions cf_opts(options);
+  ColumnFamilyOptions cf_opts(LegacyFixtureOptions(options));
   size_t cfi = handles_.size();
   handles_.resize(cfi + cfs.size());
   for (auto cf : cfs) {
@@ -643,10 +666,12 @@ Status DBTestBase::TryReopenWithColumnFamilies(
   EXPECT_EQ(cfs.size(), options.size());
   std::vector<ColumnFamilyDescriptor> column_families;
   for (size_t i = 0; i < cfs.size(); ++i) {
-    column_families.push_back(ColumnFamilyDescriptor(cfs[i], options[i]));
+    column_families.push_back(
+        ColumnFamilyDescriptor(cfs[i], LegacyFixtureOptions(options[i])));
   }
-  DBOptions db_opts = DBOptions(options[0]);
-  last_options_ = options[0];
+  const Options fixture_options = LegacyFixtureOptions(options[0]);
+  DBOptions db_opts = DBOptions(fixture_options);
+  last_options_ = fixture_options;
   MaybeInstallTimeElapseOnlySleep(db_opts);
   return DB::Open(db_opts, dbname_, column_families, &handles_, &db_);
 }
@@ -691,11 +716,13 @@ void DBTestBase::Destroy(const Options& options, bool delete_cf_paths) {
 }
 
 Status DBTestBase::ReadOnlyReopen(const Options& options) {
-  MaybeInstallTimeElapseOnlySleep(options);
-  return DB::OpenForReadOnly(options, dbname_, &db_);
+  const Options fixture_options = LegacyFixtureOptions(options);
+  MaybeInstallTimeElapseOnlySleep(fixture_options);
+  return DB::OpenForReadOnly(fixture_options, dbname_, &db_);
 }
 
 Status DBTestBase::TryReopen(const Options& options) {
+  const Options fixture_options = LegacyFixtureOptions(options);
   Close();
   last_options_.table_factory.reset();
   // Note: operator= is an unsafe approach here since it destructs
@@ -705,9 +732,9 @@ Status DBTestBase::TryReopen(const Options& options) {
   // functions that use Option members such as statistics. To work around this
   // problem, we manually call destructor of table_factory which eventually
   // clears the block cache.
-  last_options_ = options;
-  MaybeInstallTimeElapseOnlySleep(options);
-  return DB::Open(options, dbname_, &db_);
+  last_options_ = fixture_options;
+  MaybeInstallTimeElapseOnlySleep(fixture_options);
+  return DB::Open(fixture_options, dbname_, &db_);
 }
 
 bool DBTestBase::IsDirectIOSupported() {

@@ -3,13 +3,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "util/coding.h"
@@ -91,6 +95,23 @@ struct StorageCopy {
   std::atomic<bool> retired{false};
   std::weak_ptr<void> readers;
 };
+// Capacity and migration state is deliberately lock-free on the file path.
+// Only the drain coordinator and the opt-in status waiter use blocking state.
+struct ScopeState {
+  std::atomic<uint64_t> budget{0};
+  // Active local bytes: SSTs whose current route is local. Retired local
+  // copies pinned by readers are excluded so a completed migration resets
+  // capacity even though the kernel still holds those payloads.
+  std::atomic<uint64_t> bytes{0};
+  // Actual known bytes on local storage, including retired reader-pinned
+  // copies and completed prefetches. Observability only; never admission.
+  std::atomic<uint64_t> physical_bytes{0};
+  std::atomic<bool> draining{false};
+  std::atomic<bool> remote_only{false};
+  std::atomic<unsigned> pending_local{0};
+  std::atomic<uint64_t> completed_drains{0};
+  std::atomic<uint64_t> failed_transfers{0};
+};
 struct Entry {
   std::mutex mutex;
   std::string name;
@@ -99,9 +120,13 @@ struct Entry {
   bool valid = false, override_metadata = false, stage_ready = false;
   uint64_t size = 0;
   uint64_t accounted_bytes = 0, accounted_unknown = 0;
+  uint64_t active_bytes = 0;
   std::string budget_scope;
-  std::shared_ptr<std::atomic<uint64_t>> scope_bytes;
+  std::shared_ptr<ScopeState> scope;
   bool size_known = false;
+  // Set while a local output is incomplete. The drain waits for it to be
+  // registered, so it can never copy a partially written SST.
+  std::atomic<bool> writing{false};
   std::atomic<bool> cancelled{false};
 };
 struct Journal {
@@ -114,11 +139,21 @@ struct RoutingState {
   std::atomic<uint64_t> local_bytes{0}, local_unknown{0};
   std::atomic<uint64_t> local_peak{0};
   std::mutex scope_mutex;
-  std::unordered_map<std::string, std::shared_ptr<std::atomic<uint64_t>>> scopes;
+  std::unordered_map<std::string, std::shared_ptr<ScopeState>> scopes;
   std::shared_mutex mutex;
   std::unordered_map<std::string, std::shared_ptr<Entry>> files;
   std::map<std::string, std::shared_ptr<Journal>> journals;
   std::set<std::string> loaded;
+  // Directories that have ever contained a remote SST must merge the original
+  // backend listing. A directory with no such history is all-local and skips
+  // the remote LIST entirely.
+  std::mutex remote_dir_mutex;
+  std::unordered_set<std::string> remote_dirs;
+  // CF paths registered by the DB. Only these directories can take the
+  // all-local fast path; metadata directories are never skipped.
+  std::unordered_set<std::string> sst_dirs;
+  std::mutex drain_mutex;
+  std::condition_variable drain_cv;
 };
 std::shared_ptr<RoutingState> SharedRouting(FileSystem* remote,
                                             FileSystem* local) {
@@ -229,10 +264,13 @@ class TieredSstFileSystem final
       public std::enable_shared_from_this<TieredSstFileSystem> {
  public:
   TieredSstFileSystem(const std::shared_ptr<FileSystem>& remote,
-                      const std::shared_ptr<FileSystem>& local)
+                      const std::shared_ptr<FileSystem>& local,
+                      const std::string& db_dir, const std::string& wal_dir)
       : FileSystemWrapper(remote),
         local_(local),
-        state_(SharedRouting(remote.get(), local.get())) {}
+        state_(SharedRouting(remote.get(), local.get())),
+        db_dir_(db_dir.empty() ? "" : DirectoryKey(db_dir)),
+        wal_dir_(wal_dir.empty() ? db_dir_ : DirectoryKey(wal_dir)) {}
   const char* Name() const override { return "TieredSstFileSystem"; }
 
   IOStatus Register(const std::string& f, SstFilePlacement placement,
@@ -247,6 +285,9 @@ class TieredSstFileSystem final
     }
     e->size = size;
     e->size_known = true;
+    // Completion of a local output: the drain may now copy it safely.
+    if (e->writing.exchange(false, std::memory_order_acq_rel) && e->scope)
+      e->scope->pending_local.fetch_sub(1, std::memory_order_acq_rel);
     ReaccountLocked(e);
     return IOStatus::OK();
   }
@@ -298,6 +339,16 @@ class TieredSstFileSystem final
     }
     return IOStatus::OK();
   }
+  IOStatus DrainStatus(const std::string& scope, SstDrainStatus* status) {
+    if (!status) return IOStatus::InvalidArgument("null drain status");
+    FillDrainStatus(scope, status);
+    return IOStatus::OK();
+  }
+  IOStatus WaitForDrain(const std::string& scope, uint64_t timeout_ms,
+                        SstDrainStatus* status) {
+    if (!status) return IOStatus::InvalidArgument("null drain status");
+    return WaitDrain(scope, timeout_ms, status);
+  }
 
   IOStatus NewWritableFile(const std::string& f, const FileOptions& fo,
                            std::unique_ptr<FSWritableFile>* out,
@@ -318,30 +369,62 @@ class TieredSstFileSystem final
             "immutable SST identity already exists", f);
     }
     auto e = Ensure(f);
+    std::shared_ptr<ScopeState> capacity_scope;
+    bool local_pending = false, start_drain = false;
     {
       std::lock_guard<std::mutex> lock(e->mutex);
       BindScopeLocked(e, fo.sst_local_storage_scope);
+      capacity_scope = e->scope;
       e->size = 0;
       e->size_known = false;
       ReaccountLocked(e);
     }
     auto kind =
         fo.sst_file_placement == SstFilePlacement::kLocal ? Local : Remote;
-    if (kind == Local && fo.sst_local_storage_budget != 0) {
-      uint64_t used;
-      {
-        std::lock_guard<std::mutex> lock(e->mutex);
-        used = e->scope_bytes
-                   ? e->scope_bytes->load(std::memory_order_relaxed)
-                   : state_->local_bytes.load(std::memory_order_relaxed);
+    if (kind == Local && capacity_scope &&
+        local_.get() != target()) {
+      const uint64_t budget = fo.sst_local_storage_budget;
+      // This store is the only budget update on the output path. It is a
+      // relaxed atomic: an old value can only delay/accelerate a drain by one
+      // output, never corrupt placement or accounting.
+      capacity_scope->budget.store(budget, std::memory_order_relaxed);
+      const uint64_t used =
+          capacity_scope->bytes.load(std::memory_order_acquire);
+      const bool draining =
+          capacity_scope->draining.load(std::memory_order_acquire);
+      if (draining || (budget != 0 && used >= budget)) {
+        // Capacity is already reached (or a drain is still retiring copies).
+        // This output itself must go remote; the requested drain handles all
+        // SSTs that were local at the check.
+        kind = Remote;
+        start_drain = budget != 0;
+        capacity_scope->remote_only.store(true, std::memory_order_release);
+      } else if (capacity_scope->remote_only.exchange(
+                     false, std::memory_order_acq_rel)) {
+        // Capacity recovered (for example through deletion) without a drain.
+        // The pre-write check is authoritative; no lock is taken.
+        NotifyDrainWaiters();
       }
-      // Admission uses only actual registered file bytes. No prediction,
-      // reservation, whole-output buffering or waiting for other writers.
-      if (used >= fo.sst_local_storage_budget) kind = Remote;
     }
+    if (kind == Local && capacity_scope) {
+      capacity_scope->pending_local.fetch_add(1, std::memory_order_acq_rel);
+      local_pending = true;
+    }
+    {
+      std::lock_guard<std::mutex> lock(e->mutex);
+      e->writing.store(local_pending, std::memory_order_release);
+    }
+    if (start_drain) MaybeStartDrain(capacity_scope);
     auto copy = e->copies[kind];
     auto s = copy->fs->NewWritableFile(copy->path, fo, out, dbg);
-    if (!s.ok()) return s;
+    if (!s.ok()) {
+      if (local_pending && capacity_scope) {
+        capacity_scope->pending_local.fetch_sub(1, std::memory_order_acq_rel);
+        std::lock_guard<std::mutex> lock(e->mutex);
+        e->writing.store(false, std::memory_order_release);
+      }
+      return s;
+    }
     // Replacing a deleted identity must supersede its durable tombstone even
     // for a remote output, or the next open would hide the new SST.
     if (kind == Local || e->override_metadata) {
@@ -352,6 +435,12 @@ class TieredSstFileSystem final
         out->reset();
         cs = copy->fs->DeleteFile(copy->path, fo.io_options, dbg);
         cs.PermitUncheckedError();
+        if (local_pending && capacity_scope) {
+          capacity_scope->pending_local.fetch_sub(1, std::memory_order_acq_rel);
+          std::lock_guard<std::mutex> lock(e->mutex);
+          e->writing.store(false, std::memory_order_release);
+          ReaccountLocked(e);
+        }
         return s;
       }
     }
@@ -486,6 +575,7 @@ class TieredSstFileSystem final
       e->override_metadata = true;
       for (auto& copy : e->copies)
         if (copy->present) copy->retired.store(true, std::memory_order_release);
+      ReaccountLocked(e);
     }
     auto s = Persist(e, Remote, Retired(e), true, false, io, dbg);
     if (s.ok()) s = Clean(e, io, dbg);
@@ -584,6 +674,10 @@ class TieredSstFileSystem final
       {
         std::lock_guard<std::mutex> lock(e->mutex);
         e->name = PathKey(b);
+        bool remote = kind == Remote;
+        for (const auto& copy : e->copies)
+          remote |= copy->kind == Remote && copy->present;
+        if (remote) MarkRemoteDirectory(b);
       }
       return Persist(e, kind, Retired(e), false, true, io, dbg);
     }
@@ -624,22 +718,38 @@ class TieredSstFileSystem final
     auto s = LoadDirectory(dir);
     if (!s.ok()) return s;
     std::vector<std::string> remote, local;
-    auto rs = target()->GetChildren(dir, io, &remote, dbg);
-    if (!rs.ok() && !Missing(rs)) return rs;
+    // A registered all-local SST directory never needs an object-store LIST.
+    // Metadata directories and directories with any remote history still
+    // merge the original backend.
+    const bool query_remote =
+        !AllLocalSstDirectory(dir) || RemoteDirectoryMayExist(dir);
+    IOStatus rs;
+    if (query_remote) {
+      rs = target()->GetChildren(dir, io, &remote, dbg);
+      if (!rs.ok() && !Missing(rs)) return rs;
+    } else {
+      rs = IOStatus::OK();
+    }
     auto ls = local_->GetChildren(dir, io, &local, dbg);
     if (!ls.ok() && !Missing(ls)) return ls;
-    if (!rs.ok() && !ls.ok()) return rs;
+    if (query_remote) {
+      if (!rs.ok() && !ls.ok()) return rs;
+    } else if (!ls.ok()) {
+      return ls;
+    }
     std::set<std::string> names;
-    for (const auto& name : remote) {
-      if (Internal(name)) continue;
-      if (!IsSst(name)) {
-        names.insert(name);
-        continue;
+    if (query_remote) {
+      for (const auto& name : remote) {
+        if (Internal(name)) continue;
+        if (!IsSst(name)) {
+          names.insert(name);
+          continue;
+        }
+        RegisterIfAbsent(ChildPath(dir, name), Remote);
+        auto e = Find(ChildPath(dir, name));
+        std::lock_guard<std::mutex> lock(e->mutex);
+        if (e->valid) names.insert(name);
       }
-      RegisterIfAbsent(ChildPath(dir, name), Remote);
-      auto e = Find(ChildPath(dir, name));
-      std::lock_guard<std::mutex> lock(e->mutex);
-      if (e->valid) names.insert(name);
     }
     // Only SST payloads belong to the optional local backend. WAL, MANIFEST,
     // log files and other metadata always come from the original namespace.
@@ -654,12 +764,11 @@ class TieredSstFileSystem final
     }
     {
       std::shared_lock<std::shared_mutex> lock(state_->mutex);
-      for (const auto& pair : state_->files)
-        if (Parent(pair.first) == dir) {
-          std::lock_guard<std::mutex> el(pair.second->mutex);
-          if (pair.second->valid && pair.second->current == Alias)
-            names.insert(Basename(pair.first));
-        }
+      for (const auto& pair : state_->files) {
+        if (Parent(pair.first) != dir) continue;
+        std::lock_guard<std::mutex> el(pair.second->mutex);
+        if (pair.second->valid) names.insert(Basename(pair.first));
+      }
     }
     out->assign(names.begin(), names.end());
     return IOStatus::OK();
@@ -687,6 +796,11 @@ class TieredSstFileSystem final
       auto s = LoadDirectory(path);
       if (!s.ok()) return s;
     }
+    {
+      std::lock_guard<std::mutex> lock(state_->remote_dir_mutex);
+      for (const auto& path : paths)
+        state_->sst_dirs.insert(DirectoryKey(path));
+    }
     return target()->RegisterDbPaths(paths);
   }
   Status UnregisterDbPaths(const std::vector<std::string>& paths) override {
@@ -705,17 +819,26 @@ class TieredSstFileSystem final
       SstOperationLocks operation({pair.first});
       pair.second->cancelled.store(true);
       std::lock_guard<std::mutex> lock(pair.second->mutex);
-      if (pair.second->scope_bytes)
-        pair.second->scope_bytes->fetch_sub(pair.second->accounted_bytes);
+      if (pair.second->scope) {
+        pair.second->scope->bytes.fetch_sub(pair.second->active_bytes,
+                                            std::memory_order_relaxed);
+        pair.second->scope->physical_bytes.fetch_sub(
+            pair.second->accounted_bytes, std::memory_order_relaxed);
+      }
       state_->local_bytes.fetch_sub(pair.second->accounted_bytes);
       state_->local_unknown.fetch_sub(pair.second->accounted_unknown);
       pair.second->accounted_bytes = pair.second->accounted_unknown = 0;
+      pair.second->active_bytes = 0;
     }
     {
       std::unique_lock<std::shared_mutex> lock(state_->mutex);
       for (auto& pair : entries) state_->files.erase(pair.first);
       state_->journals.erase(d);
       state_->loaded.erase(d);
+    }
+    {
+      std::lock_guard<std::mutex> lock(state_->remote_dir_mutex);
+      state_->remote_dirs.erase(d);
     }
     auto clean = local_->DeleteFile(d + "/" + kJournal, io, dbg);
     if (!clean.ok() && !Missing(clean)) return clean;
@@ -823,6 +946,9 @@ class TieredSstFileSystem final
       for (auto& c : e->copies)
         if (c != destination && c->present)
           c->retired.store(true, std::memory_order_release);
+      // Active capacity follows the published route; the retired local source
+      // remains in physical accounting until cleanup/readers release it.
+      ReaccountLocked(e);
     }
     s = Clean(e, io, dbg);
     Fill(e, result);
@@ -883,24 +1009,62 @@ class TieredSstFileSystem final
   // new output. The independent mutex avoids entry/routing-map lock inversion.
   void BindScopeLocked(const std::shared_ptr<Entry>& e,
                        const std::string& scope) {
-    if (scope.empty() || e->budget_scope == scope) return;
-    std::shared_ptr<std::atomic<uint64_t>> counter;
+    if (e->scope && e->budget_scope == scope) return;
+    std::shared_ptr<ScopeState> slot;
     {
       std::lock_guard<std::mutex> lock(state_->scope_mutex);
-      auto& slot = state_->scopes[scope];
-      if (!slot) slot = std::make_shared<std::atomic<uint64_t>>(0);
-      counter = slot;
+      auto& entry = state_->scopes[scope];
+      if (!entry) entry = std::make_shared<ScopeState>();
+      slot = entry;
     }
-    if (e->scope_bytes)
-      e->scope_bytes->fetch_sub(e->accounted_bytes, std::memory_order_relaxed);
-    counter->fetch_add(e->accounted_bytes, std::memory_order_relaxed);
+    if (e->scope) {
+      e->scope->bytes.fetch_sub(e->active_bytes, std::memory_order_relaxed);
+      e->scope->physical_bytes.fetch_sub(e->accounted_bytes,
+                                         std::memory_order_relaxed);
+    }
     e->budget_scope = scope;
-    e->scope_bytes = std::move(counter);
+    e->scope = std::move(slot);
+    e->scope->bytes.fetch_add(e->active_bytes, std::memory_order_relaxed);
+    e->scope->physical_bytes.fetch_add(e->accounted_bytes,
+                                       std::memory_order_relaxed);
+  }
+  void MarkRemoteDirectory(const std::string& name) {
+    if (name.empty()) return;
+    const auto dir = Parent(name);
+    std::lock_guard<std::mutex> lock(state_->remote_dir_mutex);
+    state_->remote_dirs.insert(dir);
+  }
+  bool RemoteDirectoryMayExist(const std::string& dir) const {
+    std::lock_guard<std::mutex> lock(state_->remote_dir_mutex);
+    return state_->remote_dirs.count(dir) != 0;
+  }
+  static bool PathContains(const std::string& parent,
+                           const std::string& child) {
+    if (parent.empty() || parent.size() > child.size()) return false;
+    if (child.compare(0, parent.size(), parent) != 0) return false;
+    return parent.size() == child.size() || parent == "/" ||
+           child[parent.size()] == '/';
+  }
+  // Only a registered CF path other than the DB/WAL directories can avoid the
+  // target listing. Metadata directories are always merged.
+  bool AllLocalSstDirectory(const std::string& dir) const {
+    if (db_dir_.empty() || PathContains(dir, db_dir_) ||
+        PathContains(dir, wal_dir_))
+      return false;
+    {
+      std::shared_lock<std::shared_mutex> lock(state_->mutex);
+      // Without a loaded local directory there is no proof that the target
+      // is free of historical remote SSTs; fall back to merging it.
+      if (state_->loaded.count(dir) == 0) return false;
+    }
+    std::lock_guard<std::mutex> lock(state_->remote_dir_mutex);
+    return state_->sst_dirs.count(dir) != 0;
   }
   // Called with this entry locked. Each identity owns its accounting delta,
   // so repeated recovery/cache registration cannot double-count a file.
   void ReaccountLocked(const std::shared_ptr<Entry>& e) {
     uint64_t bytes = 0, unknown = 0;
+    bool has_remote = e->valid && e->current == Remote;
     for (auto kind : {Local, Alias}) {
       if (e->copies[kind]->present) {
         if (e->size_known)
@@ -909,19 +1073,32 @@ class TieredSstFileSystem final
           ++unknown;
       }
     }
+    if (e->copies[Remote]->present) has_remote = true;
+    if (has_remote) MarkRemoteDirectory(e->name);
     if (e->stage_ready) {
       if (e->size_known)
         bytes += e->size;
       else
         ++unknown;
     }
-    if (e->scope_bytes) {
+    uint64_t active = 0;
+    if (e->valid && e->current != Remote && e->size_known &&
+        e->copies[e->current]->present) {
+      active = e->size;
+    }
+    if (e->scope) {
+      if (active > e->active_bytes)
+        e->scope->bytes.fetch_add(active - e->active_bytes,
+                                  std::memory_order_relaxed);
+      else if (active < e->active_bytes)
+        e->scope->bytes.fetch_sub(e->active_bytes - active,
+                                  std::memory_order_relaxed);
       if (bytes > e->accounted_bytes)
-        e->scope_bytes->fetch_add(bytes - e->accounted_bytes,
-                                  std::memory_order_relaxed);
+        e->scope->physical_bytes.fetch_add(bytes - e->accounted_bytes,
+                                           std::memory_order_relaxed);
       else if (bytes < e->accounted_bytes)
-        e->scope_bytes->fetch_sub(e->accounted_bytes - bytes,
-                                  std::memory_order_relaxed);
+        e->scope->physical_bytes.fetch_sub(e->accounted_bytes - bytes,
+                                           std::memory_order_relaxed);
     }
     if (bytes > e->accounted_bytes) {
       const auto delta = bytes - e->accounted_bytes;
@@ -943,6 +1120,190 @@ class TieredSstFileSystem final
                                       std::memory_order_relaxed);
     e->accounted_bytes = bytes;
     e->accounted_unknown = unknown;
+    e->active_bytes = active;
+    // Once active local bytes fall below the budget, capacity is reset and
+    // local outputs may resume. A completed drain is the normal reset point;
+    // this also covers deletion/reclamation without any blocking state.
+    if (e->scope && !e->scope->draining.load(std::memory_order_relaxed) &&
+        e->scope->remote_only.load(std::memory_order_relaxed)) {
+      const auto budget = e->scope->budget.load(std::memory_order_relaxed);
+      if (budget == 0 || e->scope->bytes.load(std::memory_order_relaxed) <
+                             budget) {
+        e->scope->remote_only.store(false, std::memory_order_release);
+        NotifyDrainWaiters();
+      }
+    }
+  }
+  void NotifyDrainWaiters() {
+    std::lock_guard<std::mutex> lock(state_->drain_mutex);
+    state_->drain_cv.notify_all();
+  }
+  // Starts one background drain per scope. The check and state transition are
+  // atomics; no routing/file lock is taken on the admission path.
+  void MaybeStartDrain(const std::shared_ptr<ScopeState>& scope) {
+    if (!scope) return;
+    if (scope->budget.load(std::memory_order_acquire) == 0 ||
+        local_.get() == target()) {
+      scope->remote_only.store(false, std::memory_order_release);
+      NotifyDrainWaiters();
+      return;
+    }
+    bool expected = false;
+    if (!scope->draining.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel)) {
+      scope->remote_only.store(true, std::memory_order_release);
+      return;
+    }
+    scope->remote_only.store(true, std::memory_order_release);
+    auto self = shared_from_this();
+    try {
+      std::thread([self, scope] { self->DrainScope(scope); }).detach();
+    } catch (...) {
+      scope->draining.store(false, std::memory_order_release);
+      scope->failed_transfers.fetch_add(1, std::memory_order_relaxed);
+      NotifyDrainWaiters();
+    }
+  }
+  // Copy every currently local SST of the scope to the original backend.
+  // Files are copied concurrently; per-SST lifecycle locks remain the only
+  // synchronization. The loop rescans after each batch so outputs that were
+  // already in flight when capacity was reached are included after their
+  // registration completes.
+  void DrainScope(std::shared_ptr<ScopeState> scope) {
+    unsigned backoff_ms = 1;
+    for (;;) {
+      std::vector<std::shared_ptr<Entry>> local;
+      {
+        std::shared_lock<std::shared_mutex> lock(state_->mutex);
+        for (const auto& item : state_->files) {
+          const auto& e = item.second;
+          std::lock_guard<std::mutex> entry_lock(e->mutex);
+          if (!e->valid || e->current == Remote || e->scope != scope ||
+              !e->size_known ||
+              e->writing.load(std::memory_order_acquire))
+            continue;
+          local.push_back(e);
+        }
+      }
+      if (local.empty() &&
+          scope->pending_local.load(std::memory_order_acquire) == 0) {
+        break;
+      }
+      if (local.empty()) {
+        // A local output is still being written or registered. Wait for the
+        // registration signal instead of copying a partial SST.
+        std::unique_lock<std::mutex> lock(state_->drain_mutex);
+        state_->drain_cv.wait_for(lock, std::chrono::milliseconds(10));
+        continue;
+      }
+      std::atomic<size_t> next{0};
+      std::atomic<unsigned> failed{0};
+      const size_t workers = std::min<size_t>(8, local.size());
+      std::vector<std::thread> threads;
+      threads.reserve(workers);
+      for (size_t worker = 0; worker < workers; ++worker) {
+        threads.emplace_back([this, &local, &next, &failed] {
+          for (;;) {
+            const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+            if (index >= local.size()) break;
+            auto entry = local[index];
+            std::string name;
+            {
+              std::lock_guard<std::mutex> entry_lock(entry->mutex);
+              if (!entry->valid || entry->current == Remote) continue;
+              name = entry->name;
+            }
+            SstTransferResult result;
+            auto s = Move(name, true, &result, IOOptions(), nullptr);
+            if (!s.ok() && !s.IsNotFound())
+              failed.fetch_add(1, std::memory_order_relaxed);
+          }
+        });
+      }
+      for (auto& thread : threads) thread.join();
+      if (failed.load(std::memory_order_relaxed) != 0) {
+        scope->failed_transfers.fetch_add(failed.load(std::memory_order_relaxed),
+                                          std::memory_order_relaxed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+        backoff_ms = std::min<unsigned>(1000, backoff_ms * 2);
+      } else {
+        backoff_ms = 1;
+      }
+    }
+    const uint64_t budget = scope->budget.load(std::memory_order_acquire);
+    if (budget == 0 ||
+        scope->bytes.load(std::memory_order_acquire) < budget) {
+      scope->remote_only.store(false, std::memory_order_release);
+    }
+    scope->draining.store(false, std::memory_order_release);
+    scope->completed_drains.fetch_add(1, std::memory_order_relaxed);
+    NotifyDrainWaiters();
+  }
+  void FillDrainStatus(const std::string& scope_name,
+                       SstDrainStatus* status) const {
+    *status = {};
+    status->local_bytes = state_->local_bytes.load(std::memory_order_relaxed);
+    status->local_peak_bytes =
+        state_->local_peak.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(state_->scope_mutex);
+    auto include = [&](const std::shared_ptr<ScopeState>& scope) {
+      if (!scope) return;
+      status->draining |= scope->draining.load(std::memory_order_relaxed);
+      status->remote_only |= scope->remote_only.load(std::memory_order_relaxed);
+      status->active_bytes +=
+          scope->bytes.load(std::memory_order_relaxed);
+      status->completed_drains +=
+          scope->completed_drains.load(std::memory_order_relaxed);
+      status->failed_transfers +=
+          scope->failed_transfers.load(std::memory_order_relaxed);
+    };
+    if (scope_name.empty()) {
+      for (const auto& item : state_->scopes) include(item.second);
+    } else {
+      auto found = state_->scopes.find(scope_name);
+      if (found != state_->scopes.end()) {
+        include(found->second);
+        status->local_bytes =
+            found->second->physical_bytes.load(std::memory_order_relaxed);
+        status->active_bytes =
+            found->second->bytes.load(std::memory_order_relaxed);
+      }
+    }
+  }
+  bool AnyDraining(const std::string& scope_name) const {
+    std::lock_guard<std::mutex> lock(state_->scope_mutex);
+    if (!scope_name.empty()) {
+      auto found = state_->scopes.find(scope_name);
+      return found != state_->scopes.end() &&
+             found->second->draining.load(std::memory_order_relaxed);
+    }
+    for (const auto& item : state_->scopes)
+      if (item.second->draining.load(std::memory_order_relaxed)) return true;
+    return false;
+  }
+  IOStatus WaitDrain(const std::string& scope_name, uint64_t timeout_ms,
+                     SstDrainStatus* status) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::unique_lock<std::mutex> lock(state_->drain_mutex);
+    for (;;) {
+      if (!AnyDraining(scope_name)) {
+        lock.unlock();
+        FillDrainStatus(scope_name, status);
+        return IOStatus::OK();
+      }
+      if (timeout_ms == 0) {
+        lock.unlock();
+        FillDrainStatus(scope_name, status);
+        return IOStatus::TimedOut("SST capacity migration still running");
+      }
+      if (state_->drain_cv.wait_until(lock, deadline) ==
+          std::cv_status::timeout) {
+        lock.unlock();
+        FillDrainStatus(scope_name, status);
+        return IOStatus::TimedOut("SST capacity migration still running");
+      }
+    }
   }
   static std::string Physical(const std::string& f, CopyKind kind) {
     return kind == Alias ? f + kAlias : f;
@@ -1361,12 +1722,15 @@ class TieredSstFileSystem final
   }
   std::shared_ptr<FileSystem> local_;
   std::shared_ptr<RoutingState> state_;
+  const std::string db_dir_;
+  const std::string wal_dir_;
 };
 }  // namespace
 std::shared_ptr<FileSystem> NewTieredSstFileSystem(
     const std::shared_ptr<FileSystem>& remote,
-    const std::shared_ptr<FileSystem>& local) {
-  return std::make_shared<TieredSstFileSystem>(remote, local);
+    const std::shared_ptr<FileSystem>& local, const std::string& db_dir,
+    const std::string& wal_dir) {
+  return std::make_shared<TieredSstFileSystem>(remote, local, db_dir, wal_dir);
 }
 namespace {
 TieredSstFileSystem* Routed(FileSystem* fs) {
@@ -1434,5 +1798,26 @@ IOStatus GetLocalSstSpace(FileSystem* fs, const std::string& directory,
                           LocalSstSpace* space) {
   auto* routed = Routed(fs);
   return routed ? routed->LocalSpace(directory, space) : Unsupported();
+}
+IOStatus GetSstDrainStatus(FileSystem* fs, const std::string& budget_scope,
+                           SstDrainStatus* status) {
+  if (!status) return IOStatus::InvalidArgument("null drain status");
+  auto* routed = Routed(fs);
+  if (!routed) {
+    *status = {};
+    return IOStatus::OK();
+  }
+  return routed->DrainStatus(budget_scope, status);
+}
+IOStatus WaitForSstDrain(FileSystem* fs, const std::string& budget_scope,
+                         uint64_t timeout_ms, SstDrainStatus* status) {
+  SstDrainStatus ignored;
+  if (!status) status = &ignored;
+  auto* routed = Routed(fs);
+  if (!routed) {
+    *status = {};
+    return IOStatus::OK();
+  }
+  return routed->WaitForDrain(budget_scope, timeout_ms, status);
 }
 }  // namespace ROCKSDB_NAMESPACE
