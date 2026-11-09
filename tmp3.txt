@@ -1,501 +1,240 @@
----------------------
--- TestCase Name  : clsm_redis_insert
--- TestCase No    : 1
--- TestCase Level : L1
--- Description    : logical cluster insert mode redistribute for clsm
--- Modified By    : g00881635, 2024-12-26
----------------------
-set enable_light_proxy = false;
-set enable_fast_query_shipping = off;
-set enable_roundrobin_random_start = false;
-CREATE SCHEMA clsm_redis_insert;
-SET current_schema = clsm_redis_insert;
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects1/build/regress/tmp_check/clsm_redis_insert.log
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d postgres -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects1/build/regress/tmp_check/clsm_redis_insert.log
--- START RESIZE: write group resize from (dn1,dn2) to (dn1, dn2, dn4)
--- STEP1: temporarily create an expanded node group
-set xc_maintenance_mode = on;
-CREATE NODE GROUP dst_resize_group WITH(datanode1, datanode2, datanode4) distribute from write_group;
-set xc_maintenance_mode = off;
-select gs_startup_kvstore('write_group');
- gs_startup_kvstore 
---------------------
- t
-(1 row)
-
-select gs_startup_kvstore('dst_resize_group');
- gs_startup_kvstore 
---------------------
- t
-(1 row)
-
--- create test TABLE
-\parallel on
---row table with data
-CREATE TABLE data_row (a int, b int) WITH (ORIENTATION = row) DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
---hstore + lsm + hash
-CREATE TABLE redis_opt_clsm_hash (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=all, enable_hstore_opt=on)
-    DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
---hstore + lsm + hash + part
-CREATE TABLE redis_opt_clsm_hash_part (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=all, enable_hstore_opt=on)
-DISTRIBUTE BY hash(a) TO GROUP dst_resize_group
-PARTITION BY RANGE(b) (
-    PARTITION P1 VALUES LESS THAN(20),
-    PARTITION P2 VALUES LESS THAN(40),
-    PARTITION P3 VALUES LESS THAN(MAXVALUE)
-);
-CREATE TABLE redis_opt_clsm_hash_2 (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=all, enable_hstore_opt=on)
-DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
-CREATE TABLE redis_opt_clsm_hash_part_2 (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=all, enable_hstore_opt=on)
-DISTRIBUTE BY hash(a) TO GROUP dst_resize_group
-PARTITION BY RANGE(b) (
-    PARTITION P1 VALUES LESS THAN(20),
-    PARTITION P2 VALUES LESS THAN(40),
-    PARTITION P3 VALUES LESS THAN(MAXVALUE)
-);
-\parallel off
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_pkey" for table "redis_opt_clsm_hash"
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_part_pkey" for table "redis_opt_clsm_hash_part"
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_part_2_pkey" for table "redis_opt_clsm_hash_part_2"
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_2_pkey" for table "redis_opt_clsm_hash_2"
---TODO: AtExecSubCluster need to modify to satify moving data on OBS
-set enable_cluster_resize = on;
-ALTER TABLE redis_opt_clsm_hash TO GROUP write_group;
-ALTER TABLE redis_opt_clsm_hash_2 TO GROUP write_group;
-ALTER TABLE redis_opt_clsm_hash_part TO GROUP write_group;
-ALTER TABLE redis_opt_clsm_hash_part_2 TO GROUP write_group;
-set enable_cluster_resize = off;
---recovery nodenums = 2
-set xc_maintenance_mode = on;
-ALTER TABLE redis_opt_clsm_hash set (nodenums=2);
-ALTER TABLE redis_opt_clsm_hash_2 set (nodenums=2);
-ALTER TABLE redis_opt_clsm_hash_part set (nodenums=2);
-ALTER TABLE redis_opt_clsm_hash_part_2 set (nodenums=2);
-set xc_maintenance_mode = off;
-UPDATE pgxc_class SET redistributed='n';
---insert data
-insert into data_row values (generate_series(1, 24), 1);
-\parallel on
-insert into redis_opt_clsm_hash select * from data_row order by a;
-insert into redis_opt_clsm_hash_part values(generate_series(0, 15), generate_series(0,15));
-insert into redis_opt_clsm_hash_part values(generate_series(51,66), generate_series(51,66));
-\parallel off
-select hstore_full_merge('redis_opt_clsm_hash');
- hstore_full_merge 
--------------------
-                13
-(1 row)
-
-select hstore_full_merge('redis_opt_clsm_hash_part');
- hstore_full_merge 
--------------------
-                21
-(1 row)
-
--- delete for form deletebitmap
-delete from redis_opt_clsm_hash where a = 2;
-delete from redis_opt_clsm_hash_part where a = 2;
--- check data OK
-select count(*) from data_row;
- count 
--------
-    24
-(1 row)
-
-select count(*) from redis_opt_clsm_hash;
- count 
--------
-    23
-(1 row)
-
-select count(*) from redis_opt_clsm_hash_part;
- count 
--------
-    31
-(1 row)
-
--- check index explain ok
-set enable_seqscan=off;
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
- count 
--------
-    19
-(1 row)
-
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where b > 5;
- count 
--------
-     0
-(1 row)
-
-select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
- count 
--------
-    26
-(1 row)
-
-select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where b > 5;
- count 
--------
-    26
-(1 row)
-
-set enable_seqscan=on;
--- END RESIZE
-UPDATE pgxc_group SET in_redistribution='t' WHERE group_name='dst_resize_group';
-UPDATE pgxc_group SET in_redistribution='y' WHERE group_name='write_group';
--- check nodenums before redis
-SELECT option FROM (SELECT unnest(reloptions) AS option FROM pg_class WHERE relname = 'redis_opt_clsm_hash') AS options WHERE option LIKE 'nodenums%';
-   option   
-------------
- nodenums=2
-(1 row)
-
-select gs_startup_kvstore('dst_resize_group');
- gs_startup_kvstore 
---------------------
- t
-(1 row)
-
-vacuum full redis_opt_clsm_hash;
-ERROR:  vacuum full tuple count mismatch on CN
-DETAIL:  table redis_opt_clsm_hash: before vacFull=23, after vacFull=0
-alter table redis_opt_clsm_hash_part_2 exchange partition (P1) with table redis_opt_clsm_hash_2;
-drop table redis_opt_clsm_hash_part_2;
-drop table redis_opt_clsm_hash_2;
--- STEP2: execute gs_redis
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_redis -p 48669 -r -d postgres -m insert -j 6 2>/ssd2/wx1485003/projects1/build/regress/tmp_check/clsm_redis_insert.log ; echo $?
-2
--- After redis, during DURING phase (two vgroups coexist), query cudesc and delta tables directly on DN
--- This verifies the vgroup selection fix for KVStore scan during redistribution
-\! oid=$(/ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -t -A -c "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_opt_clsm_hash' AND n.nspname = 'clsm_redis_insert'") && /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -c "EXECUTE DIRECT ON(datanode1) 'SELECT count(*) FROM cstore.pg_cudesc_${oid};'" && /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -c "EXECUTE DIRECT ON(datanode1) 'SELECT count(*) FROM cstore.pg_hstore_delta_${oid};'"
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-ERROR:  pooler: failed to send set 1 handles.
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-ERROR:  pooler: failed to send set 1 handles.
--- Query partition P1 cudesc and delta during DURING phase
-\! p=$(/ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -t -A -c "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_opt_clsm_hash_part' AND n.nspname = 'clsm_redis_insert'") && o=$(/ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -t -A -c "SELECT oid FROM pg_partition WHERE parentid=${p} AND parttype='p' ORDER BY oid LIMIT 1") && echo ${o}>/tmp/p_oid
-\! o=$(cat /tmp/p_oid) && /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -c "EXECUTE DIRECT ON(datanode1) 'SELECT count(*) FROM cstore.pg_cudesc_part_${o};'" && /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -c "EXECUTE DIRECT ON(datanode1) 'SELECT count(*) FROM cstore.pg_hstore_delta_part_${o};'"
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-ERROR:  pooler: failed to send set 1 handles.
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-ERROR:  pooler: failed to send set 1 handles.
-\! rm -f /tmp/p_oid
--- set guc lsm_offline_elastic=finish (online: after gs_redis)
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=finish" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=finish" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
--- STEP3: drop temp expanded node group
--- Optimized online redistribution flow: waitAllLsmTableLocks before shutDownKVStore
-SET xc_maintenance_mode=on;
-select pgxc_wait_all_lsm_table_locks('write_group');
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-CONTEXT:  referenced column: pgxc_wait_all_lsm_table_locks
-WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
-.
-CONTEXT:  referenced column: pgxc_wait_all_lsm_table_locks
-ERROR:  pooler: failed to send set 2 handles.
-CONTEXT:  referenced column: pgxc_wait_all_lsm_table_locks
-select gs_shutdown_kvstore('write_group');
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-CONTEXT:  referenced column: gs_shutdown_kvstore
-WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
-.
-CONTEXT:  referenced column: gs_shutdown_kvstore
-ERROR:  pooler: failed to send set 2 handles.
-CONTEXT:  referenced column: gs_shutdown_kvstore
-ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_resize_group;
-ALTER NODE GROUP "write_group" COPY VGROUPID FROM dst_resize_group;
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
-SET
-ALTER NODE GROUP
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
-SET
-ALTER NODE GROUP
-DROP NODE GROUP dst_resize_group DISTRIBUTE FROM write_group;
-ERROR:  cannot drop 'dst_resize_group' because other objects depend on it
-SET xc_maintenance_mode=off;
--- set guc lsm_offline_elastic=on (restore)
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-select gs_startup_kvstore('write_group');
-Cancel request sent
-WARNING:  Can not connect to all GTMs and then retry(1 times).
-WARNING:  Can not connect to all GTMs and then retry(1 times).
-FATAL:  terminating connection due to administrator command.
-FATAL:  terminating connection due to administrator command.
-connection to server was lost
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
----------------------
--- TestCase Name  : clsm_redis_insert
--- TestCase No    : 1
--- TestCase Level : L1
--- Description    : logical cluster insert mode redistribute for clsm
--- Modified By    : g00881635, 2024-12-26
----------------------
-
-set enable_light_proxy = false;
-set enable_fast_query_shipping = off;
-set enable_roundrobin_random_start = false;
-
-CREATE SCHEMA clsm_redis_insert;
-SET current_schema = clsm_redis_insert;
-
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects1/build/regress/tmp_check/clsm_redis_insert.log
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d postgres -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects1/build/regress/tmp_check/clsm_redis_insert.log
-
--- START RESIZE: write group resize from (dn1,dn2) to (dn1, dn2, dn4)
--- STEP1: temporarily create an expanded node group
-set xc_maintenance_mode = on;
-CREATE NODE GROUP dst_resize_group WITH(datanode1, datanode2, datanode4) distribute from write_group;
-set xc_maintenance_mode = off;
-select gs_startup_kvstore('write_group');
-select gs_startup_kvstore('dst_resize_group');
--- create test TABLE
-\parallel on
---row table with data
-CREATE TABLE data_row (a int, b int) WITH (ORIENTATION = row) DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
-
---hstore + lsm + hash
-CREATE TABLE redis_opt_clsm_hash (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=all, enable_hstore_opt=on)
-    DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
-
---hstore + lsm + hash + part
-CREATE TABLE redis_opt_clsm_hash_part (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=all, enable_hstore_opt=on)
-DISTRIBUTE BY hash(a) TO GROUP dst_resize_group
-PARTITION BY RANGE(b) (
-    PARTITION P1 VALUES LESS THAN(20),
-    PARTITION P2 VALUES LESS THAN(40),
-    PARTITION P3 VALUES LESS THAN(MAXVALUE)
-);
-
-CREATE TABLE redis_opt_clsm_hash_2 (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=all, enable_hstore_opt=on)
-DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
-
-CREATE TABLE redis_opt_clsm_hash_part_2 (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=all, enable_hstore_opt=on)
-DISTRIBUTE BY hash(a) TO GROUP dst_resize_group
-PARTITION BY RANGE(b) (
-    PARTITION P1 VALUES LESS THAN(20),
-    PARTITION P2 VALUES LESS THAN(40),
-    PARTITION P3 VALUES LESS THAN(MAXVALUE)
-);
-\parallel off
-
---TODO: AtExecSubCluster need to modify to satify moving data on OBS
-set enable_cluster_resize = on;
-ALTER TABLE redis_opt_clsm_hash TO GROUP write_group;
-ALTER TABLE redis_opt_clsm_hash_2 TO GROUP write_group;
-ALTER TABLE redis_opt_clsm_hash_part TO GROUP write_group;
-ALTER TABLE redis_opt_clsm_hash_part_2 TO GROUP write_group;
-set enable_cluster_resize = off;
-
---recovery nodenums = 2
-set xc_maintenance_mode = on;
-ALTER TABLE redis_opt_clsm_hash set (nodenums=2);
-ALTER TABLE redis_opt_clsm_hash_2 set (nodenums=2);
-ALTER TABLE redis_opt_clsm_hash_part set (nodenums=2);
-ALTER TABLE redis_opt_clsm_hash_part_2 set (nodenums=2);
-set xc_maintenance_mode = off;
-
-UPDATE pgxc_class SET redistributed='n';
-
---insert data
-insert into data_row values (generate_series(1, 24), 1);
-\parallel on
-insert into redis_opt_clsm_hash select * from data_row order by a;
-insert into redis_opt_clsm_hash_part values(generate_series(0, 15), generate_series(0,15));
-insert into redis_opt_clsm_hash_part values(generate_series(51,66), generate_series(51,66));
-\parallel off
-
-select hstore_full_merge('redis_opt_clsm_hash');
-select hstore_full_merge('redis_opt_clsm_hash_part');
-
--- delete for form deletebitmap
-delete from redis_opt_clsm_hash where a = 2;
-delete from redis_opt_clsm_hash_part where a = 2;
-
--- check data OK
-select count(*) from data_row;
-select count(*) from redis_opt_clsm_hash;
-select count(*) from redis_opt_clsm_hash_part;
-
--- check index explain ok
-set enable_seqscan=off;
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where b > 5;
-select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
-select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where b > 5;
-set enable_seqscan=on;
--- END RESIZE
-
-UPDATE pgxc_group SET in_redistribution='t' WHERE group_name='dst_resize_group';
-UPDATE pgxc_group SET in_redistribution='y' WHERE group_name='write_group';
-
--- check nodenums before redis
-SELECT option FROM (SELECT unnest(reloptions) AS option FROM pg_class WHERE relname = 'redis_opt_clsm_hash') AS options WHERE option LIKE 'nodenums%';
-
-select gs_startup_kvstore('dst_resize_group');
-
-vacuum full redis_opt_clsm_hash;
-alter table redis_opt_clsm_hash_part_2 exchange partition (P1) with table redis_opt_clsm_hash_2;
-drop table redis_opt_clsm_hash_part_2;
-drop table redis_opt_clsm_hash_2;
-
--- STEP2: execute gs_redis
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_redis -p 48669 -r -d postgres -m insert -j 6 2>/ssd2/wx1485003/projects1/build/regress/tmp_check/clsm_redis_insert.log ; echo $?
-
--- After redis, during DURING phase (two vgroups coexist), query cudesc and delta tables directly on DN
--- This verifies the vgroup selection fix for KVStore scan during redistribution
-\! oid=$(/ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -t -A -c "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_opt_clsm_hash' AND n.nspname = 'clsm_redis_insert'") && /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -c "EXECUTE DIRECT ON(datanode1) 'SELECT count(*) FROM cstore.pg_cudesc_${oid};'" && /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -c "EXECUTE DIRECT ON(datanode1) 'SELECT count(*) FROM cstore.pg_hstore_delta_${oid};'"
-
--- Query partition P1 cudesc and delta during DURING phase
-\! p=$(/ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -t -A -c "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_opt_clsm_hash_part' AND n.nspname = 'clsm_redis_insert'") && o=$(/ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -t -A -c "SELECT oid FROM pg_partition WHERE parentid=${p} AND parttype='p' ORDER BY oid LIMIT 1") && echo ${o}>/tmp/p_oid
-\! o=$(cat /tmp/p_oid) && /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -c "EXECUTE DIRECT ON(datanode1) 'SELECT count(*) FROM cstore.pg_cudesc_part_${o};'" && /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -c "EXECUTE DIRECT ON(datanode1) 'SELECT count(*) FROM cstore.pg_hstore_delta_part_${o};'"
-\! rm -f /tmp/p_oid
-
--- set guc lsm_offline_elastic=finish (online: after gs_redis)
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=finish" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=finish" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
-
--- STEP3: drop temp expanded node group
--- Optimized online redistribution flow: waitAllLsmTableLocks before shutDownKVStore
-SET xc_maintenance_mode=on;
-select pgxc_wait_all_lsm_table_locks('write_group');
-select gs_shutdown_kvstore('write_group');
-
-ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_resize_group;
-ALTER NODE GROUP "write_group" COPY VGROUPID FROM dst_resize_group;
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
-DROP NODE GROUP dst_resize_group DISTRIBUTE FROM write_group;
-SET xc_maintenance_mode=off;
-
--- set guc lsm_offline_elastic=on (restore)
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-
-select gs_startup_kvstore('write_group');
-
--- check nodenums after redis
-SELECT option FROM (SELECT unnest(reloptions) AS option FROM pg_class WHERE relname = 'redis_opt_clsm_hash') AS options WHERE option LIKE 'nodenums%';
-
--- check data OK
-select count(*) from data_row;
-select count(*) from redis_opt_clsm_hash;
-execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
-execute direct on(datanode2) 'select count(*) from redis_opt_clsm_hash;';
-execute direct on(datanode4) 'select count(*) from redis_opt_clsm_hash;';
-select count(*) from redis_opt_clsm_hash_part;
-execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
-execute direct on(datanode2) 'select count(*) from redis_opt_clsm_hash_part;';
-execute direct on(datanode4) 'select count(*) from redis_opt_clsm_hash_part;';
-
--- check index explain ok
-set enable_seqscan=off;
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where b > 5;
-select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
-select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where b > 5;
-set enable_seqscan=on;
--- END RESIZE
-
--- START SHRINK: write group shrink from (dn1, dn2, dn4) to (dn1, dn2)
--- STEP1: temporarily create a shrink node group
-set xc_maintenance_mode = on;
-CREATE NODE GROUP dst_shrink_group WITH(datanode1, datanode2) distribute from write_group;
-
-select gs_startup_kvstore('dst_shrink_group');
--- STEP2: execute gs_redis
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_redis -p 48669 -r -d postgres -m read-only -j 6 2>/ssd2/wx1485003/projects1/build/regress/tmp_check/clsm_redis_insert_shrink.log ; echo $?
-
--- set guc lsm_offline_elastic=finish (online: after gs_redis)
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=finish" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=finish" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
-
--- check nodenums after redis
-SELECT option FROM (SELECT unnest(reloptions) AS option FROM pg_class WHERE relname = 'redis_opt_clsm_hash') AS options WHERE option LIKE 'nodenums%';
-
--- STEP3: drop temp shrink node group
--- Optimized online redistribution flow: waitAllLsmTableLocks before shutDownKVStore
-SET xc_maintenance_mode=on;
-select pgxc_wait_all_lsm_table_locks('write_group');
-select gs_shutdown_kvstore('write_group');
-
-ALTER NODE GROUP write_group COPY BUCKETS FROM dst_shrink_group;
-ALTER NODE GROUP "write_group" COPY VGROUPID FROM dst_shrink_group;
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
-DROP NODE GROUP dst_shrink_group DISTRIBUTE FROM write_group;
-SET xc_maintenance_mode=off;
-
--- set guc lsm_offline_elastic=on (restore)
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-
-select gs_startup_kvstore('write_group');
-
--- check data OK
-select count(*) from data_row;
-select count(*) from redis_opt_clsm_hash;
-execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
-execute direct on(datanode2) 'select count(*) from redis_opt_clsm_hash;';
-select count(*) from redis_opt_clsm_hash_part;
-execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
-execute direct on(datanode2) 'select count(*) from redis_opt_clsm_hash_part;';
-
--- check index explain ok
-set enable_seqscan=off;
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where b > 5;
-select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
-select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where b > 5;
-set enable_seqscan=on;
--- END RESIZE
-
--- drop and clean
-DROP SCHEMA clsm_redis_insert CASCADE;
-RESET CURRENT_SCHEMA;
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib64/libthread_db.so.1".
+Core was generated by `/ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/b'.
+Program terminated with signal SIGABRT, Aborted.
+#0  0x00007fde7bf11387 in raise () from /lib64/libc.so.6
+[Current thread is 1 (Thread 0x7fde1140f700 (LWP 30523))]
+(gdb) bt full
+#0  0x00007fde7bf11387 in raise () from /lib64/libc.so.6
+No symbol table info available.
+#1  0x00007fde7bf12a78 in abort () from /lib64/libc.so.6
+No symbol table info available.
+#2  0x000000000175b536 in ExceptionalCondition (conditionName=0x6837368 "!(m_dbInfos.size() == 1 && m_cfHandles.size() == 1 && txnInfoVec.size() == 1)", 
+    errorType=0x6837298 "FailedAssertion", fileName=0x68372ce "kv_delta.cpp", lineNumber=39) at /ssd2/wx1485003/projects1/gaussdb/Code/src/common/assert/assert.cpp:25
+No locals.
+#3  0x0000000001cb7fe5 in KVDelta::GetAllVersionDeltaData (this=0x7fde113409f0, bucketId=4, rOpt=...)
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/access/kvstore/kv_delta.cpp:39
+        __func__ = "GetAllVersionDeltaData"
+        txnInfoVec = {<rtl::vector_base<rtl::vector<KVDBTxnInfo*, AllocatorOnMemoryContext<KVDBTxnInfo*, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>, KVDBTxnInfo*, false, (rtl::ExceptionPolicy)1>> = {
+            _vptr.vector_base = 0x682d348 <vtable for rtl::vector<KVDBTxnInfo*, AllocatorOnMemoryContext<KVDBTxnInfo*, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>+16>, static ExceptionPolicyVal = rtl::EP_THROW, buffer_ = 0x0, end_ = 0x0, capacity_ = 0}, alloc_ = {static ExceptionPolicyVal = <optimized out>, m_context = 0x7fde4311db40}}
+        iter = 0x7fde113409f0
+#4  0x0000000004216b49 in GetAllVersionBucketDeltaScanIter (rel=0x7fddfd85b230, deltaRel=0x7fde022a0c90, bucketId=4, scanDesc=0x7fddf92c6060)
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/access/clsm/clsmdelta.cpp:215
+        relfilenode = {spcNode = 2147485072, dbNode = 2147483883, relNode = 2147485557}
+        deltaPackRange = {<std::__pair_base<KVPack::IndexBinpacking, KVPack::IndexBinpacking>> = {<No data fields>}, first = {
+            buf_ = {<rtl::vector_base<rtl::vector<KVPack::IndexBinpacking::NoInit, AllocatorOnMemoryContext<KVPack::IndexBinpacking::NoInit, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>, KVPack::IndexBinpacking::NoInit, false, (rtl::ExceptionPolicy)1>> = {
+                _vptr.vector_base = 0x6484d68 <vtable for rtl::vector<KVPack::IndexBinpacking::NoInit, AllocatorOnMemoryContext<KVPack::IndexBinpacking::NoInit, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>+16>, static ExceptionPolicyVal = rtl::EP_THROW, buffer_ = 0x7fdd83f91020, end_ = 0x7fdd83f91028, capacity_ = 128}, alloc_ = {
+                static ExceptionPolicyVal = <optimized out>, m_context = 0x7fddfd555c50}}}, second = {
+            buf_ = {<rtl::vector_base<rtl::vector<KVPack::IndexBinpacking::NoInit, AllocatorOnMemoryContext<KVPack::IndexBinpacking::NoInit, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>, KVPack::IndexBinpacking::NoInit, false, (rtl::ExceptionPolicy)1>> = {
+                _vptr.vector_base = 0x6484d68 <vtable for rtl::vector<KVPack::IndexBinpacking::NoInit, AllocatorOnMemoryContext<KVPack::IndexBinpacking::NoInit, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>+16>, static ExceptionPolicyVal = rtl::EP_THROW, buffer_ = 0x7fdd83f910e0, end_ = 0x7fdd83f910e8, capacity_ = 128}, alloc_ = {
+                static ExceptionPolicyVal = <optimized out>, m_context = 0x7fddfd555c50}}}}
+        __func__ = "GetAllVersionBucketDeltaScanIter"
+        vgroupId = 856204978357059584
+        kvDelta = {<KVHandle> = {<BaseObject> = {<No data fields>}, _vptr.KVHandle = 0x6837f88 <vtable for KVDelta+16>, 
+            m_dbInfos = {<rtl::vector_base<rtl::vector<KVDBInfo*, AllocatorOnMemoryContext<KVDBInfo*, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>, KVDBInfo*, false, (rtl::ExceptionPolicy)1>> = {
+                _vptr.vector_base = 0x682d3c8 <vtable for rtl::vector<KVDBInfo*, AllocatorOnMemoryContext<KVDBInfo*, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>+16>, static ExceptionPolicyVal = rtl::EP_THROW, buffer_ = 0x0, end_ = 0x0, capacity_ = 0}, alloc_ = {static ExceptionPolicyVal = <optimized out>, m_context = 0x7fddfd555c50}}, 
+            m_cfHandles = {<rtl::vector_base<rtl::vector<rocksdb::ColumnFamilyHandle*, AllocatorOnMemoryContext<rocksdb::ColumnFamilyHandle*, (rtl::ExceptionPolicy)0>, false, (--Type <RET> for more, q to quit, c to continue without paging--c
+rtl::ExceptionPolicy)1>, rocksdb::ColumnFamilyHandle*, false, (rtl::ExceptionPolicy)1>> = {
+                _vptr.vector_base = 0x682d408 <vtable for rtl::vector<rocksdb::ColumnFamilyHandle*, AllocatorOnMemoryContext<rocksdb::ColumnFamilyHandle*, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>+16>, static ExceptionPolicyVal = rtl::EP_THROW, buffer_ = 0x0, end_ = 0x0, capacity_ = 0}, alloc_ = {
+                static ExceptionPolicyVal = <optimized out>, m_context = 0x7fddfd555c50}}, m_kvStore = 0x7fde01a32070, m_kvstoreType = NORMAL_KV}, 
+          isKvstoreLockAcquired = false}
+        iter = 0x3f59acc <MemoryContextSwitchTo(MemoryContextData*)+17>
+#5  0x0000000004219874 in DeltaAllVersionScanGetNext (scanDesc=0x7fddf92c6060) at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/access/clsm/clsmdelta.cpp:554
+        oldContext = 0x7fddfd555170
+        iter = 0x7fdd84045000
+        context = {m_oldMemContext = 0x25}
+        msgCursor = 0x0
+        resultData = 0x7fde6b754660
+        entry = {key = {data_ = 0x40111340c17 <error: Cannot access memory at address 0x40111340c17>, size_ = 140591417897520}, value = {
+            data_ = 0x7fde11340c18 "``,\371\335\177", size_ = 140591344787552}, xmin = 328, xmin_type = (unknown: 0x4), xmax = 140591344791648, 
+          xmax_type = (rocksdb::SequenceType::XID | unknown: 0x24)}
+        tupleData = 0x7fdd8403d430 "\001\004"
+        __func__ = "DeltaAllVersionScanGetNext"
+#6  0x000000000421aa30 in DeltaScanGetNext (scanDesc=0x7fddf92c6060) at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/access/clsm/clsmdelta.cpp:789
+No locals.
+#7  0x00000000019b273b in HtapBufferSeqMgr::RecoverFromDelta (rel=0x7fddfd85b230, deltaRel=0x7fde022a0c90)
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/access/cstore/cstore_htap_buffer_seqmgr.cpp:128
+        maxSeq = 1
+        ctl = {num_partitions = 0, ssize = 0, dsize = 0, max_dsize = 0, ffactor = 0, keysize = 4, entrysize = 4, hash = 0x3385be2 <oid_hash(void const*, unsigned long)>, 
+          match = 0x19b9a73 <OidMatch(void const*, void const*, unsigned long)>, keycopy = 0x0, alloc = 0x0, dealloc = 0x0, hcxt = 0x7fddfd555170, hctl = 0x0}
+        __func__ = "RecoverFromDelta"
+        deltaCus = 0x7fddf92a2060
+        scanDesc = 0x7fddf92c6060
+        resultTuple = 0x7fdd83f90060
+#8  0x00000000019b27e0 in HtapBufferSeqMgr::RecoverRel (rel=0x7fddfd85b230, deltaRel=0x7fde022a0c90)
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/access/cstore/cstore_htap_buffer_seqmgr.cpp:157
+        tmpCnxt = 0x7fddfd555170
+        oldCnxt = 0x7fddfd5546c0
+        maxSeq = 26945913
+        found = false
+        partitionLock = 32734
+        entry = 0x12da6cc6f060
+        __func__ = "RecoverRel"
+#9  0x00000000019772aa in HtapAccess::BaseInit (this=0x7fddf92ea070, rel=0x7fddfd85b230, oprType=HTAP_SCAN, snapshot=0x7fdd8419f8c0, initType=INIT_CSTORE_SCAN_TYPE)
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/access/cstore/cstore_htap_am.cpp:175
+        indexOids = 0x7fdd83fd58e0
+        __func__ = "BaseInit"
+#10 0x000000000198c1b2 in HtapScanDeltaOpt::Init (this=0x7fddf92ea070, rel=0x7fddfd85b230, proj=0x7fdd8402f010, snapshot=0x7fdd8419f8c0, cstorePtr=0x7fdd83fb35b0, 
+    turboPlan=true) at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/access/cstore/cstore_htap_am_opt.cpp:319
+        desc = 0x7fddf92ea070
+        newMemCnxt = {m_oldMemContext = 0x200000000}
+#11 0x00000000018cf0c2 in CStore::InitScanObj (this=0x7fdd83fb35b0, state=0x7fddf9291060)
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/access/cstore/cstore_am_opt.cpp:252
+        proj = 0x7fdd8402f010
+#12 0x00000000018ce642 in CStore::InitScan4StorageOpt (this=0x7fdd83fb35b0, state=0x7fddf9291060)
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/access/cstore/cstore_am_opt.cpp:114
+        __func__ = "InitScan4StorageOpt"
+#13 0x00000000017bda56 in CStore::InitCStoreScanInner (this=0x7fdd83fb35b0, state=0x7fddf9291060, isIndex=false, snapshot=0x7fddfd83f330)
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/access/cstore/cstore_am.cpp:937
+        __func__ = "InitCStoreScanInner"
+#14 0x00000000017bee4e in CStore::InitScan (this=0x7fdd83fb35b0, pState=0x7fddf9291060, isIndex=false, scanDelta=true, scanType=CSTORE_SCAN_NORMAL, 
+    initType=INIT_CSTORE_SCAN_TYPE, snapshot=0x7fddfd83f330) at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/access/cstore/cstore_am.cpp:1077
+        state = 0x7fddf9291060
+        newMemCnxt = {m_oldMemContext = 0x7fddfd554060}
+        colNums = 2
+#15 0x0000000002d3464b in ExecInitCStoreScan (node=0x7fddfd882060, parentHeapRel=0x0, estate=0x7fddf928d060, eflags=16, isIndexScan=false, indexFlag=false, 
+    codegenInUplevel=false) at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/executor/vecexecutor/vecnode/scan/veccstore.cpp:1476
+        scanstate = 0x7fddf9291060
+        planstate = 0x7fddf9291060
+        tsc = 0x0
+        initType = INIT_CSTORE_SCAN_TYPE
+        llvmCodeGen = 0x0
+        considerCodegen = false
+        llvmUsed = false
+        __func__ = "ExecInitCStoreScan"
+        applyInitOptimize = true
+        jitted_vectarget = 0x0
+#16 0x0000000002a5b7d0 in ExecInitNode (node=0x7fddfd882060, estate=0x7fddf928d060, eflags=16)
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/executor/rowexecutor/execProcnode.cpp:1443
+        nodeContext = 0x7fddfd554060
+        queryContext = 0x7fddfd49e060
+        oldContext = 0x7fddfd49e060
+        result = 0x0
+        __func__ = "ExecInitNode"
+        subps = 0x7fde113410d0
+        needInstr = false
+        rowsOnlyInstr = false
+#17 0x0000000002cab2fb in ExecInitVecAggregation (node=0x7fddfd840060, estate=0x7fddf928d060, eflags=16)
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/executor/vecexecutor/vecnode/agg/vecagg.cpp:196
+        aggstate = 0x7fddf928f060
+        outerPlan = 0x7fddfd882060
+        numaggs = 32734
+#18 0x0000000002a5b85a in ExecInitNode (node=0x7fddfd840060, estate=0x7fddf928d060, eflags=16)
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/executor/rowexecutor/execProcnode.cpp:1457
+        nodeContext = 0x7fddfd49e060
+        queryContext = 0x7fddfd49e640
+        oldContext = 0x7fddfd49e640
+        result = 0x0
+        __func__ = "ExecInitNode"
+        subps = 0x7fde113411f0
+        needInstr = false
+        rowsOnlyInstr = false
+#19 0x0000000002ad0e6f in InitPlan (queryDesc=0x7fde11d0c860, eflags=16) at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/executor/rowexecutor/exec_main_start.cpp:632
+        operation = CMD_SELECT
+        plannedstmt = 0x7fddfdbd6060
+        plan = 0x7fddfd840060
+        rangeTable = 0x7fddfd8826a0
+        estate = 0x7fddf928d060
+        i = 1
+        __func__ = "InitPlan"
+        plan_start_time = 1794209924
+        plan_end_time = 1794209924
+        planstate = 0x200
+        tupType = 0x260
+#20 0x0000000002acfa32 in standard_ExecutorStart (queryDesc=0x7fde11d0c860, eflags=16)
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/executor/rowexecutor/exec_main_start.cpp:252
+        estate = 0x7fddf928d060
+        oldcontext = 0x7fddfd88bdf0
+        starttime = {tv_sec = 1794209924, tv_usec = 137137}
+        totaltime = 0
+        __func__ = "standard_ExecutorStart"
+#21 0x0000000002acf59f in ExecutorStart (queryDesc=0x7fde11d0c860, eflags=0) at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/executor/rowexecutor/exec_main_start.cpp:107
+No locals.
+#22 0x00000000024453cf in PortalStart (portal=0x7fde02293060, params=0x0, eflags=0, snapshot=0x0) at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/tcop/pquery.cpp:743
+        save_exception_stack = 0x0
+        save_context_stack = 0x0
+        save_exceptionLevel = 1
+        save_catchLevel = 0
+        catchedException = false
+        saveActivePortal = 0x0
+        saveResourceOwner = 0x7fddf3e9fe20
+        savePortalContext = 0x0
+        oldContext = 0x7fde0223fe20
+        queryDesc = 0x7fde11d0c860
+        myeflags = 0
+        ps = 0x7fddfdbd6060
+        instrument_option = 0
+        __func__ = "PortalStart"
+#23 0x000000000326eeff in ExecOneSimplePlan (plan=0x7fddfdbd6060)
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/executor/distributed_framework/stream/streamMain.cpp:425
+        completionTag = "\000\035\351w\336\177\000\000\000\000\000\000\000\000\000\000\340\0244\021\336\177\000\000\bB=\002\000\000\000\000\000\0254\021\336\177\000\000 \",\371\335\177\000\000\000\000\000\000\000\000\000\000\240&\210\375\000\000\000"
+        commandTag = 0x758c1fb "SELECT"
+        __func__ = "ExecOneSimplePlan"
+        oldcontext = 0x7fddfd8424a0
+        portal = 0x7fde02293060
+        format = 0
+        receiver = 0x7fde11341510
+#24 0x000000000326f201 in ExecSimplePlan (plan=0x7fddfdbd6060) at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/executor/distributed_framework/stream/streamMain.cpp:562
+        msec_str = "\000\000\000\000\000\000\000\000 \223\206\001\000\000\000\000``\275\375\335\177\000\000\000\035\351w\336\177\000"
+        __func__ = "ExecSimplePlan"
+#25 0x000000000243d1cf in PostgresMain (argc=1, argv=0x7fddfd969160, dbname=0x7fddfd31c5f0 "regression", username=0x7fddfd31c550 "wx1485003")
+    at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/tcop/postgres.cpp:8873
+        oLen_msg = 7060
+        cLen_msg = 3680
+        plan_string = 0x0
+        old_cxt = 0x7fddfd8424a0
+        planstmt = 0x7fddfdbd6060
+        idleInTransactionTimeoutEnabled = false
+        rc = 0
+        firstchar = 90
+        testLevel = NORMAL_QUERY
+        input_message = {data = 0x7fddfd49aaa0 "", len = 3692, maxlen = 4096, cursor = 3692}
+        local_sigjmp_buf = {{__jmpbuf = {140591748107360, 16384, 140591748107456, 655025911433, 123407960, 1792, 1560, 140591412398000}, __mask_was_saved = 1, __saved_mask = {
+              __val = {140591255990496, 140591748093712, 66394081, 653123669160, 123407960, 1792, 1560, 140591255988928, 140591412398000, 0, 140591255990496, 140591748093792, 
+                66506992, 652838441280, 123407960, 1560}}}}
+        send_ready_for_query = false
+        needResetQueryId = false
+        parseQueryCount = 0
+        xmin = 10578
+        xmax = 10587
+        csn = 10557
+        gtmstart_timestamp = 847525124132797
+        stmtsys_timestamp = 847525124134440
+        timeline = 10001
+        saved_whereToSendOutput = DestNone
+        __func__ = "PostgresMain"
+        StmtRetryController = 0x7fddfd31cf50
+        old_mc = 0x7fde45f74700
+        releaseLLVMobj = {<No data fields>}
+        handleError = false
+#26 0x00000000038e2ffb in BackendRun (port=0x7fde11341a90) at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/postmaster/postmaster.cpp:6471
+        av = 0x7fddfd969160
+        maxac = 2
+        ac = 1
+        secs = 847525022
+        usecs = 982204
+        i = 1
+        __func__ = "BackendRun"
+#27 0x00000000038e3f3a in SubPostmasterMain (args=0x7fde5c0b0bc0) at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/postmaster/postmaster.cpp:6834
+        ip = "::1", '\000' <repeats 60 times>
+        port = {sock = {fdh = 144685581207601317}, noblock = false, proto = 196659, laddr = {addr = {ss_family = 10, 
+              __ss_padding = "\276)", '\000' <repeats 19 times>, "\001", '\000' <repeats 95 times>, __ss_align = 0}, salen = 28}, raddr = {addr = {ss_family = 10, 
+              __ss_padding = "\353D", '\000' <repeats 19 times>, "\001", '\000' <repeats 95 times>, __ss_align = 0}, salen = 28}, remote_host = 0x7fddf3da3e00 "::1", 
+          remote_hostname = 0x0, remote_hostname_resolv = 0, remote_port = 0x7fddf3da3fd0 "60228", libcomm_addrinfo = 0x0, gs_sock = {nodeId = 0, streamId = 0, version = 0, 
+            type = 0}, canAcceptConnections = CAC_OK, database_name = 0x7fddfd31c5f0 "regression", user_name = 0x7fddfd31c550 "wx1485003", 
+          cmdline_options = 0x7fddfd969060 " -c", guc_options = 0x7fddfd31c6e0, hba = 0x7fddfd962da0, md5Salt = "&\253\367\003", SessionStartTime = 847525022982204, 
+          SessionVersionNum = 96842, default_keepalives_idle = 7200, default_keepalives_interval = 75, default_keepalives_count = 9, keepalives_idle = 60, 
+          keepalives_interval = 30, keepalives_count = 20, nodeOpt = 0x0, gss = 0x7fddf3da6760, ssl = 0x0, peer = 0x0, peer_cn = 0x0, count = 0, 
+          token = "\000\000\000\000\000\000\000\000", is_logic_conn = false, msgLog = 0x0, krbsrvname = 0x0, gss_ctx = 0x0, gss_cred = 0x0, gss_name = 0x0, gss_outbuf = {
+            length = 0, value = 0x0}}
+        ss_rc = 0
+        __func__ = "SubPostmasterMain"
+#28 0x00000000038e3563 in MainStarterThreadFunc (args=0x7fde5c0b0bc0) at /ssd2/wx1485003/projects1/gaussdb/Code/src/backend/postmaster/postmaster.cpp:6568
+        tArgs = 0x7fde5c0b0bc0
+        code = 32734
+#29 0x000000000405566e in ThreadStarterFunc (arg=0x7fde5c0b0980) at /ssd2/wx1485003/projects1/gaussdb/Code/src/port/gs_thread.cpp:188
+        ret = 0x0
+#30 0x00007fde7c2b0ea5 in start_thread () from /lib64/libpthread.so.0
+No symbol table info available.
+#31 0x00007fde7bfd9b0d in clone () from /lib64/libc.so.6
+No symbol table info available.
