@@ -717,6 +717,12 @@ class VersionStorageInfo {
 
   bool delta_local_lifecycle_ = false;
 
+  // Latest L0 file-count trigger. Per-file Delta cleanup is a fallback for
+  // small consume SSTs that never reach the ordinary L0 trigger; when L0 is
+  // already scheduled for a normal size-based compaction, additionally
+  // marking its individual files can fragment that rewrite.
+  int level0_file_num_compaction_trigger_ = 4;
+
   // Smallest visibility boundary among Delta SSTs not yet eligible for local
   // cleanup. Snapshot advancement only needs to rescan the files when it moves
   // past this sequence number.

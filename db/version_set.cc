@@ -3322,6 +3322,8 @@ uint32_t GetExpiredTtlFilesCount(const ImmutableOptions& ioptions,
 void VersionStorageInfo::ComputeCompactionScore(
     const ImmutableOptions& immutable_options,
     const MutableCFOptions& mutable_cf_options) {
+  level0_file_num_compaction_trigger_ =
+      mutable_cf_options.level0_file_num_compaction_trigger;
   double total_downcompact_bytes = 0.0;
   // Historically, score is defined as actual bytes in a level divided by
   // the level's target size, and 1.0 is the threshold for triggering
@@ -3512,6 +3514,14 @@ void VersionStorageInfo::ComputeCompactionScore(
 void VersionStorageInfo::ComputeFilesMarkedForCompaction() {
   files_marked_for_compaction_.clear();
   delta_cleanup_snapshot_boundary_ = kMaxSequenceNumber;
+  // Once L0 has reached the ordinary file-count trigger, the size-based
+  // picker already batches its overlapping files. Do not additionally mark
+  // each L0 consume SST for an independent cleanup compaction; keep per-file
+  // cleanup as the fallback for L0 sets that are too small to trigger a
+  // normal size-based compaction.
+  const bool l0_regular_compaction_pending =
+      files_[0].size() >=
+      static_cast<size_t>(std::max(1, level0_file_num_compaction_trigger_));
   int last_qualify_level = 0;
 
   // Do not include files from the last level with data
@@ -3532,6 +3542,7 @@ void VersionStorageInfo::ComputeFilesMarkedForCompaction() {
       // compaction picker once its pinned visibility boundary has advanced.
       const bool delta_cleanup = delta_local_lifecycle_ &&
           f->num_deletions != 0 &&
+          (level > 0 || !l0_regular_compaction_pending) &&
           f->fd.largest_seqno < oldest_snapshot_seqnum_ &&
           f->bottommost_reclaim_snapshot < oldest_snapshot_seqnum_;
       if (!f->being_compacted && (f->marked_for_compaction || delta_cleanup)) {

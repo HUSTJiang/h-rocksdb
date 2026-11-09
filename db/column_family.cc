@@ -473,6 +473,19 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
     }
   }
   if (name == "delta" && selected.enable_delta_local_lifecycle) {
+    if (db_options.delta_cf_use_cu_memtable) {
+      // The CU memtable keeps payloads and consume spans in a side allocator
+      // that is deliberately not charged to the write buffer. With a small
+      // buffer, WAL-driven switches therefore create a long series of tiny L0
+      // consume files; every one of them has to be read and rewritten again
+      // by cleanup compaction. Give Delta a larger minimum buffer so ordinary
+      // workload bursts do not turn into per-batch write amplification. This
+      // is a cap, not a preallocation: memory is only used as it fills.
+      constexpr size_t kDeltaMinWriteBufferSize = size_t{256} << 20;
+      if (selected.write_buffer_size < kDeltaMinWriteBufferSize) {
+        selected.write_buffer_size = kDeltaMinWriteBufferSize;
+      }
+    }
     // Permit puts and the subsequent merge deletes to meet in RAM. Explicit
     // flush/checkpoint still covers all selected buffers using the native path.
     selected.max_write_buffer_number = std::max(3, src.max_write_buffer_number);
