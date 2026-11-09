@@ -1,136 +1,469 @@
-QUERYID:0 LOG:  00000: [Alarm Module]can not read GAUSS_WARNING_TYPE env.
-	
-QUERYID:0 LOCATION:  AlarmLogImplementation, alarmchecker.cpp:277
-QUERYID:0 LOG:  00000: [Alarm Module]Host Name: rhel_10_90_45_56 
-	
-QUERYID:0 LOCATION:  AlarmLogImplementation, alarmchecker.cpp:277
-QUERYID:0 LOG:  00000: [Alarm Module]Host IP: 10.90.45.56 
-	
-QUERYID:0 LOCATION:  AlarmLogImplementation, alarmchecker.cpp:277
-QUERYID:0 LOG:  00000: [Alarm Module]Get ENV GS_CLUSTER_NAME failed!
-	
-QUERYID:0 LOCATION:  AlarmLogImplementation, alarmchecker.cpp:277
-QUERYID:0 WARNING:  01000: failed to open feature control file, please check whether it exists: FileName=gaussdb.version, Errno=2, ErrMessage=No such file or directory.
-QUERYID:0 LOCATION:  parse_gaussdb_version_file, gaussdb_version.cpp:702
-QUERYID:0 WARNING:  01000: failed to parse feature control file: gaussdb.version.
-QUERYID:0 LOCATION:  loadConrtolData, gaussdb_version.cpp:621
-QUERYID:0 WARNING:  01000: Failed to load the product control file, so gaussdb cannot distinguish product version.
-QUERYID:0 LOCATION:  initialize_feature_flags, gaussdb_version.cpp:840
-QUERYID:0 WARNING:  01000: failed to open feature control file, please check whether it exists: FileName=gaussdb.license, Errno=2, ErrMessage=No such file or directory.
-QUERYID:0 LOCATION:  parse_gaussdb_version_file, gaussdb_version.cpp:702
-QUERYID:0 WARNING:  01000: failed to parse feature control file: gaussdb.license.
-QUERYID:0 LOCATION:  loadConrtolData, gaussdb_version.cpp:621
-QUERYID:0 WARNING:  01000: Failed to load the license control file, so gaussdb cannot distinguish license version.
-QUERYID:0 LOCATION:  initialize_feature_flags, gaussdb_version.cpp:845
-QUERYID:0 LOG:  00000: Report a resume alarm that the feature "Hstore" has been authorized to use on the Standard Edition License now.
-QUERYID:0 LOCATION:  reportResumeAlarm, gaussdb_version.cpp:530
-QUERYID:0 LOG:  00000: Report a resume alarm that the feature "Timing Table" has been authorized to use on the Standard Edition License now.
-QUERYID:0 LOCATION:  reportResumeAlarm, gaussdb_version.cpp:530
-QUERYID:0 LOG:  00000: Report a resume alarm that the feature "Gtm lite" has been authorized to use on the Standard Edition License now.
-QUERYID:0 LOCATION:  reportResumeAlarm, gaussdb_version.cpp:530
-QUERYID:0 WARNING:  22023: bbox_dump_path is set to /data3/core/
-	
-QUERYID:0 LOCATION:  check_bbox_corepath, bbox.cpp:101
-QUERYID:0 [KVSTORE] LOG:  Rocksdb memory configuration: totalAvailMemory = 3865470566 bytes, totalMemtableMemory = 2705829396 bytes, totalBlockCacheMemory = 1159641170 bytes
-QUERYID:0 [BACKEND] LOG:  Parameter oscache_clean_policy is set successfully. minReservedCache is 5, watermaskLow is 15, watermaskHigh is 25, relCleanInterval is 300.
-QUERYID:0 [BACKEND] LOG:  Parameter palloc_backtrace_policy is set successfully. depth is 0,fileName is null, line is 0
-QUERYID:0 [BACKEND] LOG:  Parameter syscache_clean_policy is set successfully. totalMemUseRatio is 0.80,sysCacheMemUseRatio is 0.30, sysCacheCleanSize is 64
-QUERYID:0 [BACKEND] LOG:  Parameter syscache_memory_policy is set successfully. gscThreshold is 163840, lscThreshold is 65536
-2026-11-02 17:31:37.672334 +000000 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] WARNING:  bbox_dump_path /tmp/invalidpath is an invalid directory!
-	
-2026-11-02 17:31:37.672389 +000055 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] WARNING:  bbox_dump_path is set to /data3/core/
-	
-2026-11-02 17:31:37.672883 +000494 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] WARNING:  01000: numa bind node is (null), not support numa bind
-2026-11-02 17:31:37.672892 +000009 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  ProcessBindNuma, gs_numa.cpp:130
-2026-11-02 17:31:37.673856 +000964 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: shared memory 702 Mbytes, memory context 7386 Mbytes, max process memory 12288 Mbytes
-2026-11-02 17:31:37.673864 +000008 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  gs_memprot_init, memprot.cpp:1226
-2026-11-02 17:31:37.673877 +000013 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: Initialize the memory protect with Process Chunks number 7386, change bits 20
-2026-11-02 17:31:37.673881 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  gs_memprot_init, memprot.cpp:1232
-2026-11-02 17:31:37.715321 +041440 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name WAL_INSERT_LWLOCK, LWLockid 8373
-2026-11-02 17:31:37.715337 +000016 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
-2026-11-02 17:31:37.722780 +007443 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name CLOG Ctl, LWLockid 8381
-2026-11-02 17:31:37.722789 +000009 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
-2026-11-02 17:31:37.722811 +000022 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name Restore CLOG Ctl, LWLockid 8445
-2026-11-02 17:31:37.722815 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
-2026-11-02 17:31:37.722829 +000014 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name CSNLOG Ctl0, LWLockid 8509
-2026-11-02 17:31:37.722832 +000003 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
-2026-11-02 17:31:37.723804 +000972 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name MultiXactOffset Ctl, LWLockid 24893
-2026-11-02 17:31:37.723808 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
-2026-11-02 17:31:37.723819 +000011 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name MultiXactMember Ctl, LWLockid 24901
-2026-11-02 17:31:37.723822 +000003 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
-2026-11-02 17:31:37.723846 +000024 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name BUFFER_POOL_LWLOCK, LWLockid 24917
-2026-11-02 17:31:37.723850 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
-2026-11-02 17:31:37.732865 +009015 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name DATA_CACHE_LWLOCK, LWLockid 90453
-2026-11-02 17:31:37.732874 +000009 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
-2026-11-02 17:31:37.736572 +003698 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [CACHE] LOG:  00000: set data cache  size(402653184)
-2026-11-02 17:31:37.736580 +000008 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [CACHE] LOCATION:  NewSingletonInstance, cucache_mgr.cpp:115
-2026-11-02 17:31:37.745813 +009233 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name META_CACHE_LWLOCK, LWLockid 188757
-2026-11-02 17:31:37.745822 +000009 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
-2026-11-02 17:31:37.755548 +009726 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [CACHE] LOG:  00000: set metadata cache size(134217728)
-2026-11-02 17:31:37.755562 +000014 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [CACHE] LOCATION:  NewSingletonInstance, dfscache_mgr.cpp:248
-2026-11-02 17:31:37.797410 +041848 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name OldSerXid SLRU Ctl, LWLockid 450901
-2026-11-02 17:31:37.797425 +000015 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
-2026-11-02 17:31:37.797455 +000030 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: set isRoachStandbyCluster to "false" when init proc global.
-2026-11-02 17:31:37.797459 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  InitProcGlobal, proc.cpp:300
-2026-11-02 17:31:37.799861 +002402 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name PGPROC_LWLOCK, LWLockid 450917
-2026-11-02 17:31:37.799866 +000005 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
-2026-11-02 17:31:37.823310 +023444 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name REPLICATION_SLOT_LWLOCK, LWLockid 456173
-2026-11-02 17:31:37.823324 +000014 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
-2026-11-02 17:31:37.837918 +014594 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [HA_REPLICATION] LOG:  00000: Current mode changed from Unknown to Normal
-2026-11-02 17:31:37.837933 +000015 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [HA_REPLICATION] LOCATION:  HASetInstanceMode, gs_ha_status_mgr.cpp:212
-2026-11-02 17:31:37.870086 +032153 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name CU_STATE_LWLOCK, LWLockid 456181
-2026-11-02 17:31:37.870097 +000011 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
-2026-11-02 17:31:37.901771 +031674 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [HA_REPLICATION] LOG:  00000: Current mode changed from Normal to Normal
-2026-11-02 17:31:37.901785 +000014 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [HA_REPLICATION] LOCATION:  HASetInstanceMode, gs_ha_status_mgr.cpp:212
-2026-11-02 17:31:37.901814 +000029 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: Failed to stat "/ssd2/wx1485003/projects1/gaussdb_install/mppdb_temp_install/bin/double_cluster.state" with errno 2.
-	
-2026-11-02 17:31:37.901818 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LoadDoubleClusterState, postmaster.cpp:9483
-2026-11-02 17:31:37.902454 +000636 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: gaussdb: fsync file "/ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1/gaussdb.state.temp" success
-2026-11-02 17:31:37.902465 +000011 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  HASetDBStateFile, gs_ha_status_mgr.cpp:293
-2026-11-02 17:31:38.085371 +182906 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: max_safe_fds = 973, usable_fds = 1000, already_open = 17
-2026-11-02 17:31:38.085384 +000013 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  set_max_safe_fds, fd.cpp:747
-2026-11-02 17:31:38.086374 +000990 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: file name or file path is incorrect. errno is No such file or directory 
-	
-	
-2026-11-02 17:31:38.086384 +000010 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  GsHotpatchLogCallback, postmaster.cpp:1562
-2026-11-02 17:31:38.086411 +000027 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: Postmaster begins to remove temporary files and cached error files
-2026-11-02 17:31:38.086415 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  SubModulesInit, postmaster.cpp:1646
-gaussdb: could not mkdir "/ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1/pg_location/pg_unlogged_local/PG_9.2_201611171_datanode1": File exists
-2026-11-02 17:31:38.086858 +000443 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: Temporary files and cached error files have been removed.
-2026-11-02 17:31:38.086864 +000006 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  SubModulesInit, postmaster.cpp:1649
-2026-11-02 17:31:38.086935 +000071 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [HDFS] LOG:  00000: SASL_PATH=SASL_PATH=/ssd2/wx1485003/projects1/gaussdb_install/mppdb_temp_install/lib/sasl2
-2026-11-02 17:31:38.086939 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [HDFS] LOCATION:  initHdfsUserList, hdfs_authentication.cpp:104
-2026-11-02 17:31:38.087658 +000719 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: Transparent encryption disabled.
-	
-2026-11-02 17:31:38.087665 +000007 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  getAndCheckTranEncryptDEK, cipherfn.cpp:2475
-2026-11-02 17:31:38.088339 +000674 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: pgstat lock free queue initialize succeeded.
-2026-11-02 17:31:38.088346 +000007 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  PgStatInitQueue, pgstat_object.cpp:347
-2026-11-02 17:31:38.146677 +058331 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: the configure file /ssd2/wx1485003/projects1/gaussdb_install/mppdb_temp_install/etc/gscgroup_wx1485003.cfg doesn't exist or the size of configure file has changed. Please create it by root user!
-2026-11-02 17:31:38.146690 +000013 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  GsCgroupParseConfigFile, cgroup_mmap.cpp:85
-2026-11-02 17:31:38.146714 +000024 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: Failed to parse cgroup config file.
-2026-11-02 17:31:38.146718 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  GsCgroupInit, gscgroup.cpp:229
-2026-11-02 17:31:38.153073 +006355 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  22023: Error: environment variable "$libdir/../libsimsearch/libKNNSearcher.so" contain invaild symbol "$".
-	 (ERROR downgrade to LOG happens in dimsearch.cpp:2108) 
-2026-11-02 17:31:38.153085 +000012 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  check_backend_env, postmaster.cpp:9280
-2026-11-02 17:31:38.153205 +000120 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] WARNING:  D0014: Initial load dynamic library failed, error info: Error: environment variable "$libdir/../libsimsearch/libKNNSearcher.so" contain invaild symbol "$".
-	.
-2026-11-02 17:31:38.153210 +000005 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  load_searchserver_library, dimsearch.cpp:2174
-2026-11-02 17:31:38.199961 +046751 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: IO Scheduler is initialized.
-2026-11-02 17:31:38.199975 +000014 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  IoSchedulerInit, aioscheduler.cpp:117
-2026-11-02 17:31:38.238478 +038503 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOG:  DB001: Tde will use the default engine, because KAE engine is not found.
-2026-11-02 17:31:38.238488 +000010 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOCATION:  TDEEncModInit, security_tde_crypt.cpp:42
-2026-11-02 17:31:38.238562 +000074 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOG:  DB001: [keytype] - [testkm].
-2026-11-02 17:31:38.238566 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOCATION:  TDEKVParse, security_tde_mgr.cpp:384
-2026-11-02 17:31:38.238580 +000014 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOG:  DB001: [mkid] - [0].
-2026-11-02 17:31:38.238583 +000003 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOCATION:  TDEKVParse, security_tde_mgr.cpp:384
-2026-11-02 17:31:38.238594 +000011 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOG:  DB001: [test] - [0].
-2026-11-02 17:31:38.238598 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOCATION:  TDEKVParse, security_tde_mgr.cpp:384
-Load kae engine failed.
-C0E04CCF2E7F0000:error:12800067:DSO support routines:dlfcn_load:could not load the shared library:crypto/dso/dso_dlfcn.c:118:filename(/gs_3rd/local/release/pic/lib/engines-3/kae.so): /gs_3rd/local/release/pic/lib/engines-3/kae.so: cannot open shared object file: No such file or directory
-C0E04CCF2E7F0000:error:12800067:DSO support routines:DSO_load:could not load the shared library:crypto/dso/dso_lib.c:152:
-C0E04CCF2E7F0000:error:13000084:engine routines:dynamic_load:dso not found:crypto/engine/eng_dyn.c:442:
-C0E04CCF2E7F0000:error:13000074:engine routines:ENGINE_by_id:no such engine:crypto/engine/eng_list.c:430:id=kae
-C0E04CCF2E7F0000:error:12800067:DSO support routines:dlfcn_load:could not load the shared library:crypto/dso/dso_dlfcn.c:118:filename(/gs_3rd/local/release/pic/lib/engines-3/kae.so): /gs_3rd/local/release/pic/lib/engines-3/kae.so: cannot open shared object file: No such file or directory
-C0E04CCF2E7F0000:error:12800067:DSO support routines:DSO_load:could not load the shared library:crypto/dso/dso_lib.c:152:
-C0E04CCF2E7F0000:error:13000084:engine routines:dynamic_load:dso not found:crypto/engine/eng_dyn.c:442:
-C0E04CCF2E7F0000:error:13000074:engine routines:ENGINE_by_id:no such engine:crypto/engine/eng_list.c:430:id=kae
+---------------------
+-- TestCase Name  : clsm_redis_readonly
+-- TestCase No    : 1
+-- TestCase Level : L1
+-- Description    : logical cluster insert mode redistribute for clsm
+-- Modified By    : g00881635, 2024-12-26
+---------------------
+
+set enable_light_proxy = false;
+set enable_fast_query_shipping = off;
+set enable_roundrobin_random_start = false;
+set max_query_retry_times = 0;
+
+CREATE SCHEMA clsm_redis_readonly;
+SET current_schema = clsm_redis_readonly;
+
+-- prepare
+CREATE OR REPLACE FUNCTION batch_modify_pgxcclass(
+  old_group_name name,
+  new_group_name name
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  oids_var int[];
+BEGIN
+  SELECT pg_lsm_elastic_obtain_nodeids(new_group_name) INTO oids_var;
+
+  PERFORM * FROM pg_catalog.pgxc_parallel_query(
+    'all', format('SELECT pg_lsm_elastic_modify_pgxcclass(%L, %L, %L)', old_group_name, new_group_name, oids_var), true
+    ) AS (result boolean) where result = true;
+END $$;
+
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects1/build/regress/tmp_check/clsm_redis_readonly.log
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d postgres -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects1/build/regress/tmp_check/clsm_redis_readonly.log
+
+-- START RESIZE: write group resize from (dn1,dn2) to (dn1, dn2, dn4)
+-- STEP1: temporarily create an expanded node group
+set xc_maintenance_mode = on;
+CREATE NODE GROUP dst_resize_group WITH(datanode1, datanode2, datanode4) distribute from write_group;
+set xc_maintenance_mode = off;
+select gs_startup_kvstore('write_group');
+select gs_startup_kvstore('dst_resize_group');
+-- create test TABLE
+\parallel on
+--hstore + lsm + hash
+CREATE TABLE redis_opt_clsm_hash (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on)
+    DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
+
+--hstore + lsm + hash + part
+CREATE TABLE redis_opt_clsm_hash_part (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on)
+DISTRIBUTE BY hash(a) TO GROUP dst_resize_group
+PARTITION BY RANGE(b) (
+    PARTITION P1 VALUES LESS THAN(20),
+    PARTITION P2 VALUES LESS THAN(40),
+    PARTITION P3 VALUES LESS THAN(MAXVALUE)
+);
+CREATE TABLE lsm_test(id int primary key, c1 text) with(orientation=column, colversion=3.0, enable_hstore=true, enable_hstore_opt=on, clsm_mode='all')
+distribute by hash(id) TO GROUP dst_resize_group;
+\parallel off
+
+-- check node_ids
+select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
+
+--TODO: AtExecSubCluster need to modify to satify moving data on OBS
+set enable_cluster_resize = on;
+ALTER TABLE redis_opt_clsm_hash TO GROUP write_group;
+ALTER TABLE redis_opt_clsm_hash_part TO GROUP write_group;
+ALTER TABLE lsm_test TO GROUP write_group;
+set enable_cluster_resize = off;
+
+UPDATE pgxc_class SET redistributed='n';
+
+--insert data
+\parallel on
+insert into redis_opt_clsm_hash values (generate_series(1, 15), 1);
+insert into redis_opt_clsm_hash_part values(generate_series(0, 15), generate_series(0,15));
+insert into redis_opt_clsm_hash_part values(generate_series(51,66), generate_series(51,66));
+INSERT INTO lsm_test VALUES(1,'a');
+INSERT INTO lsm_test VALUES(2,'a');
+\parallel off
+
+-- data in cu
+select hstore_full_merge('redis_opt_clsm_hash');
+select hstore_full_merge('redis_opt_clsm_hash_part');
+
+-- data in delta table
+insert into redis_opt_clsm_hash values (generate_series(16, 24), 1);
+
+-- delete for form deletebitmap
+delete from redis_opt_clsm_hash where a = 2;
+delete from redis_opt_clsm_hash_part where a = 2;
+
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+select count(*) from redis_opt_clsm_hash_part;
+select * from lsm_test order by 1;
+
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+set enable_seqscan=on;
+-- END RESIZE
+
+-- STEP2: simulate lsm offline expand
+-- 1. Disable automatic compaction and perform compaction for residual buckets
+SELECT gs_lsm_stop_autocompaction('write_group', 'dst_resize_group');
+-- 2. kvstore checkpoint
+select gs_kvstore_checkpoint('write_group');
+-- 3. lock kvstore
+SELECT * FROM pg_catalog.pgxc_parallel_query('all', 'call pg_lock_for_lsm_offline_dilatation()') AS (num bool);
+-- 4. set guc
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+-- 5. kvstore checkpoint
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+select gs_kvstore_checkpoint('write_group');
+-- 6. destroy dest kvstore (BUG2026082401118: match OM DestroyKVStore -> DEST_BUILD incremental open)
+select gs_destroy_kvstore('dst_resize_group');
+-- 7. transfer meta info of kvstore
+select gs_write_kvstore_meta_to_obs('write_group','dst_resize_group');
+select gs_get_kvstore_meta_from_obs('write_group','dst_resize_group');
+
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+-- check end
+
+-- 7.5 wait old transactions and standby apply (match OM alterLSMTable pre-steps)
+-- Note: gs_wait_lsm_standby_apply() returns false in LLT (no standby nodes);
+-- the DN path (GetFlushRecPtr/WaitForStandbyApply) is exercised but short-circuits.
+SELECT pgxc_wait_all_lsm_table_locks('write_group');
+SELECT gs_wait_lsm_standby_apply();
+
+-- 8. update VGROUPID
+SET xc_maintenance_mode=on;
+ALTER NODE GROUP "dst_resize_group" COPY VGROUPID FROM write_group;
+SET xc_maintenance_mode=off;
+-- 9. start dest kvstore
+SELECT gs_startup_kvstore('dst_resize_group');
+
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+-- check end
+
+-- 9.5 invalidate htap insert cache BEFORE alter (BUG2026082401118: without this,
+-- batch_modify_pgxcclass switches group but g_htapBufferInsertSpc still holds old
+-- group CU-ID info; GetMaxCUID hits the stale cache and count(*) misses CUs.
+-- Cleanup must precede alter because alter cannot share the transaction.)
+SELECT pgxc_clean_lsm_invalid_info('dst_resize_group');
+-- 10. alter lsm table
+call batch_modify_pgxcclass('write_group', 'dst_resize_group');
+-- 10.5 check data after alter (match OM checkLSMVerifyTable after-alterLSMTable)
+select count(*) from redis_opt_clsm_hash;
+-- 11. set guc lsm_offline_elastic=finish (after alterLSMTable, rapid path)
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=finish" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=finish" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
+-- 12. clean lsn invalid info
+select pgxc_clean_lsm_invalid_info('dst_resize_group');
+-- 12.5 check data after clean (BUG2026082401118: data must be intact here)
+select count(*) from redis_opt_clsm_hash;
+
+-- check node_ids
+select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+-- check end
+
+-- 13. unlock kvstore
+SELECT 1 FROM pg_catalog.pgxc_parallel_query('all', 'call pg_unlock_for_lsm_offline_dilatation()') AS (num bool);
+
+-- 14. checkpoint and clean metadata(1:checkpoint 2:wait old transaction 3:close residual buckets 4:clean residual buckets rocksdb)
+CHECKPOINT;
+SELECT pgxc_wait_all_lsm_table_locks('write_group');
+SELECT gs_clean_kvstore_meta('write_group','dst_resize_group');
+
+-- 11. set guc lsm_offline_elastic=finish (after alterLSMTable, rapid path)
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=clean_finish" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=clean_finish" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=clean_finish" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=clean_finish" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=clean_finish" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=clean_finish" >/dev/null 2>&1
+
+
+-- STEP3: check data and index
+select * from hstore_full_merge('lsm_test');
+vacuum redis_opt_clsm_hash;
+vacuum redis_opt_clsm_hash_part;
+
+-- check data 
+select count(*) from redis_opt_clsm_hash;
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+execute direct on(datanode2) 'select count(*) from redis_opt_clsm_hash;';
+execute direct on(datanode4) 'select count(*) from redis_opt_clsm_hash;';
+select count(*) from redis_opt_clsm_hash_part;
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+execute direct on(datanode2) 'select count(*) from redis_opt_clsm_hash_part;';
+execute direct on(datanode4) 'select count(*) from redis_opt_clsm_hash_part;';
+select * from lsm_test order by 1;
+
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+set enable_seqscan=on;
+-- END RESIZE
+
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+drop table redis_opt_clsm_hash2;
+checkpoint;
+
+-- STEP4: RESTORE 
+-- lsm table do not join the redis phase , this step simulate the operation after redis phase
+SET xc_maintenance_mode=on;
+ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_resize_group;
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
+DROP NODE GROUP dst_resize_group DISTRIBUTE FROM write_group;
+SET xc_maintenance_mode=off;
+
+-- set guc lsm_offline_elastic=on (restore)
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+
+-- start kvstore
+select gs_startup_kvstore('write_group');
+
+-- check data
+select count(*) from redis_opt_clsm_hash;
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+execute direct on(datanode2) 'select count(*) from redis_opt_clsm_hash;';
+execute direct on(datanode4) 'select count(*) from redis_opt_clsm_hash;';
+select count(*) from redis_opt_clsm_hash_part;
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+execute direct on(datanode2) 'select count(*) from redis_opt_clsm_hash_part;';
+execute direct on(datanode4) 'select count(*) from redis_opt_clsm_hash_part;';
+select * from lsm_test order by 1;
+
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+set enable_seqscan=on;
+
+-- check insert and checkpoint ok
+delete from redis_opt_clsm_hash;
+insert into redis_opt_clsm_hash values (generate_series(1, 256), 1);
+select hstore_full_merge('redis_opt_clsm_hash');
+insert into redis_opt_clsm_hash values (generate_series(257, 512), 1);
+delete from redis_opt_clsm_hash where a = 2;
+checkpoint;
+select count(*) from redis_opt_clsm_hash;
+INSERT INTO lsm_test VALUES(1,'a');
+INSERT INTO lsm_test VALUES(2,'a');
+
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+drop table redis_opt_clsm_hash2;
+select * from lsm_test order by 1;
+checkpoint;
+
+-- Simulate LSM Offline Shrink 
+-- START RESIZE: write group resize from (dn1, dn2, dn4) to (dn1, dn2)
+-- STEP1: temporarily create a shrink node group
+set xc_maintenance_mode = on;
+CREATE NODE GROUP dst_shrink_group WITH(datanode1, datanode2) distribute from write_group;
+set xc_maintenance_mode = off;
+
+-- STEP2: simulate lsm offline shrink
+-- 1. Disable automatic compaction and perform compaction for residual buckets
+SELECT gs_lsm_stop_autocompaction('write_group', 'dst_shrink_group');
+-- 2. kvstore checkpoint
+select gs_kvstore_checkpoint('write_group');
+-- 3. lock kvstore
+SELECT * FROM pg_catalog.pgxc_parallel_query('all', 'call pg_lock_for_lsm_offline_dilatation()') AS (num bool);
+-- 4. set guc
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+-- 5. kvstore checkpoint
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+select gs_kvstore_checkpoint('write_group');
+-- 6. destroy dest kvstore (BUG2026082401118: match OM DestroyKVStore -> DEST_BUILD incremental open)
+select gs_destroy_kvstore('dst_shrink_group');
+-- 7. transfer meta info of kvstore
+select gs_write_kvstore_meta_to_obs('write_group','dst_shrink_group');
+select gs_get_kvstore_meta_from_obs('write_group','dst_shrink_group');
+
+-- check start
+RESET distribute_test_param;
+select count(*) from redis_opt_clsm_hash;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+-- check end
+
+-- 7.5 wait old transactions and standby apply (match OM alterLSMTable pre-steps)
+-- Note: gs_wait_lsm_standby_apply() returns false in LLT (no standby nodes);
+-- the DN path (GetFlushRecPtr/WaitForStandbyApply) is exercised but short-circuits.
+SELECT pgxc_wait_all_lsm_table_locks('write_group');
+SELECT gs_wait_lsm_standby_apply();
+
+-- 8. update VGROUPID
+SET xc_maintenance_mode=on;
+ALTER NODE GROUP "dst_shrink_group" COPY VGROUPID FROM write_group;
+SET xc_maintenance_mode=off;
+-- 9. start dest kvstore
+SELECT gs_startup_kvstore('dst_shrink_group');
+
+-- check start
+RESET distribute_test_param;
+select count(*) from redis_opt_clsm_hash;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+-- check end
+
+-- 9.5 invalidate htap insert cache BEFORE alter
+SELECT pgxc_clean_lsm_invalid_info('dst_shrink_group');
+-- 10. alter lsm table
+call batch_modify_pgxcclass('write_group', 'dst_shrink_group');
+-- 10.5 check data after alter (match OM checkLSMVerifyTable after-alterLSMTable)
+select count(*) from redis_opt_clsm_hash;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+-- 11. set guc lsm_offline_elastic=finish (after alterLSMTable, rapid path)
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=finish" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=finish" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=finish" >/dev/null 2>&1
+-- 12. clean lsn invalid info
+select pgxc_clean_lsm_invalid_info('dst_shrink_group');
+-- 12.5 check data after clean 
+select count(*) from redis_opt_clsm_hash;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+
+-- check node_ids
+select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
+-- check start
+RESET distribute_test_param;
+select count(*) from redis_opt_clsm_hash;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+-- check end
+
+-- 13. unlock kvstore
+SELECT 1 FROM pg_catalog.pgxc_parallel_query('all', 'call pg_unlock_for_lsm_offline_dilatation()') AS (num bool);
+-- 14. checkpoint and clean metadata(1:checkpoint 2:wait old transaction 3:close residual buckets 4:clean residual buckets rocksdb)
+CHECKPOINT;
+SELECT pgxc_wait_all_lsm_table_locks('write_group');
+SELECT gs_clean_kvstore_meta('write_group','dst_shrink_group');
+
+-- 11. set guc lsm_offline_elastic=finish (after alterLSMTable, rapid path)
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=clean_finish" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=clean_finish" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=clean_finish" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=clean_finish" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=clean_finish" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=clean_finish" >/dev/null 2>&1
+
+-- STEP3: check data and index
+select * from hstore_full_merge('lsm_test');
+vacuum redis_opt_clsm_hash;
+vacuum redis_opt_clsm_hash_part;
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+select count(*) from redis_opt_clsm_hash_part;
+execute direct on(datanode1) 'select count(*) from redis_opt_clsm_hash;';
+execute direct on(datanode2) 'select count(*) from redis_opt_clsm_hash;';
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+select * from lsm_test order by 1;
+
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+set enable_seqscan=on;
+-- END RESIZE
+
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+drop table redis_opt_clsm_hash2;
+checkpoint;
+
+-- STEP4: RESTORE 
+-- lsm table do not join the redis phase , this step simulate the operation after redis phase
+SET xc_maintenance_mode=on;
+ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_shrink_group;
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48669 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
+DROP NODE GROUP dst_shrink_group DISTRIBUTE FROM write_group;
+SET xc_maintenance_mode=off;
+
+-- set guc lsm_offline_elastic=on (restore)
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects1/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects1/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects1/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+
+-- start kvstore
+select gs_startup_kvstore('write_group');
+
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+select count(*) from redis_opt_clsm_hash_part;
+execute direct on(datanode1) 'select count(*) from redis_opt_clsm_hash;';
+execute direct on(datanode2) 'select count(*) from redis_opt_clsm_hash;';
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+select * from lsm_test order by 1;
+
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+set enable_seqscan=on;
+-- END RESIZE
+
+-- check insert and checkpoint ok
+delete from redis_opt_clsm_hash;
+insert into redis_opt_clsm_hash values (generate_series(1, 24), 1);
+delete from redis_opt_clsm_hash where a = 2;
+checkpoint;
+
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+set enable_seqscan=on;
+
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+drop table redis_opt_clsm_hash2;
+
+-- drop and clean
+DROP FUNCTION batch_modify_pgxcclass;
+DROP SCHEMA clsm_redis_readonly CASCADE;
+RESET CURRENT_SCHEMA;
