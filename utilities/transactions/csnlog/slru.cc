@@ -40,6 +40,8 @@
  * -------------------------------------------------------------------------
  */
 
+#include <mutex>
+
 #include "env/io_posix.h"
 #include "logging/logging.h"
 #include "rocksdb/io_status.h"
@@ -734,19 +736,29 @@ WriteFileHandle SlruCtlData::OpenWriteFileHandle(const char *path)
 
     const std::shared_ptr<FileSystem> &fs = env->GetFileSystem();
     // Because Posix Env's NewRandomRWFile() will fail if the file doesn't exist,
-    // create file if not exists
-    IOStatus s = fs->FileExists(path, IOOptions(), nullptr);
-    if (s.IsNotFound()) {
-        std::unique_ptr<FSWritableFile> tmp;
-        s = fs->NewWritableFile(filePath, FileOptions(), &tmp, nullptr);
-        if (!s.ok()) {
+    // create file if not exists. All CSNLOG partitions share one directory and
+    // many of them can write different pages of the same segment file, so the
+    // existence check and creation must be serialized: NewWritableFile opens
+    // with O_TRUNC and could otherwise discard a page another thread has just
+    // written through a different descriptor.
+    IOStatus s;
+    {
+        static std::mutex create_mutex;
+        std::lock_guard<std::mutex> create_lock(create_mutex);
+        s = fs->FileExists(path, IOOptions(), nullptr);
+        if (s.IsNotFound()) {
+            std::unique_ptr<FSWritableFile> tmp;
+            s = fs->NewWritableFile(filePath, FileOptions(), &tmp, nullptr);
+            if (!s.ok()) {
+                SetSlruErrAndCloseWriteFileHandle(SLRU_OPEN_FAILED, s, nullptr,
+                                                  false);
+                return nullptr;
+            }
+            tmp->Close(IOOptions(), nullptr);
+        } else if (!s.ok()) {
             SetSlruErrAndCloseWriteFileHandle(SLRU_OPEN_FAILED, s, nullptr, false);
             return nullptr;
         }
-        tmp->Close(IOOptions(), nullptr);
-    } else if (!s.ok()) {
-        SetSlruErrAndCloseWriteFileHandle(SLRU_OPEN_FAILED, s, nullptr, false);
-        return nullptr;
     }
 
     std::unique_ptr<FSRandomRWFile> file;
@@ -1033,7 +1045,8 @@ void SlruCtlData::TEST_Crash()
 /*
  * Flush dirty pages to disk during checkpoint or database shutdown
  */
-void SlruCtlData::SimpleLruFlush(bool checkpoint)
+void SlruCtlData::SimpleLruFlush(bool checkpoint, bool sync_files,
+                                 std::vector<int64_t>* written_segments)
 {
     SlruFlushData fdata;
     int slotno;
@@ -1064,12 +1077,17 @@ void SlruCtlData::SimpleLruFlush(bool checkpoint)
 
     shared->controlLock.UnLock();
 
+    if (written_segments != nullptr) {
+        written_segments->insert(written_segments->end(), fdata.segno,
+                                 fdata.segno + fdata.num_files);
+    }
+
     /*
      * Now fsync and close any files that were open
      */
     ok = true;
     for (i = 0; i < fdata.num_files; i++) {
-        if (this->do_fsync) {
+        if (sync_files && this->do_fsync) {
             IOStatus s = fdata.file_handles[i]->Fsync(IOOptions(), nullptr);
             if (!s.ok()) {
                 slru_errcause = SLRU_FSYNC_FAILED;
@@ -1092,6 +1110,34 @@ void SlruCtlData::SimpleLruFlush(bool checkpoint)
     if (!ok) {
         SlruReportIOError(pageno);
     }
+}
+
+Status SlruCtlData::SyncWrittenSegments(const std::vector<int64_t>& segments)
+{
+    if (!this->do_fsync) {
+        return Status::OK();
+    }
+    for (int64_t segNo : segments) {
+        char path[MAXPGPATH];
+        SlruFilePath(path, this->Dir, segNo);
+        WriteFileHandle fh = OpenWriteFileHandle(path);
+        if (fh == nullptr) {
+            return SlruReportIOError(segNo * SLRU_PAGES_PER_SEGMENT);
+        }
+        IOStatus s = fh->Fsync(io_opts, nullptr);
+        if (!s.ok()) {
+            // This helper closes and deletes fh.
+            SetSlruErrAndCloseWriteFileHandle(SLRU_FSYNC_FAILED, s, fh, true);
+            return SlruReportIOError(segNo * SLRU_PAGES_PER_SEGMENT);
+        }
+        s = fh->Close(io_opts, nullptr);
+        if (!s.ok()) {
+            SetSlruErrAndCloseWriteFileHandle(SLRU_CLOSE_FAILED, s, fh, false);
+            return SlruReportIOError(segNo * SLRU_PAGES_PER_SEGMENT);
+        }
+        delete fh;
+    }
+    return Status::OK();
 }
 
 /*

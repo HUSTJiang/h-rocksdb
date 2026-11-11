@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "rocksdb/file_system.h"
 #include "rocksdb/options.h"
 #include "rocksdb/types.h"
 
@@ -151,6 +152,12 @@ struct SstFileMetaData : public FileStorageInfo {
   // For L0, larger `epoch_number` indicates newer L0 file.
   // 0 if the information is not available.
   uint64_t epoch_number = 0;
+
+  // Placement recorded in the MANIFEST for this file. This is the durable
+  // contract used by metadata-only migration: a kLocal file must have a local
+  // copy on the node that opens this MANIFEST. Tools that copy MANIFEST files
+  // can use this field to decide which payloads still need to be published.
+  SstFilePlacement sst_file_placement = SstFilePlacement::kDefault;
 
   // These bounds define the effective key range for range tombstones
   // in this file.

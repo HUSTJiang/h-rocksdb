@@ -63,6 +63,11 @@ enum Tag : uint32_t {
   kBlobFileAddition = 400,
   kBlobFileGarbage,
 
+  // Conditional placement update of a file that is already in the LSM tree.
+  // Applied only if the file is still present at the recorded level, which
+  // makes metadata-only migration safe against a concurrent compaction.
+  kSstPlacementUpdate = 405,
+
   // Mask for an unidentified tag from the future which can be safely ignored.
   kTagSafeIgnoreMask = 1 << 13,
 
@@ -540,6 +545,22 @@ class VersionEdit {
   using DeletedFiles = std::set<std::pair<int, uint64_t>>;
   const DeletedFiles& GetDeletedFiles() const { return deleted_files_; }
 
+  // Request a placement-only update of a live file. Unlike Delete+Add this is
+  // conditional at VersionBuilder::Apply time: if a concurrent compaction
+  // removed the file after the edit was built, the update is simply skipped.
+  struct SstPlacementUpdate {
+    int level = 0;
+    uint64_t file_number = 0;
+    SstFilePlacement placement = SstFilePlacement::kDefault;
+  };
+  void UpdateSstFilePlacement(int level, uint64_t file,
+                              SstFilePlacement placement) {
+    sst_placement_updates_.push_back({level, file, placement});
+  }
+  const std::vector<SstPlacementUpdate>& GetSstPlacementUpdates() const {
+    return sst_placement_updates_;
+  }
+
   // Add the specified table file at the specified level.
   // REQUIRES: "smallest" and "largest" are smallest and largest keys in file
   // REQUIRES: "oldest_blob_file_number" is the number of the oldest blob file
@@ -844,6 +865,7 @@ class VersionEdit {
 
   DeletedFiles deleted_files_;
   NewFiles new_files_;
+  std::vector<SstPlacementUpdate> sst_placement_updates_;
 
   BlobFileAdditions blob_file_additions_;
   BlobFileGarbages blob_file_garbages_;

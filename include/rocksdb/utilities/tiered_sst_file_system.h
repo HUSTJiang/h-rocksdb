@@ -35,8 +35,8 @@ struct SstTransferResult {
   // cleanup failure. Idle DB cache pins are retired by TransferSstFile.
   bool local_copy_retained = false;
   bool source_cleanup_pending = false;
-  // Stage produces a Sync/Close-acknowledged candidate under a private name. It
-  // neither activates that candidate nor deletes the remote object.
+  // Always empty: remote placement is irreversible, so no local staging
+  // candidate can be produced for a remote SST.
   std::string staged_local_path;
 };
 
@@ -50,23 +50,22 @@ struct SstTransferResult {
 // Low-level callers register immutable file size to avoid a source size query.
 // An error may follow publication; inspect active_placement/cleanup_pending.
 // A journal Sync error can leave publication durable despite an old in-memory
-// route. Both complete copies are retained; recovery may select the target.
+// route. The source is kept in that ambiguous case; recovery selects the
+// target, and any remaining local copy is reclaimed without pulling it back.
 IOStatus PushSstFileToRemote(FileSystem* fs, const std::string& file_name,
                              SstTransferResult* result = nullptr,
                              const IOOptions& options = IOOptions(),
                              IODebugContext* dbg = nullptr);
 
-// Optional prefetch: download once, leaving the remote route/source active.
-// Pull reuses this completed candidate via local rename, without downloading
-// again. Ordinary Pull does not require this separate staging step.
+// Local staging of an already-remote SST is disabled: remote placement is
+// irreversible and every SST has exactly one durable medium.
 IOStatus StageSstFileToLocal(FileSystem* fs, const std::string& file_name,
                              SstTransferResult* result = nullptr,
                              const IOOptions& options = IOOptions(),
                              IODebugContext* dbg = nullptr);
 
-// Reverse transfer with the same one-pass publication/cleanup protocol.
-// Uses a private local physical name so OBS DeleteFile(logical_name) cannot
-// remove the active local SST through its canonical-cache cleanup side effect.
+// Reverse transfer. Remote placement is irreversible; this succeeds only when
+// the SST is already local (a no-op) and returns NotSupported for a remote SST.
 IOStatus PullSstFileToLocal(FileSystem* fs, const std::string& file_name,
                             SstTransferResult* result = nullptr,
                             const IOOptions& options = IOOptions(),
@@ -90,6 +89,34 @@ IOStatus RegisterSstFilePlacement(FileSystem* fs, const std::string& file_name,
                                   const std::string& budget_scope = "");
 IOStatus GetSstFilePlacement(FileSystem* fs, const std::string& file_name,
                              SstFilePlacement* placement);
+
+// Checkpoint/migration barrier for one TieredSstFileSystem instance (one DB).
+// While enabled, new SST outputs of this DB are forced to the original
+// backend, and no new local placement is admitted. Enabling waits until every
+// local output that already started has completed routing registration, so a
+// caller can enumerate live files afterwards and know that the set cannot grow
+// until the barrier is cleared. Pull-to-local and Stage fail with
+// NotSupported because remote placement is irreversible; a LinkFile that would
+// create a new local route fails with Busy. Disabling only re-enables local
+// admission; it never moves existing files. Non-tiered filesystems accept both
+// operations as no-ops.
+//
+// This barrier is process-local and scoped to the DB path wrapper. It is not a
+// substitute for cross-process quiescing of writers on other nodes.
+IOStatus SetSstRemoteOnly(FileSystem* fs, bool remote_only);
+
+// Move every SST payload known to this wrapper that is currently routed local
+// to the original backend. Unlike live-file enumeration this also covers a file
+// that an ingestion prepared by LinkFile but has not referenced in a MANIFEST
+// edit yet. Intended to run after SetSstRemoteOnly(true), when no new local DB
+// output can be admitted. A missing physical copy is skipped; other transfer
+// errors are returned. Non-tiered filesystems accept it as a no-op. `migrated`,
+// when non-null, receives the number of successful moves.
+//
+// The move is irreversible: after publication the local payload is deleted
+// once existing readers release it. Remote SSTs are never pulled back.
+IOStatus MigrateLocalSstsToRemote(FileSystem* fs,
+                                  uint64_t* migrated = nullptr);
 
 // Capacity-triggered migration state for one DB/CF scope. Capacity is the
 // actual known bytes of SSTs whose current route is local. Retired local

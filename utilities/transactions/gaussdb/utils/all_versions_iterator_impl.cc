@@ -31,9 +31,15 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
   ts_size_ = ucmp_->timestamp_size();
 
   const auto& options = db_impl_->immutable_db_options();
-  const bool cf_cleanup = index_path && ts_size_ == 0 &&
-      ((cfh->GetName() == "index" && options.enable_index_cf_acceleration) ||
-       (cfh->GetName() == "cudesc" && options.enable_cudesc_cf_acceleration));
+  const bool cf_cleanup =
+      ts_size_ == 0 &&
+      ((index_path &&
+        ((cfh->GetName() == "index" &&
+          options.enable_index_cf_acceleration) ||
+         (cfh->GetName() == "cudesc" &&
+          options.enable_cudesc_cf_acceleration))) ||
+       (!index_path && cfh->GetName() == "delta" &&
+        options.enable_delta_cf_acceleration));
   if (cf_cleanup && iterate_lower_bound_ && !read_options_.tailing) {
     pending_view_ = db_impl_->CaptureCFReadView(
         cfh, &arena_, read_options_, &pending_view_cleanup_);
@@ -487,7 +493,7 @@ void AllVersionsIteratorForDelta::ClearBeforeSeek() {
 void AllVersionsIteratorForDelta::KeepLastValidKey(
     const ParsedInternalKey& key, const CommitSequenceNumber& csn) {
   last_valid_key_ = key;
-  last_valid_user_key_ = key.user_key.ToString();
+  last_valid_user_key_.assign(key.user_key.data(), key.user_key.size());
   last_delete_csn_ = csn;
   last_delete_sequence_ = key.sequence;
 }

@@ -443,6 +443,15 @@ class DBImpl : public DB {
   Status TransferSstFile(ColumnFamilyHandle* cf, uint64_t file_number,
                          SstFilePlacement destination,
                          struct SstTransferResult* result);
+  // Transfer many immutable SSTs of this DB. Data copies may overlap, but the
+  // placement update is published as one VersionEdit per column family. Files
+  // that were compacted away after the caller's listing are skipped. Results,
+  // when requested, are indexed like `files`. Remote placement is irreversible:
+  // a remote SST is never pulled back to local.
+  Status TransferSstFiles(
+      const std::vector<std::pair<ColumnFamilyHandle*, uint64_t>>& files,
+      SstFilePlacement destination,
+      std::vector<struct SstTransferResult>* results = nullptr);
   using DB::GetOptions;
   virtual Options GetOptions(ColumnFamilyHandle* column_family) const override;
   using DB::GetDBOptions;

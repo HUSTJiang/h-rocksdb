@@ -234,25 +234,43 @@ class Simulation {
     Check(db_->CompactRange(compact, handles_[2], nullptr, nullptr));
     WaitBackground();
     Sample();
-    std::vector<LiveFileMetaData> live;
-    db_->GetLiveFilesMetaData(&live);
-    uint64_t active_local = 0;
-    for (const auto& file : live) {
-      const auto name =
-          file.directory + (file.name.front() == '/' ? "" : "/") + file.name;
-      SstFilePlacement where;
-      Check(GetSstFilePlacement(db_->GetFileSystem(), name, &where));
-      if (where == SstFilePlacement::kLocal) active_local += file.size;
-    }
+    // Capacity drain threads are owned by the filesystem and can finish a
+    // transfer between the live-file listing and the space query. Recompute
+    // both sides until they agree or the deadline expires.
+    auto live_local_bytes = [&]() {
+      std::vector<LiveFileMetaData> live;
+      db_->GetLiveFilesMetaData(&live);
+      uint64_t active_local = 0;
+      for (const auto& file : live) {
+        const auto name =
+            file.directory + (file.name.front() == '/' ? "" : "/") + file.name;
+        SstFilePlacement where;
+        Check(GetSstFilePlacement(db_->GetFileSystem(), name, &where));
+        if (where == SstFilePlacement::kLocal) active_local += file.size;
+      }
+      return active_local;
+    };
     LocalSstSpace space;
+    SstDrainStatus drain;
+    uint64_t active_local = live_local_bytes();
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(3);
     do {
       Check(GetLocalSstSpace(db_->GetFileSystem(), "", &space));
-      if (space.bytes <= active_local) break;
+      Check(GetSstDrainStatus(db_->GetFileSystem(), "", &drain));
+      if (drain.active_bytes == active_local && space.bytes >= active_local)
+        break;
+      active_local = live_local_bytes();
       Env::Default()->SleepForMicroseconds(100);
     } while (std::chrono::steady_clock::now() < deadline);
-    Require(space.bytes == active_local, "retired local SST space released");
+    // The drain's active-byte accounting must match live MANIFEST routes.
+    Require(drain.active_bytes == active_local,
+            "active local SST accounting matches live metadata");
+    // GetLocalSstSpace deliberately includes retired reader-pinned copies, and
+    // a table-cache reader may keep one alive after the route moved. Physical
+    // space can therefore exceed active local space, but never be below it.
+    Require(space.bytes >= active_local,
+            "local SST space cannot be below active bytes");
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - begin)
             .count();

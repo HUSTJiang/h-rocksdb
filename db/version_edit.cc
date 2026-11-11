@@ -85,6 +85,7 @@ void VersionEdit::Clear() {
   compact_cursors_.clear();
   deleted_files_.clear();
   new_files_.clear();
+  sst_placement_updates_.clear();
   blob_file_additions_.clear();
   blob_file_garbages_.clear();
   wal_additions_.clear();
@@ -137,6 +138,14 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
   for (const auto& deleted : deleted_files_) {
     PutVarint32Varint32Varint64(dst, kDeletedFile, deleted.first /* level */,
                                 deleted.second /* file number */);
+  }
+  for (const auto& update : sst_placement_updates_) {
+    std::string encoded;
+    PutVarint32(&encoded, static_cast<uint32_t>(update.level));
+    PutVarint64(&encoded, update.file_number);
+    encoded.push_back(static_cast<char>(update.placement));
+    PutVarint32(dst, kSstPlacementUpdate);
+    PutLengthPrefixedSlice(dst, encoded);
   }
 
   bool min_log_num_written = false;
@@ -713,6 +722,32 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
             msg = "deleted file";
           }
         }
+        break;
+      }
+
+      case kSstPlacementUpdate: {
+        Slice encoded;
+        uint32_t update_level = 0;
+        uint64_t number = 0;
+        if (!GetLengthPrefixedSlice(&input, &encoded) || encoded.empty()) {
+          msg = "SST placement update";
+          break;
+        }
+        const auto placement = static_cast<SstFilePlacement>(
+            encoded[encoded.size() - 1]);
+        encoded.remove_suffix(1);
+        if (!GetVarint32(&encoded, &update_level) ||
+            !GetVarint64(&encoded, &number) || !encoded.empty() ||
+            (placement != SstFilePlacement::kLocal &&
+             placement != SstFilePlacement::kRemote)) {
+          msg = "SST placement update";
+          break;
+        }
+        SstPlacementUpdate parsed_update;
+        parsed_update.level = static_cast<int>(update_level);
+        parsed_update.file_number = number;
+        parsed_update.placement = placement;
+        sst_placement_updates_.push_back(parsed_update);
         break;
       }
 

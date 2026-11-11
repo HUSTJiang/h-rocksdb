@@ -671,17 +671,19 @@ TEST_F(TieredSstTest, PosixMissingJournalDoesNotPreventDirectoryRemoval) {
   ASSERT_TRUE(raw->FileExists(dir, IOOptions(), nullptr).IsNotFound());
 }
 
-TEST_F(TieredSstTest,
-       JournalSyncErrorCannotLosePulledPayloadAfterCleanupAndRecovery) {
+TEST_F(TieredSstTest, RemotePayloadRejectsPullAndStaysReadable) {
   const std::string f = "/db/delta/000701.sst";
-  PutFile(f, SstFilePlacement::kRemote, "sync-error-payload");
-  local_->fail_next_journal_sync = true;
+  PutFile(f, SstFilePlacement::kRemote, "remote-payload");
   SstTransferResult result;
-  ASSERT_TRUE(PullSstFileToLocal(fs_.get(), f, &result).IsIOError());
-  ASSERT_EQ(ReadFile(f), "sync-error-payload");
-  ASSERT_OK(RetrySstTransferCleanup(fs_.get(), f, &result));
+  ASSERT_TRUE(PullSstFileToLocal(fs_.get(), f, &result).IsNotSupported());
+  ASSERT_TRUE(StageSstFileToLocal(fs_.get(), f, &result).IsNotSupported());
+  ASSERT_TRUE(local_->FileExists(f, IOOptions(), nullptr).IsNotFound());
+  ASSERT_EQ(ReadFile(f), "remote-payload");
   ASSERT_NO_FATAL_FAILURE(ColdReloadRoutes());
-  ASSERT_EQ(ReadFile(f), "sync-error-payload");
+  // A fresh owner learns the remote route from the MANIFEST registration.
+  ASSERT_OK(RegisterSstFilePlacement(fs_.get(), f, SstFilePlacement::kRemote,
+                                     std::strlen("remote-payload")));
+  ASSERT_EQ(ReadFile(f), "remote-payload");
 }
 
 TEST_F(TieredSstTest,
@@ -721,41 +723,16 @@ TEST_F(TieredSstTest, ReadsContinueLocallyUntilPushPublication) {
   ASSERT_EQ(ReadFile(f), "still-readable");
 }
 
-TEST_F(TieredSstTest,
-       StageDownloadsCandidateWithoutChangingRemoteReadsOrDeletingObs) {
+TEST_F(TieredSstTest, StageLocalCopyIsRejectedForRemoteSst) {
   const std::string f = "/db/delta/000101.sst";
-  PutFile(f, SstFilePlacement::kDefault, "remote-stays-active");
+  PutFile(f, SstFilePlacement::kDefault, "remote-only");
   SstTransferResult result;
-  ASSERT_OK(StageSstFileToLocal(fs_.get(), f, &result));
-  ASSERT_EQ(result.active_placement, SstFilePlacement::kRemote);
-  ASSERT_EQ(result.staged_local_path, f + ".local-stage");
-  ASSERT_OK(local_->FileExists(result.staged_local_path, IOOptions(), nullptr));
-  ASSERT_TRUE(
-      local_->FileExists(f + ".local", IOOptions(), nullptr).IsNotFound());
-  ASSERT_EQ(remote_->deletes, 0U);
-  const auto before = remote_->reads.load();
-  ASSERT_EQ(ReadFile(f), "remote-stays-active");
-  ASSERT_GT(remote_->reads.load(), before);
-  std::vector<std::string> names;
-  ASSERT_OK(fs_->GetChildren("/db/delta", IOOptions(), &names, nullptr));
-  ASSERT_EQ(names, (std::vector<std::string>{"000101.sst"}));
-  ASSERT_OK(fs_->DeleteFile(f, IOOptions(), nullptr));
-  ASSERT_TRUE(local_->FileExists(result.staged_local_path, IOOptions(), nullptr)
-                  .IsNotFound());
-}
-
-TEST_F(TieredSstTest, StageFailureLeavesObsSourceAndRoutingUntouched) {
-  const std::string f = "/db/delta/000101.sst";
-  PutFile(f, SstFilePlacement::kDefault, "remote-valid");
-  local_->fail_append = true;
-  SstTransferResult result;
-  ASSERT_TRUE(StageSstFileToLocal(fs_.get(), f, &result).IsIOError());
-  local_->fail_append = false;
+  ASSERT_TRUE(StageSstFileToLocal(fs_.get(), f, &result).IsNotSupported());
   ASSERT_TRUE(result.staged_local_path.empty());
-  ASSERT_EQ(result.active_placement, SstFilePlacement::kRemote);
+  ASSERT_EQ(result.active_placement, SstFilePlacement::kDefault);
   ASSERT_EQ(remote_->deletes, 0U);
-  ASSERT_EQ(ReadFile(f), "remote-valid");
-  ASSERT_OK(StageSstFileToLocal(fs_.get(), f, &result));
+  ASSERT_TRUE(local_->FileExists(f, IOOptions(), nullptr).IsNotFound());
+  ASSERT_EQ(ReadFile(f), "remote-only");
 }
 
 TEST_F(TieredSstTest, TransferRejectsWrongFsAndNonSstNames) {
@@ -767,18 +744,15 @@ TEST_F(TieredSstTest, TransferRejectsWrongFsAndNonSstNames) {
                   .IsInvalidArgument());
 }
 
-TEST_F(TieredSstTest, PushAndStageThenTrashRenameRetireAllCopies) {
+TEST_F(TieredSstTest, PushThenTrashRenameRetiresLocalSource) {
   const std::string f = "/db/delta/000101.sst", trash = f + "0.trash";
-  PutFile(f, SstFilePlacement::kLocal, "all-copies");
+  PutFile(f, SstFilePlacement::kLocal, "remote-only");
   ASSERT_OK(PushSstFileToRemote(fs_.get(), f));
-  ASSERT_OK(StageSstFileToLocal(fs_.get(), f));
   ASSERT_OK(fs_->RenameFile(f, trash, IOOptions(), nullptr));
   ASSERT_TRUE(local_->FileExists(trash, IOOptions(), nullptr).IsNotFound());
   ASSERT_OK(remote_->FileExists(trash, IOOptions(), nullptr));
-  ASSERT_OK(local_->FileExists(trash + ".local-stage", IOOptions(), nullptr));
   ASSERT_OK(fs_->DeleteFile(trash, IOOptions(), nullptr));
-  for (const auto& name :
-       {f, trash, trash + ".local-copy", trash + ".local-stage"}) {
+  for (const auto& name : {f, trash, trash + ".local-copy", trash + ".local-stage"}) {
     ASSERT_TRUE(local_->FileExists(name, IOOptions(), nullptr).IsNotFound());
   }
 }
@@ -828,89 +802,6 @@ TEST_F(TieredSstTest, NativeDbPushesAnExistingLiveSstThroughPublicInterface) {
   std::string value;
   ASSERT_OK(saved->Get(ReadOptions(), "k103", &value));
   ASSERT_EQ(value, "v103");
-}
-
-TEST_F(TieredSstTest, PullUsesOneCopyAndFreesObsAfterOldReaderCloses) {
-  const std::string f = "/db/delta/000101.sst";
-  PutFile(f, SstFilePlacement::kRemote, "pulled-data");
-  remote_->delete_local_copy = local_;
-  std::unique_ptr<FSRandomAccessFile> old;
-  ASSERT_OK(fs_->NewRandomAccessFile(f, FileOptions(), &old, nullptr));
-  const auto gets = remote_->sequential_reads.load();
-  const auto puts = local_->writes.load();
-  const auto probes = remote_->exists_queries.load();
-  const auto heads = remote_->size_queries.load();
-  const auto lists = remote_->list_queries.load();
-  SstTransferResult result;
-  ASSERT_OK(PullSstFileToLocal(fs_.get(), f, &result));
-  ASSERT_EQ(result.active_placement, SstFilePlacement::kLocal);
-  ASSERT_TRUE(result.source_cleanup_pending);
-  ASSERT_EQ(result.bytes_copied, 11U);
-  ASSERT_EQ(remote_->sequential_reads, gets + 1);
-  ASSERT_EQ(local_->writes, puts + 1);
-  ASSERT_EQ(remote_->exists_queries, probes);
-  ASSERT_EQ(remote_->size_queries, heads);
-  ASSERT_EQ(remote_->list_queries, lists);
-  ASSERT_EQ(remote_->deletes, 0U);
-  ASSERT_EQ(ReadFile(f), "pulled-data");
-  // The reference OBS reader opens its stream lazily. Even reads started
-  // through an old handle after publication must still find the source.
-  char scratch[32];
-  Slice bytes;
-  ASSERT_OK(
-      old->Read(0, sizeof(scratch), IOOptions(), &bytes, scratch, nullptr));
-  ASSERT_EQ(bytes, "pulled-data");
-  old.reset();
-  ASSERT_OK(RetrySstTransferCleanup(fs_.get(), f, &result));
-  ASSERT_FALSE(result.source_cleanup_pending);
-  ASSERT_EQ(remote_->deletes, 1U);
-  ASSERT_TRUE(remote_->FileExists(f, IOOptions(), nullptr).IsNotFound());
-  ASSERT_OK(local_->FileExists(f + ".local-data", IOOptions(), nullptr));
-  ASSERT_EQ(ReadFile(f), "pulled-data");
-  ASSERT_OK(PullSstFileToLocal(fs_.get(), f, &result));
-  ASSERT_EQ(result.bytes_copied, 0U);
-  ASSERT_OK(PushSstFileToRemote(fs_.get(), f, &result));
-  ASSERT_FALSE(result.source_cleanup_pending);
-  ASSERT_TRUE(
-      local_->FileExists(f + ".local-data", IOOptions(), nullptr).IsNotFound());
-  ASSERT_EQ(ReadFile(f), "pulled-data");
-}
-
-TEST_F(TieredSstTest, StagedPullReusesLocalBytesWithoutAnotherDownload) {
-  const std::string f = "/db/delta/000101.sst";
-  PutFile(f, SstFilePlacement::kRemote, "prefetched");
-  ASSERT_OK(StageSstFileToLocal(fs_.get(), f));
-  const auto gets = remote_->sequential_reads.load();
-  const auto puts = local_->writes.load();
-  SstTransferResult result;
-  ASSERT_OK(PullSstFileToLocal(fs_.get(), f, &result));
-  ASSERT_EQ(result.bytes_copied, 0U);
-  ASSERT_EQ(remote_->sequential_reads, gets);
-  ASSERT_EQ(local_->writes, puts);
-  ASSERT_FALSE(result.source_cleanup_pending);
-  ASSERT_EQ(remote_->deletes, 1U);
-  ASSERT_EQ(ReadFile(f), "prefetched");
-}
-
-TEST_F(TieredSstTest, FailedPullKeepsRemoteThenRetryReclaimsSource) {
-  const std::string f = "/db/delta/000101.sst";
-  PutFile(f, SstFilePlacement::kRemote, "unmodified");
-  local_->fail_append = true;
-  SstTransferResult result;
-  ASSERT_TRUE(PullSstFileToLocal(fs_.get(), f, &result).IsIOError());
-  local_->fail_append = false;
-  ASSERT_EQ(result.active_placement, SstFilePlacement::kRemote);
-  ASSERT_EQ(ReadFile(f), "unmodified");
-  ASSERT_EQ(remote_->deletes, 0U);
-  local_->fail_publish = true;
-  ASSERT_TRUE(PullSstFileToLocal(fs_.get(), f, &result).IsIOError());
-  local_->fail_publish = false;
-  ASSERT_EQ(result.active_placement, SstFilePlacement::kRemote);
-  ASSERT_EQ(ReadFile(f), "unmodified");
-  ASSERT_OK(PullSstFileToLocal(fs_.get(), f, &result));
-  ASSERT_EQ(result.bytes_copied, 0U);
-  ASSERT_FALSE(result.source_cleanup_pending);
-  ASSERT_EQ(ReadFile(f), "unmodified");
 }
 
 TEST_F(TieredSstTest, ReaderOpenUsesNoStorageProbesAndNoPayloadWrapper) {
@@ -987,12 +878,11 @@ TEST_F(TieredSstTest, AllLocalDirectoryListingAvoidsRemoteUntilRemoteHistory) {
 TEST_F(TieredSstTest, ColdRoutingRecoveryUsesJournalNotOldMemoryState) {
   const std::string local = "/db/delta/000101.sst";
   const std::string pushed = "/db/delta/000102.sst";
-  const std::string pulled = "/db/delta/000103.sst";
+  const std::string journal_local = "/db/delta/000103.sst";
   PutFile(local, SstFilePlacement::kLocal, "created-local");
   PutFile(pushed, SstFilePlacement::kLocal, "pushed-remote");
-  PutFile(pulled, SstFilePlacement::kRemote, "pulled-local");
+  PutFile(journal_local, SstFilePlacement::kLocal, "journal-local");
   ASSERT_OK(PushSstFileToRemote(fs_.get(), pushed));
-  ASSERT_OK(PullSstFileToLocal(fs_.get(), pulled));
   // New backend identities force a different in-memory routing domain.
   auto cold_remote = std::make_shared<TestBackend>(remote_->backend());
   auto cold_local = std::make_shared<TestBackend>(local_->backend());
@@ -1001,17 +891,49 @@ TEST_F(TieredSstTest, ColdRoutingRecoveryUsesJournalNotOldMemoryState) {
   // Historical MANIFEST additions must not override the migration journal.
   ASSERT_OK(RegisterSstFilePlacement(cold.get(), pushed,
                                      SstFilePlacement::kLocal, 13));
-  ASSERT_OK(RegisterSstFilePlacement(cold.get(), pulled,
+  ASSERT_OK(RegisterSstFilePlacement(cold.get(), journal_local,
                                      SstFilePlacement::kRemote, 12));
   auto original = fs_;
   fs_ = cold;
   ASSERT_EQ(ReadFile(local), "created-local");
   ASSERT_EQ(ReadFile(pushed), "pushed-remote");
-  ASSERT_EQ(ReadFile(pulled), "pulled-local");
+  ASSERT_EQ(ReadFile(journal_local), "journal-local");
   fs_ = original;
 }
 
-TEST_F(TieredSstTest, NativeTransferDefersOnlyInFlightIteratorAndPullsBack) {
+TEST_F(TieredSstTest, RemoteMoveDeletesLocalAndIsIrreversible) {
+  const std::string f = "/db/delta/000201.sst";
+  PutFile(f, SstFilePlacement::kLocal, "remote-only");
+  SstTransferResult result;
+  ASSERT_OK(PushSstFileToRemote(fs_.get(), f, &result));
+  ASSERT_EQ(result.active_placement, SstFilePlacement::kRemote);
+  ASSERT_GT(result.bytes_copied, 0U);
+  // The SST has exactly one durable medium after the move.
+  ASSERT_TRUE(local_->FileExists(f, IOOptions(), nullptr).IsNotFound());
+  ASSERT_OK(remote_->FileExists(f, IOOptions(), nullptr));
+
+  // A fresh process resolves the journal to remote and reads the shared copy.
+  auto cold_remote = std::make_shared<TestBackend>(remote_->backend());
+  auto cold_local = std::make_shared<TestBackend>(local_->backend());
+  auto cold = NewTieredSstFileSystem(cold_remote, cold_local);
+  ASSERT_OK(cold->RegisterDbPaths({"/db/delta"}));
+  SstFilePlacement placement;
+  ASSERT_OK(GetSstFilePlacement(cold.get(), f, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kRemote);
+  auto original = fs_;
+  fs_ = cold;
+  ASSERT_EQ(ReadFile(f), "remote-only");
+  fs_ = original;
+
+  // Remote placement is irreversible: neither pull nor stage may recreate a
+  // local durable copy.
+  ASSERT_TRUE(PullSstFileToLocal(fs_.get(), f, &result).IsNotSupported());
+  ASSERT_TRUE(StageSstFileToLocal(fs_.get(), f, &result).IsNotSupported());
+  ASSERT_TRUE(local_->FileExists(f, IOOptions(), nullptr).IsNotFound());
+  ASSERT_OK(remote_->FileExists(f, IOOptions(), nullptr));
+}
+
+TEST_F(TieredSstTest, NativeTransferDefersOnlyInFlightIterator) {
   options_.max_open_files = -1;
   options_.sst_local_storage = true;
   ASSERT_NO_FATAL_FAILURE(Open());
@@ -1039,15 +961,12 @@ TEST_F(TieredSstTest, NativeTransferDefersOnlyInFlightIteratorAndPullsBack) {
   ASSERT_FALSE(result.source_cleanup_pending);
   ASSERT_TRUE(local_->FileExists(f, IOOptions(), nullptr).IsNotFound());
   ASSERT_NO_FATAL_FAILURE(Verify());
-  remote_->delete_local_copy = local_;
-  auto gets = remote_->sequential_reads.load();
-  auto reads = local_->reads.load();
-  ASSERT_OK(TransferSstFile(db_.get(), nullptr, files[0].file_number,
-                            SstFilePlacement::kLocal, &result));
-  ASSERT_EQ(remote_->sequential_reads, gets + 1);
-  ASSERT_EQ(local_->reads, reads);  // No target readback/prefetch during pull.
-  ASSERT_FALSE(result.source_cleanup_pending);
-  ASSERT_TRUE(remote_->FileExists(f, IOOptions(), nullptr).IsNotFound());
+  // Remote placement is irreversible: an explicit pull request is rejected and
+  // the local directory stays empty.
+  ASSERT_TRUE(TransferSstFile(db_.get(), nullptr, files[0].file_number,
+                              SstFilePlacement::kLocal, &result)
+                  .IsNotSupported());
+  ASSERT_TRUE(local_->FileExists(f, IOOptions(), nullptr).IsNotFound());
   ASSERT_NO_FATAL_FAILURE(Verify());
   db_.reset();
   ASSERT_NO_FATAL_FAILURE(Open());
@@ -1220,13 +1139,26 @@ TEST_F(TieredSstTest, JournalIgnoresIncompleteTailAndRejectsBadChecksum) {
   ASSERT_OK(GetSstFilePlacement(cold.get(), f, &placement));
   ASSERT_EQ(placement, SstFilePlacement::kRemote);
   // The next publication truncates the incomplete tail before appending.
-  ASSERT_OK(PullSstFileToLocal(cold.get(), f));
+  const std::string g = "/db/delta/000102.sst";
+  {
+    FileOptions fo;
+    fo.sst_file_placement = SstFilePlacement::kLocal;
+    std::unique_ptr<FSWritableFile> writer;
+    ASSERT_OK(cold->NewWritableFile(g, fo, &writer, nullptr));
+    ASSERT_OK(writer->Append("next", IOOptions(), nullptr));
+    ASSERT_OK(writer->Close(IOOptions(), nullptr));
+  }
+  ASSERT_OK(RegisterSstFilePlacement(cold.get(), g, SstFilePlacement::kLocal,
+                                     std::strlen("next")));
+  ASSERT_OK(PushSstFileToRemote(cold.get(), g));
   auto again_local = std::make_shared<TestBackend>(local_->backend());
   auto again_remote = std::make_shared<TestBackend>(remote_->backend());
   auto again = NewTieredSstFileSystem(again_remote, again_local);
   ASSERT_OK(again->RegisterDbPaths({"/db/delta"}));
   ASSERT_OK(GetSstFilePlacement(again.get(), f, &placement));
-  ASSERT_EQ(placement, SstFilePlacement::kLocal);
+  ASSERT_EQ(placement, SstFilePlacement::kRemote);
+  ASSERT_OK(GetSstFilePlacement(again.get(), g, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kRemote);
   // Do not let the original cached journal writer append at an old offset.
   fs_ = cold;
   local_ = cold_local;
@@ -1243,7 +1175,7 @@ TEST_F(TieredSstTest, JournalIgnoresIncompleteTailAndRejectsBadChecksum) {
 }
 
 TEST_F(TieredSstTest,
-       ConcurrentQueriesFlushAndCheckpointDuringBidirectionalMoves) {
+       ConcurrentQueriesFlushAndCheckpointDuringRemoteMove) {
   options_.max_open_files = -1;
   options_.sst_local_storage = true;
   ASSERT_NO_FATAL_FAILURE(Open());
@@ -1284,6 +1216,10 @@ TEST_F(TieredSstTest,
     }
     return Status::OK();
   });
+  ASSERT_OK(
+      TransferSstFile(db_.get(), nullptr, number, SstFilePlacement::kRemote));
+  // Remote placement is irreversible, so the only repeated operation left is
+  // an idempotent push while flush/checkpoint traffic continues.
   for (int round = 0; round < 8; ++round) {
     ASSERT_OK(
         TransferSstFile(db_.get(), nullptr, number, SstFilePlacement::kRemote));
@@ -1293,8 +1229,6 @@ TEST_F(TieredSstTest,
       std::unique_ptr<Checkpoint> checkpoint(raw);
       ASSERT_OK(checkpoint->CreateCheckpoint("/checkpoint"));
     }
-    ASSERT_OK(
-        TransferSstFile(db_.get(), nullptr, number, SstFilePlacement::kLocal));
   }
   ASSERT_OK(ingest.get());
   stop.store(true);
@@ -1329,17 +1263,18 @@ TEST_F(TieredSstTest, NativeColdOpenRecoversMovedFilesWithFreshBackends) {
   ASSERT_EQ(files.size(), 1U);
   ASSERT_OK(TransferSstFile(db_.get(), nullptr, files[0].file_number,
                             SstFilePlacement::kRemote));
-  ASSERT_OK(db_->SetOptions({{"sst_local_storage", "false"}}));
+  // The second flush stays local: the reopened DB must resolve a mixed set
+  // where one SST lives only on the shared backend and one only on disk.
   for (int i = 100; i < 200; ++i)
     ASSERT_OK(db_->Put(WriteOptions(), "k" + std::to_string(i),
                        "v" + std::to_string(i)));
   ASSERT_OK(db_->Flush(FlushOptions()));
   files = Files();
   ASSERT_EQ(files.size(), 2U);
-  ASSERT_OK(TransferSstFile(db_.get(), nullptr, files.front().file_number,
-                            SstFilePlacement::kLocal));
   ASSERT_NO_FATAL_FAILURE(Verify());
   db_.reset();
+  // Existing local SSTs remain readable even when new outputs go remote.
+  options_.sst_local_storage = false;
   auto fresh_local = std::make_shared<TestBackend>(local_->backend());
   auto fresh_remote = std::make_shared<TestBackend>(remote_->backend());
   fs_ = NewTieredSstFileSystem(fresh_remote, fresh_local);
@@ -1427,8 +1362,10 @@ TEST_F(TieredSstTest, PlacementRefreshDoesNotIncreaseWriteSlowdown) {
   ASSERT_TRUE(
       db_->GetIntProperty(DB::Properties::kActualDelayedWriteRate, &after));
   ASSERT_EQ(after, before);
-  ASSERT_OK(TransferSstFile(db_.get(), nullptr, files[0].file_number,
-                            SstFilePlacement::kLocal));
+  // A second placement refresh (another SST) must not recalculate pressure
+  // either. Remote placement is irreversible, so the test moves both SSTs.
+  ASSERT_OK(TransferSstFile(db_.get(), nullptr, files[1].file_number,
+                            SstFilePlacement::kRemote));
   ASSERT_TRUE(
       db_->GetIntProperty(DB::Properties::kActualDelayedWriteRate, &after));
   ASSERT_EQ(after, before);
@@ -1924,13 +1861,11 @@ TEST_F(TieredSstTest, CapacityUsesActiveCopiesAndResetsAfterMigration) {
       create("/db/delta/000223.sst", SstFilePlacement::kLocal));
 }
 
-TEST_F(TieredSstTest,
-       LocalSpaceTracksPrefetchLinksRetirementAndPullWithoutProbes) {
+TEST_F(TieredSstTest, LocalSpaceTracksLinksRetirementWithoutRemoteProbes) {
   PutFile("/db/delta/000240.sst", SstFilePlacement::kLocal,
           std::string(40, 'a'));
   PutFile("/db/delta/000241.sst", SstFilePlacement::kRemote,
           std::string(60, 'b'));
-  ASSERT_OK(StageSstFileToLocal(fs_.get(), "/db/delta/000241.sst"));
   ASSERT_OK(fs_->LinkFile("/db/delta/000240.sst", "/db/000242.sst", IOOptions(),
                           nullptr));
   std::unique_ptr<FSRandomAccessFile> reader;
@@ -1939,18 +1874,16 @@ TEST_F(TieredSstTest,
   ASSERT_OK(fs_->DeleteFile("/db/delta/000240.sst", IOOptions(), nullptr));
   LocalSstSpace space;
   ASSERT_OK(GetLocalSstSpace(fs_.get(), "", &space));
-  ASSERT_EQ(space.bytes, 140U);
-  ASSERT_EQ(space.peak_bytes, 140U);
+  ASSERT_EQ(space.bytes, 80U);
+  ASSERT_EQ(space.peak_bytes, 80U);
   reader.reset();
   ASSERT_OK(RetrySstTransferCleanup(fs_.get(), "/db/delta/000240.sst"));
-  ASSERT_OK(PullSstFileToLocal(fs_.get(), "/db/delta/000241.sst"));
   const auto probes = local_->size_queries + remote_->size_queries +
                       local_->exists_queries + remote_->exists_queries;
   ASSERT_OK(GetLocalSstSpace(fs_.get(), "", &space));
-  ASSERT_EQ(space.bytes, 100U);
+  ASSERT_EQ(space.bytes, 40U);
   ASSERT_EQ(probes, local_->size_queries + remote_->size_queries +
                         local_->exists_queries + remote_->exists_queries);
-  ASSERT_OK(fs_->DeleteFile("/db/delta/000241.sst", IOOptions(), nullptr));
   ASSERT_OK(fs_->DeleteFile("/db/000242.sst", IOOptions(), nullptr));
   ASSERT_OK(GetLocalSstSpace(fs_.get(), "", &space));
   ASSERT_EQ(space.bytes, 0U);
@@ -6794,10 +6727,20 @@ TEST_F(DeltaLifecycleTest, PerformanceCapacityFallback) {
 }
 
 TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
-  // GaussDB's native CSNLOG uses physical paths. Use the real local path
-  // on both counted backends here; the other tests isolate the SST bytes in
-  // two distinct directory trees. Both routes are still checked separately.
-  auto local = std::make_shared<TestBackend>(FileSystem::Default());
+  // GaussDB's native CSNLOG uses physical paths, so the shared/original
+  // backend must stay on the real filesystem. Isolate only the local SST
+  // backend: that makes checkpoint-time migration copy real bytes and keeps
+  // CSNLOG's physical paths valid.
+  ASSERT_OK(Env::Default()->CreateDirIfMissing(root_ + "/gauss_local"));
+  // The DB path is absolute; pre-create the chroot-mapped parent so the
+  // local backend can create the DB directory one level at a time.
+  std::error_code ec;
+  std::filesystem::create_directories(root_ + "/gauss_local" + root_, ec);
+  ASSERT_FALSE(ec) << ec.message();
+  auto local_ns = std::make_shared<TestNamespace>(FileSystem::Default(),
+                                                 root_ + "/gauss_local");
+  ASSERT_OK(local_ns->PrepareOptions(ConfigOptions()));
+  auto local = std::make_shared<TestBackend>(local_ns);
   auto remote = std::make_shared<TestBackend>(FileSystem::Default());
   auto env = NewCompositeEnv(remote);
   Options opts;
@@ -6881,11 +6824,83 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
   ASSERT_OK(reader->Rollback());
   reader.reset();
   uint64_t redo = 1;
-  ASSERT_OK(engine->Checkpoint(&redo, handles, false));
+  // Deliberately checkpoint only one CF. The MANIFEST copied by the access
+  // layer still describes all CFs, so the drain must move local SSTs of CFs
+  // that were not part of the flush request as well.
+  ASSERT_OK(engine->Checkpoint(&redo, {handles[1]}, false));
+  ASSERT_GT(remote->writes, 0U);
+  {
+    std::vector<LiveFileMetaData> live;
+    engine->GetLiveFilesMetaData(&live);
+    for (const auto& file : live) {
+      // The checkpoint moves every live SST to the shared backend and leaves
+      // no local payload behind; the MANIFEST and the journal agree.
+      ASSERT_EQ(file.sst_file_placement, SstFilePlacement::kRemote);
+      SstFilePlacement placement = SstFilePlacement::kLocal;
+      ASSERT_OK(GetSstFilePlacement(
+          engine->GetFileSystem(),
+          file.db_path + "/" + file.relative_filename, &placement));
+      ASSERT_EQ(placement, SstFilePlacement::kRemote);
+      ASSERT_OK(remote->FileExists(
+          file.db_path + "/" + file.relative_filename, IOOptions(), nullptr));
+      ASSERT_TRUE(local->FileExists(
+          file.db_path + "/" + file.relative_filename, IOOptions(), nullptr)
+                      .IsNotFound());
+    }
+  }
+  // A second checkpoint has no new local payload to publish: every SST is
+  // already remote, so the sweep is idempotent and must not copy again.
+  const uint64_t remote_payload = remote->payload_bytes.load();
+  ASSERT_OK(engine->Checkpoint(&redo, {handles[1]}, false));
+  ASSERT_EQ(remote->payload_bytes.load(), remote_payload);
   close();
+
+  // Destination DN after the metadata-only migration: same shared backend,
+  // brand-new local directory. Every SST must now be readable from the shared
+  // backend even though the MANIFEST was the only thing copied over.
+  std::error_code bec;
+  std::filesystem::create_directories(root_ + "/gauss_local_b" + root_, bec);
+  ASSERT_FALSE(bec) << bec.message();
+  auto local_b_ns = std::make_shared<TestNamespace>(
+      FileSystem::Default(), root_ + "/gauss_local_b");
+  ASSERT_OK(local_b_ns->PrepareOptions(ConfigOptions()));
+  auto local_b = std::make_shared<TestBackend>(local_b_ns);
+  Options b_opts = opts;
+  b_opts.sst_local_file_system = local_b;
+  std::vector<ColumnFamilyHandle*> b_handles;
+  TransactionDB* b_raw = nullptr;
+  ASSERT_OK(TransactionDB::Open(b_opts, txopts, path, cfs, &b_handles, &b_raw));
+  {
+    std::unique_ptr<TransactionDB> b(b_raw);
+    std::unique_ptr<Transaction> b_reader(b->BeginTransaction(WriteOptions()));
+    ASSERT_OK(b_reader->SetName("100005"));
+    for (unsigned cf = 1; cf < b_handles.size(); ++cf) {
+      std::string v;
+      const auto& cf_key = cf == 2 ? delta_key : key;
+      ro.snapshot_csn = first + 2;
+      ASSERT_OK(b_reader->Get(ro, b_handles[cf], cf_key, &v));
+      ASSERT_EQ(v, "new");
+    }
+    ASSERT_OK(b_reader->Rollback());
+    for (auto* handle : b_handles) delete handle;
+  }
+
   raw = nullptr;
   ASSERT_OK(TransactionDB::Open(opts, txopts, path, cfs, &handles, &raw));
   engine.reset(raw);
+  {
+    // The journal override must survive a reopen: every SST stays on the
+    // shared backend and the source has no local payload to fall back to.
+    std::vector<LiveFileMetaData> live;
+    engine->GetLiveFilesMetaData(&live);
+    for (const auto& file : live) {
+      SstFilePlacement placement = SstFilePlacement::kLocal;
+      ASSERT_OK(GetSstFilePlacement(
+          engine->GetFileSystem(),
+          file.db_path + "/" + file.relative_filename, &placement));
+      ASSERT_EQ(placement, SstFilePlacement::kRemote);
+    }
+  }
   reader.reset(engine->BeginTransaction(WriteOptions()));
   ASSERT_OK(reader->SetName("100004"));
   for (unsigned cf = 1; cf < handles.size(); ++cf) {
@@ -6896,6 +6911,310 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
   }
   ASSERT_OK(reader->Rollback());
 }
+// Repro/migration contract for GaussDB offline-elastic resize: node A keeps
+// SSTs on its local backend (unlimited local budget) while CURRENT/MANIFEST
+// live on the shared original backend. Node B shares that backend but has an
+// empty local directory. After A's checkpoint drains local SSTs to the shared
+// backend, the metadata-only migration must remain readable on B.
+TEST_F(TieredSstTest, MetadataOnlyMigrationAfterCheckpointDrain) {
+  options_.sst_local_storage = true;
+  options_.sst_local_storage_budget = 0;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  for (int i = 0; i < 200; ++i) {
+    ASSERT_OK(db_->Put(WriteOptions(), "k" + std::to_string(i),
+                       "v" + std::to_string(i)));
+  }
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_NO_FATAL_FAILURE(Verify());
+  const auto files = Files();
+  ASSERT_EQ(files.size(), 1U);
+
+  // Equivalent to the drain performed by GaussdbTxnDB::Checkpoint before the
+  // new MANIFEST is written.
+  SstTransferResult result;
+  ASSERT_OK(TransferSstFile(db_.get(), nullptr, files[0].file_number,
+                            SstFilePlacement::kRemote, &result));
+  ASSERT_EQ(result.active_placement, SstFilePlacement::kRemote);
+  db_.reset();
+
+  ASSERT_OK(Env::Default()->CreateDirIfMissing(root_ + "/localB"));
+  auto local_b_ns = std::make_shared<TestNamespace>(
+      FileSystem::Default(), root_ + "/localB");
+  ASSERT_OK(local_b_ns->PrepareOptions(ConfigOptions()));
+  auto local_b = std::make_shared<TestBackend>(local_b_ns);
+  Options b_options = options_;
+  b_options.env = remote_env_.get();
+  b_options.sst_local_file_system = local_b;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(b_options, "/db", &raw));
+  std::unique_ptr<DB> b(raw);
+  for (int i = 0; i < 200; ++i) {
+    std::string value;
+    ASSERT_OK(b->Get(ReadOptions(), "k" + std::to_string(i), &value));
+    ASSERT_EQ(value, "v" + std::to_string(i));
+  }
+}
+
+TEST_F(TieredSstTest, ReadFallsBackFromMissingLocalToRemote) {
+  const std::string f = "/db/delta/000301.sst";
+  const std::string payload(96, 'r');
+  PutFile(f, SstFilePlacement::kLocal, payload);
+  // Publish immutable bytes to the shared backend without touching the route
+  // or MANIFEST, then lose the node-local copy.
+  PutFileOn(remote_.get(), f, SstFilePlacement::kRemote, payload);
+  ASSERT_OK(local_->DeleteFile(f, IOOptions(), nullptr));
+  ASSERT_EQ(ReadFile(f), payload);
+  SstFilePlacement placement = SstFilePlacement::kDefault;
+  ASSERT_OK(GetSstFilePlacement(fs_.get(), f, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kRemote);
+  uint64_t size = 0;
+  ASSERT_OK(fs_->GetFileSize(f, IOOptions(), &size, nullptr));
+  ASSERT_EQ(size, payload.size());
+  ASSERT_OK(remote_->FileExists(f, IOOptions(), nullptr));
+}
+
+TEST_F(TieredSstTest, MissingRemoteIsNotMaskedByAStaleLocalAlias) {
+  const std::string f = "/db/delta/000302.sst";
+  const std::string payload(96, 'l');
+  PutFile(f, SstFilePlacement::kRemote, payload);
+  {
+    std::unique_ptr<FSWritableFile> file;
+    ASSERT_OK(local_->NewWritableFile(f + ".local-data", FileOptions(), &file,
+                                      nullptr));
+    ASSERT_OK(file->Append(payload, IOOptions(), nullptr));
+    ASSERT_OK(file->Close(IOOptions(), nullptr));
+  }
+  // Remote placement is irreversible: losing the remote object is a real
+  // error and a stale local alias must never be resurrected as the route.
+  ASSERT_OK(remote_->DeleteFile(f, IOOptions(), nullptr));
+  std::unique_ptr<FSRandomAccessFile> file;
+  const auto s = fs_->NewRandomAccessFile(f, FileOptions(), &file, nullptr);
+  ASSERT_TRUE(!s.ok()) << s.ToString();
+  ASSERT_EQ(file, nullptr);
+  SstFilePlacement placement = SstFilePlacement::kDefault;
+  ASSERT_OK(GetSstFilePlacement(fs_.get(), f, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kRemote);
+}
+
+TEST_F(TieredSstTest, ReadFallbackRejectsDifferentImmutableSize) {
+  const std::string f = "/db/delta/000303.sst";
+  PutFile(f, SstFilePlacement::kLocal, "expected-payload");
+  PutFileOn(remote_.get(), f, SstFilePlacement::kRemote, "wrong");
+  ASSERT_OK(local_->DeleteFile(f, IOOptions(), nullptr));
+  std::unique_ptr<FSRandomAccessFile> file;
+  const auto s = fs_->NewRandomAccessFile(f, FileOptions(), &file, nullptr);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  ASSERT_EQ(file, nullptr);
+  SstFilePlacement placement = SstFilePlacement::kDefault;
+  ASSERT_OK(GetSstFilePlacement(fs_.get(), f, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kLocal);
+}
+
+TEST_F(TieredSstTest, CheckpointBarrierForcesRemoteAndWaitsForLocalWriter) {
+  const std::string forced = "/db/delta/000304.sst";
+  ASSERT_OK(SetSstRemoteOnly(fs_.get(), true));
+  PutFile(forced, SstFilePlacement::kLocal, "forced-remote");
+  SstFilePlacement placement = SstFilePlacement::kDefault;
+  ASSERT_OK(GetSstFilePlacement(fs_.get(), forced, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kRemote);
+  ASSERT_TRUE(local_->FileExists(forced, IOOptions(), nullptr).IsNotFound());
+  ASSERT_OK(remote_->FileExists(forced, IOOptions(), nullptr));
+  SstTransferResult result;
+  ASSERT_TRUE(PullSstFileToLocal(fs_.get(), forced, &result).IsNotSupported());
+  // A local-source hard link would publish a new local route and must also be
+  // rejected; a remote source remains safe and usable during the barrier.
+  const std::string local_link_src = "/db/delta/000307.sst";
+  const std::string remote_link_src = "/db/delta/000309.sst";
+  const std::string link_dst = "/db/delta/000308.sst";
+  ASSERT_OK(SetSstRemoteOnly(fs_.get(), false));
+  PutFile(local_link_src, SstFilePlacement::kLocal, "local-link-source");
+  PutFile(remote_link_src, SstFilePlacement::kRemote, "remote-link-source");
+  ASSERT_OK(SetSstRemoteOnly(fs_.get(), true));
+  ASSERT_TRUE(
+      fs_->LinkFile(local_link_src, link_dst, IOOptions(), nullptr).IsBusy());
+  ASSERT_OK(fs_->LinkFile(remote_link_src, link_dst, IOOptions(), nullptr));
+  ASSERT_OK(GetSstFilePlacement(fs_.get(), link_dst, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kRemote);
+  ASSERT_OK(SetSstRemoteOnly(fs_.get(), false));
+
+  // A local output admitted before the barrier must finish routing
+  // registration before the barrier can report success.
+  const std::string in_flight = "/db/delta/000305.sst";
+  const std::string payload = "in-flight-local-output";
+  std::promise<void> opened;
+  std::promise<void> release;
+  std::atomic<bool> writer_ok{true};
+  std::atomic<bool> barrier_done{false};
+  std::atomic<bool> barrier_ok{true};
+  std::thread writer([&] {
+    FileOptions options;
+    options.sst_file_placement = SstFilePlacement::kLocal;
+    options.sst_local_storage_scope = "/db:1";
+    std::unique_ptr<FSWritableFile> file;
+    auto s = fs_->NewWritableFile(in_flight, options, &file, nullptr);
+    opened.set_value();
+    if (!s.ok() || !file) {
+      writer_ok.store(false);
+      return;
+    }
+    release.get_future().wait();
+    if (!file->Append(payload, IOOptions(), nullptr).ok() ||
+        !file->Close(IOOptions(), nullptr).ok() ||
+        !RegisterSstFilePlacement(fs_.get(), in_flight,
+                                  SstFilePlacement::kLocal, payload.size())
+             .ok()) {
+      writer_ok.store(false);
+    }
+  });
+  opened.get_future().wait();
+  std::thread barrier([&] {
+    barrier_ok.store(SetSstRemoteOnly(fs_.get(), true).ok());
+    barrier_done.store(true);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_FALSE(barrier_done.load());
+  release.set_value();
+  writer.join();
+  barrier.join();
+  ASSERT_TRUE(writer_ok.load());
+  ASSERT_TRUE(barrier_ok.load());
+  ASSERT_TRUE(barrier_done.load());
+  ASSERT_OK(GetSstFilePlacement(fs_.get(), in_flight, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kLocal);
+  ASSERT_OK(SetSstRemoteOnly(fs_.get(), false));
+
+  // The barrier is per DB wrapper, not process-global routing state.
+  const std::string other_path = "/db/delta/000306.sst";
+  auto other = NewTieredSstFileSystem(remote_, local_, "/db", "/db");
+  ASSERT_OK(SetSstRemoteOnly(other.get(), true));
+  PutFile(other_path, SstFilePlacement::kLocal, "other-db-local");
+  ASSERT_OK(GetSstFilePlacement(fs_.get(), other_path, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kLocal);
+  ASSERT_OK(SetSstRemoteOnly(other.get(), false));
+}
+
+TEST_F(TieredSstTest, LinkFileDiscoversRemoteSourceAndRecoversMissingLocal) {
+  const std::string payload(96, 'x');
+  // Export/import can supply a source that exists only on the original backend
+  // and has no routing entry. Discovery must not recursively lock the held SST
+  // lifecycle mutex.
+  const std::string unregistered = "/db/delta/000310.sst";
+  ASSERT_NO_FATAL_FAILURE(
+      PutFileOn(remote_.get(), unregistered, SstFilePlacement::kRemote,
+                payload));
+  const std::string linked_remote = "/db/delta/000311.sst";
+  ASSERT_OK(fs_->LinkFile(unregistered, linked_remote, IOOptions(), nullptr));
+  SstFilePlacement placement = SstFilePlacement::kDefault;
+  ASSERT_OK(GetSstFilePlacement(fs_.get(), linked_remote, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kRemote);
+  ASSERT_EQ(ReadFile(linked_remote), payload);
+  ASSERT_EQ(ReadFile(unregistered), payload);
+
+  // A local route whose payload disappeared must recover the remote copy
+  // before linking, while the same lifecycle lock is already held.
+  const std::string local_source = "/db/delta/000312.sst";
+  const std::string linked_recovered = "/db/delta/000313.sst";
+  PutFile(local_source, SstFilePlacement::kLocal, payload);
+  ASSERT_NO_FATAL_FAILURE(PutFileOn(remote_.get(), local_source,
+                                    SstFilePlacement::kRemote, payload));
+  ASSERT_OK(local_->DeleteFile(local_source, IOOptions(), nullptr));
+  ASSERT_OK(fs_->LinkFile(local_source, linked_recovered, IOOptions(), nullptr));
+  ASSERT_OK(GetSstFilePlacement(fs_.get(), local_source, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kRemote);
+  ASSERT_OK(GetSstFilePlacement(fs_.get(), linked_recovered, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kRemote);
+  ASSERT_EQ(ReadFile(linked_recovered), payload);
+}
+
+TEST_F(TieredSstTest, BarrierSweepPublishesUnreferencedLocalLink) {
+  const std::string payload(96, 's');
+  const std::string external = "/db/delta/000320.sst";
+  {
+    std::unique_ptr<FSWritableFile> file;
+    ASSERT_OK(local_->NewWritableFile(external, FileOptions(), &file, nullptr));
+    ASSERT_OK(file->Append(payload, IOOptions(), nullptr));
+    ASSERT_OK(file->Close(IOOptions(), nullptr));
+  }
+  // Model ingestion: LinkFile publishes a local route before any MANIFEST edit
+  // references the new file.
+  const std::string dest = "/db/delta/000321.sst";
+  ASSERT_OK(fs_->LinkFile(external, dest, IOOptions(), nullptr));
+  SstFilePlacement placement = SstFilePlacement::kDefault;
+  ASSERT_OK(GetSstFilePlacement(fs_.get(), dest, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kLocal);
+
+  ASSERT_OK(SetSstRemoteOnly(fs_.get(), true));
+  uint64_t migrated = 0;
+  ASSERT_OK(MigrateLocalSstsToRemote(fs_.get(), &migrated));
+  ASSERT_GE(migrated, 1U);
+  ASSERT_OK(GetSstFilePlacement(fs_.get(), dest, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kRemote);
+  ASSERT_TRUE(local_->FileExists(dest, IOOptions(), nullptr).IsNotFound());
+  ASSERT_EQ(ReadFile(dest), payload);
+  ASSERT_OK(SetSstRemoteOnly(fs_.get(), false));
+}
+
+// A target node can open a metadata-only migration even if the MANIFEST still
+// says local: the payload publication may have completed while the source
+// checkpoint did not get to rewrite the placement. The first read adopts the
+// surviving shared copy and persists the corrected route locally.
+TEST_F(TieredSstTest, MetadataOnlyOpenFallsBackWhenManifestStillLocal) {
+  options_.sst_local_storage = true;
+  options_.sst_local_storage_budget = 0;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  for (int i = 0; i < 200; ++i) {
+    ASSERT_OK(db_->Put(WriteOptions(), "k" + std::to_string(i),
+                       "v" + std::to_string(i)));
+  }
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_NO_FATAL_FAILURE(Verify());
+  const auto files = Files();
+  ASSERT_EQ(files.size(), 1U);
+  const auto& file = files[0];
+  ASSERT_EQ(file.sst_file_placement, SstFilePlacement::kLocal);
+  const auto path = file.db_path + "/" + file.relative_filename;
+
+  std::string payload;
+  {
+    std::unique_ptr<FSSequentialFile> input;
+    ASSERT_OK(local_->NewSequentialFile(path, FileOptions(), &input, nullptr));
+    std::vector<char> scratch(4096);
+    for (;;) {
+      Slice got;
+      ASSERT_OK(input->Read(scratch.size(), IOOptions(), &got, scratch.data(),
+                            nullptr));
+      payload.append(got.data(), got.size());
+      if (got.size() < scratch.size()) break;
+    }
+  }
+  ASSERT_GT(payload.size(), 0U);
+  // Simulate "payloads already published, MANIFEST not yet repaired".
+  ASSERT_NO_FATAL_FAILURE(
+      PutFileOn(remote_.get(), path, SstFilePlacement::kRemote, payload));
+  db_.reset();
+
+  ASSERT_OK(Env::Default()->CreateDirIfMissing(root_ + "/localB"));
+  auto local_b_ns = std::make_shared<TestNamespace>(FileSystem::Default(),
+                                                    root_ + "/localB");
+  ASSERT_OK(local_b_ns->PrepareOptions(ConfigOptions()));
+  auto local_b = std::make_shared<TestBackend>(local_b_ns);
+  Options b_options = options_;
+  b_options.env = remote_env_.get();
+  b_options.sst_local_file_system = local_b;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(b_options, "/db", &raw));
+  std::unique_ptr<DB> b(raw);
+  for (int i = 0; i < 200; ++i) {
+    std::string value;
+    ASSERT_OK(b->Get(ReadOptions(), "k" + std::to_string(i), &value));
+    ASSERT_EQ(value, "v" + std::to_string(i));
+  }
+  ASSERT_OK(b->VerifyChecksum());
+  SstFilePlacement placement = SstFilePlacement::kDefault;
+  ASSERT_OK(GetSstFilePlacement(b->GetFileSystem(), path, &placement));
+  ASSERT_EQ(placement, SstFilePlacement::kRemote);
+}
+
 #include "env/tiered_sst_route_strict_test.inc"
 #include "tools/delta_lifecycle_crash_harness.inc"
 #endif  // OS_WIN

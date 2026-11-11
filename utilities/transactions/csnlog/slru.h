@@ -2,6 +2,8 @@
 #pragma once
 
 
+#include <vector>
+
 #include "util/string_util.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/status.h"
@@ -152,7 +154,15 @@ friend class CSNLOGCtlData;
     Status SimpleLruReadPage(int64_t pageno, bool write_ok, uint64_t lsn, int &slot);
     Status SimpleLruReadPage_ReadOnly(int64_t pageno, uint64_t lsn, int &slot);
     Status SimpleLruWritePage(int slotno);
-    void SimpleLruFlush(bool checkpoint);
+    // Writes dirty pages to their segment files. When `sync_files` is false,
+    // the caller must later fsync the returned segment numbers (see
+    // SyncWrittenSegments) before the flush counts as durable.
+    void SimpleLruFlush(bool checkpoint, bool sync_files = true,
+                        std::vector<int64_t>* written_segments = nullptr);
+    // Fsync each distinct segment file once. Multiple CSNLOG partitions share
+    // segment files, so checkpoint flushes write all of them first and then
+    // sync each file a single time instead of once per partition.
+    Status SyncWrittenSegments(const std::vector<int64_t>& segments);
     void SimpleLruTruncate(int64_t cutoffPage);
 
     typedef bool (*SlruScanCallback)(SlruCtlData *ctl, const char *filename,

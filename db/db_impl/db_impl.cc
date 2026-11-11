@@ -1746,9 +1746,15 @@ InternalIterator* DBImpl::NewInternalIterator(const ReadOptions& read_options,
   }
 
   SuperVersion* super_version;
-  if (cfd->GetName() == "index" ||
+  const bool accelerated_cf =
+      (cfd->GetName() == "index" &&
+       cfd->ioptions()->enable_index_cf_acceleration) ||
       (cfd->GetName() == "cudesc" &&
-       cfd->ioptions()->enable_cudesc_cf_acceleration)) {
+       cfd->ioptions()->enable_cudesc_cf_acceleration) ||
+      (cfd->GetName() == "delta" &&
+       cfd->ioptions()->enable_delta_cf_acceleration &&
+       cfd->user_comparator()->timestamp_size() == 0);
+  if (accelerated_cf) {
     super_version = cfd->GetReferencedSuperVersion(this);
     TEST_SYNC_POINT("IndexIterator::ReferencedSuperVersion");
   } else {
@@ -1942,6 +1948,14 @@ InternalIterator* DBImpl::NewInternalIterator(
     bool arena_owned_cleanup) {
   InternalIterator* internal_iter;
   assert(arena != nullptr);
+  const bool accelerated_cf =
+      (cfd->GetName() == "index" &&
+       cfd->ioptions()->enable_index_cf_acceleration) ||
+      (cfd->GetName() == "cudesc" &&
+       cfd->ioptions()->enable_cudesc_cf_acceleration) ||
+      (cfd->GetName() == "delta" &&
+       cfd->ioptions()->enable_delta_cf_acceleration &&
+       cfd->user_comparator()->timestamp_size() == 0);
   // Need to create internal iterator from the arena.
   MergeIteratorBuilder merge_iter_builder(
       &cfd->internal_comparator(), arena,
@@ -2013,12 +2027,7 @@ InternalIterator* DBImpl::NewInternalIterator(
         read_options.background_purge_on_iterator_cleanup ||
         immutable_db_options_.avoid_unnecessary_blocking_io;
     const bool cleanup_in_arena =
-        arena_owned_cleanup ||
-        (db_iter != nullptr &&
-         ((cfd->GetName() == "index" &&
-           cfd->ioptions()->enable_index_cf_acceleration) ||
-          (cfd->GetName() == "cudesc" &&
-           cfd->ioptions()->enable_cudesc_cf_acceleration)));
+        arena_owned_cleanup || (db_iter != nullptr && accelerated_cf);
     SuperVersionHandle* cleanup;
     if (cleanup_in_arena) {
       // DBIter destroys its children before its arena, just like AllVersions.

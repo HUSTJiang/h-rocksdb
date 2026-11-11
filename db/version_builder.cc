@@ -899,6 +899,44 @@ class VersionBuilder::Rep {
       }
     }
 
+    // Placement-only updates are conditional on the current builder state.
+    // A transfer copies immutable bytes first, but a compaction may remove
+    // the source before LogAndApply gets the manifest writer; skipping the
+    // update is correct because that compaction output already follows the
+    // current migration policy (remote during a checkpoint barrier).
+    for (const auto& update : edit->GetSstPlacementUpdates()) {
+      const int level = update.level;
+      const uint64_t file_number = update.file_number;
+      if (level < 0 || level >= num_levels_) continue;
+      if (GetCurrentLevelForTableFile(file_number) != level) continue;
+      const FileMetaData* existing = nullptr;
+      const auto& added = levels_[level].added_files;
+      auto added_it = added.find(file_number);
+      if (added_it != added.end()) {
+        existing = added_it->second;
+      } else if (base_vstorage_ != nullptr) {
+        existing = base_vstorage_->GetFileMetaDataByNumber(file_number);
+      }
+      if (existing == nullptr ||
+          existing->sst_file_placement == update.placement) {
+        continue;
+      }
+      FileMetaData updated = *existing;
+      updated.sst_file_placement = update.placement;
+      updated.release_reader_on_obsolete = false;
+      updated.table_reader_handle = nullptr;
+      updated.fd.table_reader = nullptr;
+      updated.lazy_reader_pin = true;
+      Status s = ApplyFileDeletion(level, file_number);
+      if (!s.ok()) {
+        return s;
+      }
+      s = ApplyFileAddition(level, updated);
+      if (!s.ok()) {
+        return s;
+      }
+    }
+
     // Populate compact cursors for round-robin compaction, leave
     // the cursor to be empty to indicate it is invalid
     for (const auto& cursor : edit->GetCompactCursors()) {

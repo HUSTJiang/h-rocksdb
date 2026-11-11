@@ -488,7 +488,11 @@ Status BuildTable(
       }
       IOStatus io_s = NewWritableFile(fs, fname, &file, output_options);
       meta->sst_file_placement = output_options.sst_file_placement;
-      if (io_s.ok() && output_options.sst_local_storage_budget != 0) {
+      if (io_s.ok() &&
+          output_options.sst_file_placement == SstFilePlacement::kLocal) {
+        // Admission can redirect a local output (capacity or checkpoint
+        // barrier), so persist the route the filesystem actually selected.
+        // A remote request never becomes local, so it needs no extra lookup.
         io_s = GetSstFilePlacement(fs, fname, &meta->sst_file_placement);
       }
       assert(s.ok());

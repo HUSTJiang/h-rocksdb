@@ -10,7 +10,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
+#include <thread>
+#include <vector>
 #include "env/io_posix.h"
 #include "rocksdb/io_status.h"
 #include "rocksdb/status.h"
@@ -482,9 +485,69 @@ void CSNLOGCtlData::ResetCSNLOG(void)
  */
 void CSNLOGCtlData::CheckPointCSNLOG(void)
 {
-    for (int i = 0; i < NUM_CSNLOG_PARTITIONS; i++) {
-        CsnlogCtl(i)->SimpleLruFlush(true);
+    // A checkpoint normally has only a handful of dirty pages in each
+    // partition. Flushing the 256 partitions one after another serializes
+    // hundreds of small pwrite + fsync pairs behind one another, so the
+    // checkpoint cost is dominated by fsync latency rather than by the tiny
+    // amount of data written. Partitions share no state besides the read-only
+    // logger/environment, and writers only hold one partition's control lock,
+    // so flushing them concurrently is safe.
+    //
+    // All partitions also share segment files: page numbers come from the same
+    // LSN space, so a typical checkpoint writes just one or two files. The
+    // workers therefore only write pages and close their descriptors; after
+    // every page is on disk, each distinct segment is fsynced once instead of
+    // once per partition.
+    static constexpr unsigned kMaxFlushThreads = 32;
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const int workers = static_cast<int>(
+        std::min<unsigned>(NUM_CSNLOG_PARTITIONS,
+                           std::min(hw, kMaxFlushThreads)));
+
+    std::mutex segments_mutex;
+    std::vector<int64_t> segments;
+    std::atomic<int> next{0};
+    const auto flush_partitions = [this, &next, &segments,
+                                   &segments_mutex]() {
+        std::vector<int64_t> local;
+        for (;;) {
+            const int i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= NUM_CSNLOG_PARTITIONS) {
+                break;
+            }
+            CsnlogCtl(i)->SimpleLruFlush(true, false /*sync_files*/, &local);
+        }
+        if (!local.empty()) {
+            std::lock_guard<std::mutex> lock(segments_mutex);
+            segments.insert(segments.end(), local.begin(), local.end());
+        }
+    };
+    auto sync_written_segments = [this, &segments]() {
+        if (segments.empty()) return;
+        std::sort(segments.begin(), segments.end());
+        segments.erase(std::unique(segments.begin(), segments.end()),
+                       segments.end());
+        (void)CsnlogCtl(0)->SyncWrittenSegments(segments);
+    };
+
+    if (workers <= 1) {
+        for (int i = 0; i < NUM_CSNLOG_PARTITIONS; i++) {
+            CsnlogCtl(i)->SimpleLruFlush(true, false /*sync_files*/, &segments);
+        }
+        sync_written_segments();
+        return;
     }
+
+    std::vector<std::thread> helpers;
+    helpers.reserve(workers - 1);
+    for (int i = 1; i < workers; i++) {
+        helpers.emplace_back(flush_partitions);
+    }
+    flush_partitions();
+    for (auto& helper : helpers) {
+        helper.join();
+    }
+    sync_written_segments();
 }
 
 /**

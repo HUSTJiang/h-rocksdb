@@ -1829,7 +1829,10 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
   fo_copy.sst_local_storage_scope = cfd->table_cache()->SstLocalStorageScope();
   Status s;
   IOStatus io_s = NewWritableFile(fs_.get(), fname, &writable_file, fo_copy);
-  if (io_s.ok() && fo_copy.sst_local_storage_budget != 0) {
+  if (io_s.ok() && fo_copy.sst_file_placement == SstFilePlacement::kLocal) {
+    // Admission can redirect a local output (capacity or checkpoint barrier),
+    // so persist the route that the filesystem actually selected. A remote
+    // request stays remote and needs no extra lookup.
     io_s = GetSstFilePlacement(fs_.get(), fname, &fo_copy.sst_file_placement);
   }
   s = io_s;

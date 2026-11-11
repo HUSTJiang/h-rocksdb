@@ -6,8 +6,12 @@
 // Copyright (c) 2011 The LevelDB Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
+#include <algorithm>
+#include <atomic>
 #include <cinttypes>
+#include <mutex>
 #include <set>
+#include <thread>
 #include <unordered_set>
 
 #include "db/db_impl/db_impl.h"
@@ -22,6 +26,7 @@
 #include "util/autovector.h"
 #include "util/defer.h"
 #include "util/scope_guard.h"
+#include "util/thread_guard.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -39,8 +44,8 @@ Status DBImpl::TransferSstFile(ColumnFamilyHandle* cf, uint64_t number,
   if (!meta) return Status::NotFound("SST is not live in this CF");
   {
     InstrumentedMutexLock lock(&mutex_);
-    // A concurrent compaction may replace/remove this metadata during copy.
-    // Its old reader must still be released as soon as the pinned view ends.
+    // The source route is retired by the transfer; its old reader must be
+    // released as soon as the pinned view ends.
     meta->release_reader_on_obsolete = true;
   }
   const auto name =
@@ -49,8 +54,7 @@ Status DBImpl::TransferSstFile(ColumnFamilyHandle* cf, uint64_t number,
                  ? PushSstFileToRemote(GetFileSystem(), name, result)
                  : PullSstFileToLocal(GetFileSystem(), name, result);
   if (!s.ok()) return s;
-  // Erase only this SST's cache entry. Active handles remain valid. A fresh
-  // metadata version also releases infinite-cache pins once old views finish.
+  // Erase only this SST's cache entry. Active handles remain valid.
   TableCache::Evict(cfd->table_cache()->get_cache().get(), number);
   SuperVersionContext context(true);
   context.sst_placement_refresh = true;
@@ -60,22 +64,20 @@ Status DBImpl::TransferSstFile(ColumnFamilyHandle* cf, uint64_t number,
     auto location = storage->GetFileLocation(number);
     if (location.IsValid()) {
       auto* previous = storage->GetFileMetaDataByNumber(number);
-      previous->release_reader_on_obsolete = true;
-      FileMetaData updated = *previous;
-      updated.release_reader_on_obsolete = false;
-      updated.table_reader_handle = nullptr;
-      updated.fd.table_reader = nullptr;
-      updated.sst_file_placement = destination;
-      updated.lazy_reader_pin = true;
-      VersionEdit edit;
-      edit.SetColumnFamily(cfd->GetID());
-      edit.DeleteFile(location.GetLevel(), number);
-      edit.AddFile(location.GetLevel(), updated);
-      s = versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(), &edit,
-                                 &mutex_, directories_.GetDbDir());
-      if (s.ok())
-        InstallSuperVersionAndScheduleWork(cfd, &context,
-                                           *cfd->GetLatestMutableCFOptions());
+      if (previous->sst_file_placement != destination) {
+        previous->release_reader_on_obsolete = true;
+        VersionEdit edit;
+        edit.SetColumnFamily(cfd->GetID());
+        // Conditional update: if a compaction removed the file after the copy,
+        // VersionBuilder skips it instead of turning the edit into a
+        // Delete+Add corruption.
+        edit.UpdateSstFilePlacement(location.GetLevel(), number, destination);
+        s = versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(),
+                                   &edit, &mutex_, directories_.GetDbDir());
+        if (s.ok())
+          InstallSuperVersionAndScheduleWork(cfd, &context,
+                                             *cfd->GetLatestMutableCFOptions());
+      }
     }
   }
   context.Clean();
@@ -83,6 +85,152 @@ Status DBImpl::TransferSstFile(ColumnFamilyHandle* cf, uint64_t number,
   CleanupSuperVersion(sv);
   if (s.ok()) s = RetrySstTransferCleanup(GetFileSystem(), name, result);
   return s;
+}
+
+Status DBImpl::TransferSstFiles(
+    const std::vector<std::pair<ColumnFamilyHandle*, uint64_t>>& files,
+    SstFilePlacement destination,
+    std::vector<SstTransferResult>* results) {
+  if (destination != SstFilePlacement::kLocal &&
+      destination != SstFilePlacement::kRemote) {
+    return Status::InvalidArgument("explicit SST destination required");
+  }
+  if (results) results->assign(files.size(), SstTransferResult{});
+  Status cleanup_error;
+
+  // Group by column family so one VersionEdit/LogAndApply publishes every
+  // placement change in that CF. VersionBuilder re-sorts files inside a level,
+  // so grouping does not change L0 ordering or compaction scores.
+  std::map<uint32_t, std::vector<size_t>> groups;
+  std::vector<ColumnFamilyData*> cfds(files.size(), nullptr);
+  for (size_t i = 0; i < files.size(); ++i) {
+    auto* cf = files[i].first ? files[i].first : DefaultColumnFamily();
+    auto* cfd = static_cast<ColumnFamilyHandleImpl*>(cf)->cfd();
+    cfds[i] = cfd;
+    groups[cfd->GetID()].push_back(i);
+  }
+
+  for (auto& group : groups) {
+    const size_t count = group.second.size();
+    ColumnFamilyData* cfd = cfds[group.second.front()];
+    std::vector<SuperVersion*> versions(count, nullptr);
+    std::vector<std::string> names(count);
+    std::vector<unsigned char> moved(count, 0);
+    std::atomic<size_t> next{0};
+    std::atomic<bool> stop{false};
+    std::mutex error_mutex;
+    Status copy_error;
+
+    auto copy_one = [&] {
+      for (;;) {
+        const size_t slot = next.fetch_add(1, std::memory_order_relaxed);
+        if (slot >= count || stop.load(std::memory_order_acquire)) break;
+        const size_t index = group.second[slot];
+        auto* sv = cfd->GetReferencedSuperVersion(this);
+        versions[slot] = sv;
+        const uint64_t number = files[index].second;
+        auto* meta =
+            sv->current->storage_info()->GetFileMetaDataByNumber(number);
+        if (!meta) continue;  // Compacted away after the caller's listing.
+        {
+          InstrumentedMutexLock lock(&mutex_);
+          meta->release_reader_on_obsolete = true;
+        }
+        names[slot] = TableFileName(cfd->ioptions()->cf_paths, number,
+                                    meta->fd.GetPathId());
+        SstTransferResult local_result;
+        auto* result = results ? &(*results)[index] : &local_result;
+        Status s = destination == SstFilePlacement::kRemote
+                       ? PushSstFileToRemote(GetFileSystem(), names[slot],
+                                             result)
+                       : PullSstFileToLocal(GetFileSystem(), names[slot],
+                                            result);
+        if (!s.ok()) {
+          std::lock_guard<std::mutex> lock(error_mutex);
+          if (copy_error.ok()) copy_error = s;
+          stop.store(true, std::memory_order_release);
+          break;
+        }
+        TableCache::Evict(cfd->table_cache()->get_cache().get(), number);
+        moved[slot] = 1;
+      }
+    };
+
+    const size_t workers = std::min<size_t>(4, count);
+    if (workers <= 1) {
+      copy_one();
+    } else {
+      std::vector<std::thread> threads;
+      threads.reserve(workers);
+      for (size_t i = 0; i < workers; ++i) {
+        threads.emplace_back([&] {
+          auto cleanup = MakeThreadCleanupScopeGuard();
+          copy_one();
+        });
+      }
+      for (auto& thread : threads) thread.join();
+    }
+    if (!copy_error.ok()) {
+      for (auto* sv : versions) {
+        if (sv) CleanupSuperVersion(sv);
+      }
+      return copy_error;
+    }
+
+    SuperVersionContext context(/* create_superversion */ true);
+    context.sst_placement_refresh = true;
+    Status s;
+    {
+      InstrumentedMutexLock lock(&mutex_);
+      VersionEdit edit;
+      edit.SetColumnFamily(cfd->GetID());
+      bool changed = false;
+      for (size_t slot = 0; slot < count; ++slot) {
+        if (!moved[slot]) continue;
+        const uint64_t number = files[group.second[slot]].second;
+        auto* storage = cfd->current()->storage_info();
+        const auto location = storage->GetFileLocation(number);
+        if (!location.IsValid()) continue;
+        auto* previous = storage->GetFileMetaDataByNumber(number);
+        if (previous == nullptr) continue;
+        previous->release_reader_on_obsolete = true;
+        if (previous->sst_file_placement == destination) continue;
+        // Conditional update: VersionBuilder applies it only if the file is
+        // still present after waiting for the manifest writer. This avoids a
+        // Delete+Add race with a compaction that removes the source while the
+        // edit is queued.
+        edit.UpdateSstFilePlacement(location.GetLevel(), number, destination);
+        changed = true;
+      }
+      if (changed) {
+        s = versions_->LogAndApply(
+            cfd, *cfd->GetLatestMutableCFOptions(), &edit, &mutex_,
+            directories_.GetDbDir());
+        if (s.ok()) {
+          InstallSuperVersionAndScheduleWork(
+              cfd, &context, *cfd->GetLatestMutableCFOptions());
+        }
+      }
+    }
+    context.Clean();
+    for (auto* sv : versions) {
+      if (sv) CleanupSuperVersion(sv);
+    }
+    if (!s.ok()) return s;
+
+    // Old readers are gone now; source copies can be reclaimed. A checkpoint
+    // transfer must not leave a durable local replica behind.
+    for (size_t slot = 0; slot < count; ++slot) {
+      if (!moved[slot]) continue;
+      SstTransferResult local_result;
+      auto* result =
+          results ? &(*results)[group.second[slot]] : &local_result;
+      auto retry =
+          RetrySstTransferCleanup(GetFileSystem(), names[slot], result);
+      if (!retry.ok() && cleanup_error.ok()) cleanup_error = retry;
+    }
+  }
+  return cleanup_error;
 }
 
 Status TransferSstFile(DB* db, ColumnFamilyHandle* cf, uint64_t number,

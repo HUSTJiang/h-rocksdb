@@ -68,8 +68,8 @@ class AccessObsSemanticFileSystem : public FileSystemWrapper {
 };
 }  // namespace
 
-TEST_F(TieredSstTest, DbPullSyncErrorRecoversWithOldManifestPlacement) {
-  options_.sst_local_storage = false;
+TEST_F(TieredSstTest, DbPushSyncErrorRecoversWithOldManifestPlacement) {
+  options_.sst_local_storage = true;
   ASSERT_NO_FATAL_FAILURE(Open());
   for (int i = 0; i < 200; ++i) {
     ASSERT_OK(db_->Put(WriteOptions(), "k" + std::to_string(i),
@@ -83,8 +83,10 @@ TEST_F(TieredSstTest, DbPullSyncErrorRecoversWithOldManifestPlacement) {
   local_->fail_next_journal_sync = true;
   SstTransferResult result;
   ASSERT_TRUE(TransferSstFile(db_.get(), db_->DefaultColumnFamily(),
-                            file.file_number, SstFilePlacement::kLocal,
+                            file.file_number, SstFilePlacement::kRemote,
                             &result).IsIOError());
+  // The failed publication acknowledgement leaves the local route active and
+  // both complete copies intact, so cleanup is safe and the DB stays usable.
   ASSERT_OK(RetrySstTransferCleanup(db_->GetFileSystem(), path, &result));
   ASSERT_NO_FATAL_FAILURE(Verify());
   db_.reset();
@@ -92,9 +94,11 @@ TEST_F(TieredSstTest, DbPullSyncErrorRecoversWithOldManifestPlacement) {
   ASSERT_NO_FATAL_FAILURE(Open());
   ASSERT_NO_FATAL_FAILURE(Verify());
   ASSERT_OK(db_->VerifyChecksum());
+  // The old MANIFEST still says local; the durable journal record wins and
+  // points the reopened DB at the remote payload.
   SstFilePlacement placement;
   ASSERT_OK(GetSstFilePlacement(db_->GetFileSystem(), path, &placement));
-  ASSERT_EQ(placement, SstFilePlacement::kLocal);
+  ASSERT_EQ(placement, SstFilePlacement::kRemote);
 }
 
 TEST_F(TieredSstTest, AccessObsSeededThreeCfRoutingModel) {
@@ -227,9 +231,11 @@ TEST_F(TieredSstTest, AccessObsSeededThreeCfRoutingModel) {
           SstFilePlacement where;
           ASSERT_OK(GetSstFilePlacement(db_->GetFileSystem(), path, &where));
           SstTransferResult moved;
+          // Remote placement is irreversible. A local SST moves to the shared
+          // backend; an already-remote SST takes the idempotent no-copy path.
           ASSERT_OK(TransferSstFile(db_.get(), handles[owner + 1], file.file_number,
-              where == SstFilePlacement::kLocal ? SstFilePlacement::kRemote
-                                                : SstFilePlacement::kLocal, &moved));
+                                    SstFilePlacement::kRemote, &moved));
+          ASSERT_EQ(moved.active_placement, SstFilePlacement::kRemote);
           for (const auto& item : model[owner]) {
             ASSERT_TRUE(pinned->Valid());
             ASSERT_EQ(pinned->key(), Slice(item.first));
@@ -239,6 +245,12 @@ TEST_F(TieredSstTest, AccessObsSeededThreeCfRoutingModel) {
           ASSERT_FALSE(pinned->Valid());
           ASSERT_OK(pinned->status());
           pinned.reset();
+          // The in-flight iterator pinned the old local copy; once it closes,
+          // cleanup must remove it so only the remote payload remains.
+          ASSERT_OK(RetrySstTransferCleanup(db_->GetFileSystem(), path, &moved));
+          ASSERT_TRUE(local_->FileExists(path, IOOptions(), nullptr)
+                          .IsNotFound());
+          ASSERT_OK(remote_->FileExists(path, IOOptions(), nullptr));
           ++moves;
         }
       }
@@ -474,15 +486,16 @@ class SstRouteCrashChild : public TieredSstTest {
     const std::string payload = "immutable-sst-crash-payload";
     const bool verify = action.find("verify-") == 0;
     const auto scenario = verify ? action.substr(7) : action;
-    const bool push = scenario.find("push-") == 0;
     const bool after = scenario.find("after") != std::string::npos;
     if (verify) {
       std::vector<std::string> children;
       ASSERT_OK(fs_->GetChildren("/db/delta", IOOptions(), &children, nullptr));
       SstFilePlacement where;
       ASSERT_OK(GetSstFilePlacement(fs_.get(), file, &where));
-      ASSERT_EQ(where, push != after ? SstFilePlacement::kLocal
-                                    : SstFilePlacement::kRemote);
+      // Before publication acknowledgement the local route is still active;
+      // after it the journal has already selected the remote payload.
+      ASSERT_EQ(where, after ? SstFilePlacement::kRemote
+                             : SstFilePlacement::kLocal);
       ASSERT_EQ(ReadFile(file), payload);
       SstTransferResult result;
       ASSERT_OK(RetrySstTransferCleanup(fs_.get(), file, &result));
@@ -490,18 +503,16 @@ class SstRouteCrashChild : public TieredSstTest {
       // No TearDown: the owning parent alone removes this private namespace.
       return;
     }
-    PutFile(file, push ? SstFilePlacement::kLocal : SstFilePlacement::kRemote,
-            payload);
+    PutFile(file, SstFilePlacement::kLocal, payload);
     auto die = [] { kill(getpid(), SIGKILL); _exit(98); };
     if (after) {
-      (push ? local_ : remote_)->on_before_payload_delete = die;
+      local_->on_before_payload_delete = die;
     } else {
-      (push ? remote_ : local_)->on_payload_close = die;
+      remote_->on_payload_close = die;
     }
     remote_->delete_local_copy = local_;
     SstTransferResult result;
-    const auto status = push ? PushSstFileToRemote(fs_.get(), file, &result)
-                             : PullSstFileToLocal(fs_.get(), file, &result);
+    const auto status = PushSstFileToRemote(fs_.get(), file, &result);
     FAIL() << "Crash point was not reached: " << status.ToString();
   }
 };
@@ -520,8 +531,8 @@ int RunSstRouteCrashChild(const std::string& root, const std::string& action) {
   return testing::Test::HasFailure() ? 1 : 0;
 }
 
-TEST_F(TieredSstTest, ExecCrashBeforeAndAfterBidirectionalPublication) {
-  for (const auto* scenario : {"push-before", "push-after", "pull-before", "pull-after"}) {
+TEST_F(TieredSstTest, ExecCrashBeforeAndAfterRemotePublication) {
+  for (const auto* scenario : {"push-before", "push-after"}) {
     SCOPED_TRACE(scenario);
     const std::string path = root_ + "/sst-route-crash-" + scenario;
     const std::string verify = std::string("verify-") + scenario;

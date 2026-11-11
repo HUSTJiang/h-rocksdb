@@ -427,6 +427,38 @@ TEST_F(VersionBuilderTest, ApplyDeleteAndSaveTo) {
   UnrefFilesInVersion(&new_vstorage);
 }
 
+TEST_F(VersionBuilderTest, ApplyPlacementUpdateConditionally) {
+  Add(1, 66U, "150", "200", 100U);
+  UpdateVersionStorageInfo();
+  auto* live = vstorage_.GetFileMetaDataByNumber(66U);
+  ASSERT_NE(live, nullptr);
+  live->sst_file_placement = SstFilePlacement::kLocal;
+
+  EnvOptions env_options;
+  constexpr TableCache* table_cache = nullptr;
+  constexpr VersionSet* version_set = nullptr;
+  VersionBuilder builder(env_options, &ioptions_, table_cache, &vstorage_,
+                         version_set);
+
+  VersionEdit edit;
+  edit.UpdateSstFilePlacement(1, 66U, SstFilePlacement::kRemote);
+  // A file removed by a concurrent compaction, or an edit recorded at a level
+  // that no longer matches, must be skipped rather than turned into a
+  // Delete+Add corruption.
+  edit.UpdateSstFilePlacement(1, 999U, SstFilePlacement::kRemote);
+  edit.UpdateSstFilePlacement(2, 66U, SstFilePlacement::kRemote);
+  ASSERT_OK(builder.Apply(&edit));
+
+  VersionStorageInfo new_vstorage(&icmp_, ucmp_, options_.num_levels,
+                                  kCompactionStyleLevel, nullptr, false);
+  ASSERT_OK(builder.SaveTo(&new_vstorage));
+  UpdateVersionStorageInfo(&new_vstorage);
+  auto* updated = new_vstorage.GetFileMetaDataByNumber(66U);
+  ASSERT_NE(updated, nullptr);
+  ASSERT_EQ(updated->sst_file_placement, SstFilePlacement::kRemote);
+  UnrefFilesInVersion(&new_vstorage);
+}
+
 TEST_F(VersionBuilderTest, ApplyFileDeletionIncorrectLevel) {
   constexpr int level = 1;
   constexpr uint64_t file_number = 2345;

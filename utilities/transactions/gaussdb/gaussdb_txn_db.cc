@@ -9,6 +9,7 @@
 #include "db/db_impl/db_impl_secondary.h"
 #include "logging/logging.h"
 #include "rocksdb/utilities/delta_cu_memtable.h"
+#include "rocksdb/utilities/tiered_sst_file_system.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "util/cast_util.h"
 #include "utilities/transactions/gaussdb/callback.h"
@@ -1114,6 +1115,151 @@ void GaussdbTxnDB::MapXidToLsn(Xid xid, SequenceNumber lsn) {
   xid_oldest_lsn_mapping_.MapXidToLsn(xid, lsn);
 }
 
+namespace {
+class SstRemoteOnlyBarrier {
+ public:
+  explicit SstRemoteOnlyBarrier(FileSystem* fs) : fs_(fs) {}
+  ~SstRemoteOnlyBarrier() {
+    if (active_) {
+      auto s = SetSstRemoteOnly(fs_, false);
+      s.PermitUncheckedError();
+    }
+  }
+  Status Enable() {
+    if (fs_ == nullptr) {
+      return Status::OK();
+    }
+    Status s = SetSstRemoteOnly(fs_, true);
+    if (s.ok()) {
+      active_ = true;
+    }
+    return s;
+  }
+
+ private:
+  FileSystem* fs_;
+  bool active_ = false;
+};
+
+// A GaussDB checkpoint is also the durability boundary used by the offline
+// elastic resize flow: after it returns, the access layer copies only
+// CURRENT/MANIFEST/IDENTITY/csnlog to the shared object store, and the new
+// bucket owner opens those files locally. A MANIFEST placement that still
+// points at this node's local backend would therefore be invisible to the new
+// owner. Move every live local SST of this DB to the shared backend before the
+// checkpoint's new MANIFEST is written. The local payload is deleted after the
+// move, so each SST has exactly one durable medium; remote placement is
+// irreversible and is never pulled back to local.
+Status PushLocalSstsToRemoteForCheckpoint(
+    GaussdbTxnDB* db, const std::vector<ColumnFamilyHandle*>& column_families) {
+  FileSystem* fs = db->GetFileSystem();
+  if (fs == nullptr || std::string(fs->Name()) != "TieredSstFileSystem") {
+    return Status::OK();
+  }
+
+  // Normally one pass is enough because the checkpoint barrier prevents new
+  // local outputs. A second pass covers a file installed between the listing
+  // and the transfer; a third is a defensive bound in case a CF is opened
+  // concurrently. If local files still appear, fail the checkpoint instead of
+  // publishing metadata that the new owner cannot open.
+  bool converged = false;
+  for (int pass = 0; pass < 3; ++pass) {
+    // The copied MANIFEST describes every column family, not only the ones
+    // the caller asked to flush. Refresh the full handle map each pass so an
+    // omitted or newly opened CF cannot leave a local-only SST behind.
+    std::unordered_map<std::string, ColumnFamilyHandle*> handles;
+    auto* default_cf = db->DefaultColumnFamily();
+    if (default_cf != nullptr) {
+      handles.emplace(default_cf->GetName(), default_cf);
+    }
+    if (auto handle_map = db->GetCFHandleMap()) {
+      for (const auto& item : *handle_map) {
+        if (item.second != nullptr) {
+          handles.emplace(item.second->GetName(), item.second);
+        }
+      }
+    }
+    for (auto* cf : column_families) {
+      if (cf != nullptr) {
+        handles.emplace(cf->GetName(), cf);
+      }
+    }
+
+    std::vector<LiveFileMetaData> files;
+    db->GetLiveFilesMetaData(&files);
+    std::vector<std::pair<ColumnFamilyHandle*, uint64_t>> transfers;
+    for (const auto& file : files) {
+      auto handle = handles.find(file.column_family_name);
+      if (handle == handles.end()) {
+        // The MANIFEST snapshot includes this CF. Without a handle the file
+        // cannot be migrated; fail rather than publish metadata that still
+        // points at this node's local payload.
+        if (file.sst_file_placement == SstFilePlacement::kLocal) {
+          return Status::InvalidArgument(
+              "local SST in a column family without a checkpoint handle");
+        }
+        continue;
+      }
+      const std::string path = file.db_path + "/" + file.relative_filename;
+      const bool manifest_local =
+          file.sst_file_placement == SstFilePlacement::kLocal;
+      // The barrier keeps every new output remote. Files whose MANIFEST
+      // placement is already remote already live only on the shared backend;
+      // scanning them again would only add checkpoint cost.
+      if (!manifest_local) {
+        continue;
+      }
+      SstFilePlacement placement = SstFilePlacement::kRemote;
+      Status s = GetSstFilePlacement(fs, path, &placement);
+      if (s.IsNotFound()) {
+        // A MANIFEST can arrive without its local placement journal (for
+        // example a metadata-only copy or journal cleanup). Reconstruct the
+        // durable route so the transfer has a source and can publish remote.
+        s = RegisterSstFilePlacement(fs, path, SstFilePlacement::kLocal,
+                                     file.size);
+        if (!s.ok()) {
+          return s;
+        }
+      } else if (!s.ok()) {
+        return s;
+      }
+      // Transfer when the MANIFEST says local. The journal may already be
+      // remote after a partially completed prior checkpoint; in that case the
+      // batch only repairs the MANIFEST placement without copying bytes.
+      transfers.emplace_back(handle->second, file.file_number);
+    }
+    if (transfers.empty()) {
+      converged = true;
+      break;
+    }
+    // One VersionEdit per CF updates all placements with a single MANIFEST
+    // sync. Data copies inside the batch overlap up to four at a time. Each
+    // move deletes the local payload after publication, leaving the SST only
+    // on the shared backend.
+    Status batch_status =
+        static_cast_with_check<DBImpl>(db->GetRootDB())
+            ->TransferSstFiles(transfers, SstFilePlacement::kRemote, nullptr);
+    if (!batch_status.ok()) {
+      return batch_status;
+    }
+  }
+  if (!converged) {
+    return Status::Aborted(
+        "local SST migration did not converge before checkpoint");
+  }
+  // Ingestion links a payload into the DB directory before its VersionEdit is
+  // installed, so the live-file listing cannot see it. The barrier already
+  // prevents new local routes; move the remaining journal-backed routes under
+  // this DB directory to the shared backend as well.
+  uint64_t swept = 0;
+  Status sweep_status = MigrateLocalSstsToRemote(fs, &swept);
+  if (!sweep_status.ok()) {
+    return sweep_status;
+  }
+  return Status::OK();
+}
+}  // namespace
+
 Status GaussdbTxnDB::Checkpoint(
     uint64_t* redo_log_number,
     std::vector<ColumnFamilyHandle*> column_families,
@@ -1180,6 +1326,19 @@ Status GaussdbTxnDB::Checkpoint(
   }
 
   if (!recovery_in_progress) {
+    // step5: publish the metadata-only migration barrier. Once enabled, no
+    // new local SST can be admitted; all outputs already in flight have
+    // finished routing registration. The guard clears the barrier on every
+    // return path after the new MANIFEST snapshot.
+    SstRemoteOnlyBarrier sst_barrier(GetFileSystem());
+    s = sst_barrier.Enable();
+    if (!s.ok()) {
+      return s;
+    }
+    s = PushLocalSstsToRemoteForCheckpoint(this, column_families);
+    if (!s.ok()) {
+      return s;
+    }
     s = db_impl_->CheckpointNewManifest();
   }
 

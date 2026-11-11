@@ -67,6 +67,36 @@ TEST_F(VersionEditTest, SstPlacementRoundTripAndRejectInvalidMedium) {
   }
 }
 
+TEST_F(VersionEditTest, SstPlacementUpdateRoundTripAndValidation) {
+  for (auto medium : {SstFilePlacement::kRemote, SstFilePlacement::kLocal}) {
+    VersionEdit edit;
+    edit.SetColumnFamily(7);
+    edit.UpdateSstFilePlacement(3, 101, medium);
+    std::string encoded;
+    ASSERT_TRUE(edit.EncodeTo(&encoded));
+    VersionEdit parsed;
+    ASSERT_OK(parsed.DecodeFrom(encoded));
+    ASSERT_EQ(parsed.GetSstPlacementUpdates().size(), 1U);
+    const auto& update = parsed.GetSstPlacementUpdates()[0];
+    ASSERT_EQ(update.level, 3);
+    ASSERT_EQ(update.file_number, 101U);
+    ASSERT_EQ(update.placement, medium);
+    std::string reencoded;
+    ASSERT_TRUE(parsed.EncodeTo(&reencoded));
+    ASSERT_EQ(encoded, reencoded);
+  }
+  // An invalid placement byte must not be accepted as an optional field.
+  std::string encoded;
+  std::string field;
+  PutVarint32(&field, 0);
+  PutVarint64(&field, 1);
+  field.push_back(static_cast<char>(99));
+  PutVarint32(&encoded, Tag::kSstPlacementUpdate);
+  PutLengthPrefixedSlice(&encoded, field);
+  VersionEdit parsed;
+  ASSERT_TRUE(parsed.DecodeFrom(encoded).IsCorruption());
+}
+
 TEST_F(VersionEditTest, NewFile4DecodesExplicitLocalPlacement) {
   std::string encoded;
   PutVarint32(&encoded, Tag::kNewFile4);
