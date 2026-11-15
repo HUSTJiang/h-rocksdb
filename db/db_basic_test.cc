@@ -7,6 +7,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <algorithm>
 #include <cstring>
 #include <thread>
 
@@ -27,10 +28,12 @@
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_builder.h"
 #include "table/block_based/block_cache.h"
+#include "table/block_based/cudesc_block_fence.h"
 #include "table/block_based/filter_policy_internal.h"
 #include "table/get_context.h"
 #include "test_util/kvpack_point_comparator.h"
 #include "test_util/sync_point.h"
+#include "util/coding.h"
 #include "util/compression.h"
 #include "util/file_checksum_helper.h"
 #include "util/random.h"
@@ -99,13 +102,26 @@ std::string CudescBytewiseTestKey(uint32_t column, uint32_t cu) {
   }
   return key;
 }
+// Wire-shaped cudesc model: cluster, tablespace, database, relation, column
+// and CU are all big-endian 4-byte fields. Only the 16/20/24-byte prefix
+// widths are used by the acceleration; the values are arbitrary test data.
+std::string CudescWireTestKey(uint32_t column, uint32_t cu,
+                              uint32_t relation = 11) {
+  std::string key;
+  for (uint32_t field : {1U, 7U, 9U, relation, column, cu}) {
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      key.push_back(static_cast<char>(field >> shift));
+    }
+  }
+  return key;
+}
 }  // namespace
 
 TEST_F(DBBasicTest, IndexCudescOrdinaryIteratorArenaCleanup) {
   size_t arena_cleanups = 0;
   NativePointSyncGuard guard;
-  SyncPoint::GetInstance()->SetCallBack(
-      "IndexIterator::ArenaOwnedCleanup", [&](void*) { ++arena_cleanups; });
+  SyncPoint::GetInstance()->SetCallBack("IndexIterator::ArenaOwnedCleanup",
+                                        [&](void*) { ++arena_cleanups; });
   SyncPoint::GetInstance()->EnableProcessing();
   for (bool accelerated : {false, true}) {
     auto options = NativePointOptions();
@@ -400,10 +416,12 @@ TEST_F(DBBasicTest, IndexCudescAllVersionsDifferential) {
       }
     }
     for (unsigned i = 1; i < cf.size(); ++i) {
-      ASSERT_OK(db->CompactRange(CompactRangeOptions(), cf[i], nullptr, nullptr));
+      ASSERT_OK(
+          db->CompactRange(CompactRangeOptions(), cf[i], nullptr, nullptr));
       compare(cf[i], ro);
     }
-    // A referenced view remains valid after drop, and cleans up the old Version.
+    // A referenced view remains valid after drop, and cleans up the old
+    // Version.
     std::unique_ptr<AllVersionsIterator> old(
         db->GetAllVersionsForDelta(ro, cf[2]));
     ASSERT_OK(db->DropColumnFamily(cf[2]));
@@ -1879,6 +1897,1200 @@ TEST_F(DBBasicTest, CudescBytewiseDisjointL0AndOverlappingHistory) {
   ASSERT_OK(held->status());
 }
 
+TEST_F(DBBasicTest, IndexCudescL0IntervalRouteReadPaths) {
+  for (const std::string cf_name : {"index", "cudesc"}) {
+    SCOPED_TRACE(cf_name);
+    auto options = NativePointOptions();
+    options.env = env_;
+    options.enable_index_cudesc_l0_interval_route = true;
+    options.enable_index_cudesc_level_route = true;
+    options.enable_cudesc_cf_data_block_point_hash = cf_name == "cudesc";
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({cf_name.c_str(), "control"}, options);
+    ColumnFamilyHandle* data_cf = handles_[1];
+    ColumnFamilyHandle* control_cf = handles_[2];
+    NativePointSyncGuard sync_guard;
+    unsigned iterator_hits = 0;
+    unsigned point_hits = 0;
+    unsigned data_block_hits = 0;
+    SyncPoint::GetInstance()->SetCallBack("L0IntervalRoute::RangeCandidates",
+                                          [&](void*) { ++iterator_hits; });
+    SyncPoint::GetInstance()->SetCallBack("L0IntervalRoute::PointCandidates",
+                                          [&](void*) { ++point_hits; });
+    SyncPoint::GetInstance()->SetCallBack("DataBlockIter::PointIndexHit",
+                                          [&](void*) { ++data_block_hits; });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    const auto key = [&](uint32_t n) {
+      if (cf_name == "cudesc") {
+        return CudescBytewiseTestKey(1, n);
+      }
+      char buffer[16];
+      snprintf(buffer, sizeof(buffer), "k%08u", n);
+      return std::string(buffer);
+    };
+    const auto put_flush = [&](uint32_t begin, uint32_t end,
+                               const std::string& tag) {
+      for (uint32_t n = begin; n <= end; ++n) {
+        const std::string value = tag + std::to_string(n);
+        ASSERT_OK(db_->Put(WriteOptions(), data_cf, key(n), value));
+        ASSERT_OK(db_->Put(WriteOptions(), control_cf, key(n), value));
+      }
+      ASSERT_OK(Flush(1));
+      ASSERT_OK(Flush(2));
+    };
+
+    put_flush(0, 10, "a");
+    put_flush(5, 15, "b");
+    put_flush(20, 30, "c");
+    const Snapshot* snapshot = db_->GetSnapshot();
+    auto release = MakeScopeGuard([&] { db_->ReleaseSnapshot(snapshot); });
+    put_flush(25, 35, "d");
+
+    std::string stats;
+    ASSERT_TRUE(db_->GetProperty(data_cf, DB::Properties::kL0IntervalRouteStats,
+                                 &stats));
+    ASSERT_NE(std::string::npos, stats.find("\"source_files\":4")) << stats;
+    ASSERT_NE(std::string::npos, stats.find("\"built\":1")) << stats;
+    ASSERT_FALSE(db_->GetProperty(
+        control_cf, DB::Properties::kL0IntervalRouteStats, &stats));
+
+    const auto compare_get = [&](const ReadOptions& ro, const std::string& k) {
+      std::string actual, expected;
+      const Status a = db_->Get(ro, data_cf, k, &actual);
+      const Status e = db_->Get(ro, control_cf, k, &expected);
+      ASSERT_EQ(a.ok(), e.ok());
+      if (a.ok()) {
+        ASSERT_EQ(actual, expected);
+      }
+    };
+
+    std::vector<std::string> probes;
+    for (uint32_t n = 0; n <= 40; ++n) {
+      probes.push_back(key(n));
+    }
+    probes.push_back(std::string(32, '\xff'));
+    ReadOptions snapshot_read;
+    snapshot_read.snapshot = snapshot;
+    for (bool use_snapshot : {false, true}) {
+      const ReadOptions& ro = use_snapshot ? snapshot_read : ReadOptions();
+      for (const auto& probe : probes) {
+        compare_get(ro, probe);
+      }
+    }
+
+    const auto compare_iterators = [&](const ReadOptions& ro) {
+      std::unique_ptr<Iterator> actual(db_->NewIterator(ro, data_cf));
+      std::unique_ptr<Iterator> expected(db_->NewIterator(ro, control_cf));
+      for (bool reverse : {false, true}) {
+        if (reverse) {
+          actual->SeekToLast();
+          expected->SeekToLast();
+        } else {
+          actual->SeekToFirst();
+          expected->SeekToFirst();
+        }
+        while (actual->Valid() && expected->Valid()) {
+          ASSERT_EQ(actual->key(), expected->key());
+          ASSERT_EQ(actual->value(), expected->value());
+          if (reverse) {
+            actual->Prev();
+            expected->Prev();
+          } else {
+            actual->Next();
+            expected->Next();
+          }
+        }
+        ASSERT_EQ(actual->Valid(), expected->Valid());
+        ASSERT_OK(actual->status());
+        ASSERT_OK(expected->status());
+      }
+      for (const auto& probe : probes) {
+        actual->Seek(probe);
+        expected->Seek(probe);
+        ASSERT_EQ(actual->Valid(), expected->Valid());
+        if (actual->Valid()) {
+          ASSERT_EQ(actual->key(), expected->key());
+          ASSERT_EQ(actual->value(), expected->value());
+        }
+        actual->SeekForPrev(probe);
+        expected->SeekForPrev(probe);
+        ASSERT_EQ(actual->Valid(), expected->Valid());
+        if (actual->Valid()) {
+          ASSERT_EQ(actual->key(), expected->key());
+          ASSERT_EQ(actual->value(), expected->value());
+        }
+      }
+    };
+    compare_iterators(ReadOptions());
+    compare_iterators(snapshot_read);
+    const std::string lower_storage = key(0);
+    const std::string upper_storage = key(19);
+    const Slice lower(lower_storage);
+    const Slice upper(upper_storage);
+    ReadOptions bounded;
+    bounded.iterate_lower_bound = &lower;
+    bounded.iterate_upper_bound = &upper;
+    compare_iterators(bounded);
+    bounded.snapshot = snapshot;
+    compare_iterators(bounded);
+    ASSERT_GT(iterator_hits, 0U);
+    ASSERT_GT(point_hits, 0U);
+    if (cf_name == "cudesc") {
+      ASSERT_GT(data_block_hits, 0U);
+    } else {
+      // The exact-entry point hash is a cudesc-only optimization.
+      ASSERT_EQ(data_block_hits, 0U);
+    }
+    db_->ReleaseSnapshot(snapshot);
+    snapshot = nullptr;
+
+    // The tombstone-free decision is persisted in the manifest, so the same
+    // directory must be reconstructed without reading table files.
+    ReopenWithColumnFamilies({"default", cf_name, "control"}, options);
+    ASSERT_TRUE(db_->GetProperty(
+        handles_[1], DB::Properties::kL0IntervalRouteStats, &stats));
+    ASSERT_NE(std::string::npos, stats.find("\"source_files\":4")) << stats;
+    ASSERT_NE(std::string::npos, stats.find("\"built\":1")) << stats;
+  }
+}
+
+TEST_F(DBBasicTest, L0IntervalRoutePointAllFilesShortcut) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_index_cf_acceleration = true;
+  options.enable_index_cudesc_l0_interval_route = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"index", "control"}, options);
+  ColumnFamilyHandle* data_cf = handles_[1];
+  ColumnFamilyHandle* control_cf = handles_[2];
+  NativePointSyncGuard sync_guard;
+  unsigned all_files_hits = 0;
+  unsigned candidate_hits = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "L0IntervalRoute::PointAllFiles", [&](void*) { ++all_files_hits; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "L0IntervalRoute::PointCandidates", [&](void*) { ++candidate_hits; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const std::string value(64, 'v');
+  for (int file = 0; file < 4; ++file) {
+    for (uint32_t n = 0; n < 100; ++n) {
+      const std::string key = NativePointKey(n);
+      ASSERT_OK(db_->Put(WriteOptions(), data_cf, key, value));
+      ASSERT_OK(db_->Put(WriteOptions(), control_cf, key, value));
+    }
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Flush(2));
+  }
+  std::string stats;
+  ASSERT_TRUE(db_->GetProperty(data_cf, DB::Properties::kL0IntervalRouteStats,
+                               &stats));
+  ASSERT_NE(std::string::npos, stats.find("\"source_files\":4")) << stats;
+  ASSERT_NE(std::string::npos, stats.find("\"built\":1")) << stats;
+
+  all_files_hits = 0;
+  candidate_hits = 0;
+  for (uint32_t n = 0; n < 100; n += 7) {
+    std::string actual, expected;
+    const std::string key = NativePointKey(n);
+    ASSERT_OK(db_->Get(ReadOptions(), data_cf, key, &actual));
+    ASSERT_OK(db_->Get(ReadOptions(), control_cf, key, &expected));
+    ASSERT_EQ(actual, expected);
+  }
+  ASSERT_GT(all_files_hits, 0U);
+  // Every file's bounds contain these keys, so the shortcut must return the
+  // ordinary L0 loop without materializing or sorting a candidate list.
+  ASSERT_EQ(candidate_hits, 0U);
+}
+
+TEST_F(DBBasicTest, IndexCudescLevelRouteReadPaths) {
+  for (const std::string cf_name : {"index", "cudesc"}) {
+    SCOPED_TRACE(cf_name);
+    auto options = NativePointOptions();
+    options.env = env_;
+    options.target_file_size_base = 4U << 10;
+    options.write_buffer_size = 32U << 10;
+    options.enable_index_cudesc_level_route = true;
+    options.enable_cudesc_cf_data_block_point_hash = cf_name == "cudesc";
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({cf_name.c_str(), "control"}, options);
+    unsigned route_hits = 0;
+    SyncPoint::GetInstance()->SetCallBack("LevelKeyRoute::LowerBound",
+                                          [&](void*) { ++route_hits; });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    const auto key = [](uint32_t n) {
+      char buffer[16];
+      snprintf(buffer, sizeof(buffer), "k%08u", n);
+      return std::string(buffer);
+    };
+    const std::string value(64, 'v');
+    for (uint32_t base = 0; base < 1000; base += 100) {
+      for (uint32_t n = base; n < base + 100; ++n) {
+        ASSERT_OK(db_->Put(WriteOptions(), handles_[1], key(n), value));
+        ASSERT_OK(db_->Put(WriteOptions(), handles_[2], key(n), value));
+      }
+      ASSERT_OK(Flush(1));
+      ASSERT_OK(Flush(2));
+    }
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr,
+                                nullptr));
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[2], nullptr,
+                                nullptr));
+    for (uint32_t n = 0; n < 1000; ++n) {
+      std::string actual, expected;
+      const Status a = db_->Get(ReadOptions(), handles_[1], key(n), &actual);
+      const Status e = db_->Get(ReadOptions(), handles_[2], key(n), &expected);
+      ASSERT_EQ(a.ok(), e.ok()) << n;
+      if (a.ok()) {
+        ASSERT_EQ(actual, expected) << n;
+      }
+    }
+    std::vector<std::string> multi_keys;
+    std::vector<Slice> multi_slices;
+    for (uint32_t n = 0; n < 1000; n += 7) {
+      multi_keys.push_back(key(n));
+    }
+    for (const auto& k : multi_keys) multi_slices.emplace_back(k);
+    std::vector<std::string> multi_values;
+    std::vector<ColumnFamilyHandle*> multi_cfs(multi_keys.size(), handles_[1]);
+    const std::vector<Status> multi_status =
+        db_->MultiGet(ReadOptions(), multi_cfs, multi_slices, &multi_values);
+    ASSERT_EQ(multi_values.size(), multi_keys.size());
+    for (size_t i = 0; i < multi_keys.size(); ++i) {
+      ASSERT_OK(multi_status[i]) << i;
+      ASSERT_EQ(multi_values[i], value) << i;
+    }
+    const std::string missing = key(2000);
+    std::string ignored;
+    ASSERT_TRUE(
+        db_->Get(ReadOptions(), handles_[1], missing, &ignored).IsNotFound());
+    ASSERT_TRUE(
+        db_->Get(ReadOptions(), handles_[2], missing, &ignored).IsNotFound());
+
+    const std::string lower_storage = key(100);
+    const std::string upper_storage = key(900);
+    const Slice lower(lower_storage);
+    const Slice upper(upper_storage);
+    ReadOptions bounded;
+    bounded.iterate_lower_bound = &lower;
+    bounded.iterate_upper_bound = &upper;
+    std::unique_ptr<Iterator> actual_bounded(
+        db_->NewIterator(bounded, handles_[1]));
+    std::unique_ptr<Iterator> expected_bounded(
+        db_->NewIterator(bounded, handles_[2]));
+    actual_bounded->Seek(lower);
+    expected_bounded->Seek(lower);
+    while (actual_bounded->Valid() && expected_bounded->Valid()) {
+      ASSERT_EQ(actual_bounded->key(), expected_bounded->key());
+      ASSERT_EQ(actual_bounded->value(), expected_bounded->value());
+      actual_bounded->Next();
+      expected_bounded->Next();
+    }
+    ASSERT_EQ(actual_bounded->Valid(), expected_bounded->Valid());
+    ASSERT_GT(route_hits, 0U);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+}
+
+TEST_F(DBBasicTest, CudescBloomFilterReadPaths) {
+  for (bool cache_metadata : {false, true}) {
+    SCOPED_TRACE(cache_metadata ? "cached_metadata" : "resident_metadata");
+    auto options = NativePointOptions();
+    options.env = env_;
+    options.enable_cudesc_cf_bloom_filter = true;
+    options.cudesc_cf_cache_index_and_filter_blocks = cache_metadata;
+    auto stats = CreateDBStatistics();
+    options.statistics = stats;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"cudesc", "control"}, options);
+    ColumnFamilyHandle* data = handles_[1];
+    ColumnFamilyHandle* control = handles_[2];
+
+    const auto key = [](uint32_t column, uint32_t cu) {
+      return CudescWireTestKey(column, cu);
+    };
+    const auto value = [](uint32_t column, uint32_t cu, const char* tag) {
+      return std::string(tag) + ":" + std::to_string(column) + ":" +
+             std::to_string(cu);
+    };
+    const auto put_and_flush = [&](uint32_t cu_begin, uint32_t cu_end,
+                                   const char* tag) {
+      for (uint32_t cu = cu_begin; cu < cu_end; ++cu) {
+        for (uint32_t column : {1U, 2U, 5U}) {
+          const std::string k = key(column, cu);
+          const std::string v = value(column, cu, tag);
+          ASSERT_OK(db_->Put(WriteOptions(), data, k, v));
+          ASSERT_OK(db_->Put(WriteOptions(), control, k, v));
+        }
+      }
+      ASSERT_OK(Flush(1));
+      ASSERT_OK(Flush(2));
+    };
+
+    put_and_flush(0, 32, "a");
+    const Snapshot* snapshot = db_->GetSnapshot();
+    auto release = MakeScopeGuard([&] { db_->ReleaseSnapshot(snapshot); });
+    put_and_flush(16, 48, "b");
+    put_and_flush(40, 72, "c");
+    // A file whose bounds span column 5 but that contains only columns 4 and
+    // 6. The column-5 scan must reject it through the prefix filter.
+    for (uint32_t cu = 0; cu < 72; ++cu) {
+      for (uint32_t column : {4U, 6U}) {
+        const std::string k = key(column, cu);
+        const std::string v = value(column, cu, "span");
+        ASSERT_OK(db_->Put(WriteOptions(), data, k, v));
+        ASSERT_OK(db_->Put(WriteOptions(), control, k, v));
+      }
+    }
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Flush(2));
+
+    const auto compare_get = [&](const ReadOptions& ro, const std::string& k) {
+      std::string actual, expected;
+      const Status a = db_->Get(ro, data, k, &actual);
+      const Status e = db_->Get(ro, control, k, &expected);
+      ASSERT_EQ(a.ok(), e.ok()) << k.size();
+      if (a.ok()) {
+        ASSERT_EQ(actual, expected);
+      }
+    };
+    std::vector<std::string> probes;
+    for (uint32_t cu = 0; cu < 80; ++cu) {
+      for (uint32_t column : {1U, 2U, 3U, 5U, 6U}) {
+        probes.push_back(key(column, cu));
+      }
+    }
+    for (bool with_snapshot : {false, true}) {
+      ReadOptions ro;
+      ro.snapshot = with_snapshot ? snapshot : nullptr;
+      for (const auto& probe : probes) {
+        compare_get(ro, probe);
+      }
+    }
+
+    std::vector<std::string> multi_keys;
+    std::vector<Slice> multi_slices;
+    std::vector<ColumnFamilyHandle*> multi_cfs;
+    for (size_t i = 0; i < probes.size(); i += 11) {
+      multi_keys.push_back(probes[i]);
+      multi_slices.emplace_back(multi_keys.back());
+      multi_cfs.push_back(data);
+    }
+    std::vector<std::string> actual_values, expected_values;
+    const std::vector<Status> actual_status =
+        db_->MultiGet(ReadOptions(), multi_cfs, multi_slices, &actual_values);
+    std::vector<ColumnFamilyHandle*> control_cfs(multi_cfs.size(), control);
+    const std::vector<Status> expected_status = db_->MultiGet(
+        ReadOptions(), control_cfs, multi_slices, &expected_values);
+    ASSERT_EQ(actual_values.size(), multi_keys.size());
+    for (size_t i = 0; i < multi_keys.size(); ++i) {
+      ASSERT_EQ(actual_status[i].ok(), expected_status[i].ok()) << i;
+      if (actual_status[i].ok()) {
+        ASSERT_EQ(actual_values[i], expected_values[i]) << i;
+      }
+    }
+
+    const auto compare_iterator = [&](const ReadOptions& ro,
+                                      const std::string& seek,
+                                      uint64_t* rows_out) {
+      std::unique_ptr<Iterator> actual(db_->NewIterator(ro, data));
+      std::unique_ptr<Iterator> expected(db_->NewIterator(ro, control));
+      actual->Seek(seek);
+      expected->Seek(seek);
+      uint64_t rows = 0;
+      while (actual->Valid() && expected->Valid()) {
+        ASSERT_EQ(actual->key(), expected->key());
+        ASSERT_EQ(actual->value(), expected->value());
+        ++rows;
+        actual->Next();
+        expected->Next();
+      }
+      ASSERT_EQ(actual->Valid(), expected->Valid());
+      ASSERT_OK(actual->status());
+      ASSERT_OK(expected->status());
+      if (rows_out != nullptr) {
+        *rows_out = rows;
+      }
+    };
+
+    for (uint32_t column : {1U, 2U, 5U}) {
+      ReadOptions bounded;
+      const std::string lower = key(column, 0).substr(0, 20);
+      const std::string upper = key(column + 1, 0).substr(0, 20);
+      const Slice lower_slice(lower), upper_slice(upper);
+      bounded.iterate_lower_bound = &lower_slice;
+      bounded.iterate_upper_bound = &upper_slice;
+      uint64_t rows = 0;
+      compare_iterator(bounded, lower, &rows);
+      ASSERT_GT(rows, 0U) << column;
+      bounded.snapshot = snapshot;
+      compare_iterator(bounded, lower, &rows);
+      ASSERT_GT(rows, 0U) << column;
+    }
+
+    // A CU-bounded scan inside one column.
+    {
+      const std::string lower = key(2, 20);
+      const std::string upper = key(2, 40);
+      const Slice lower_slice(lower), upper_slice(upper);
+      ReadOptions bounded;
+      bounded.iterate_lower_bound = &lower_slice;
+      bounded.iterate_upper_bound = &upper_slice;
+      uint64_t rows = 0;
+      compare_iterator(bounded, lower, &rows);
+      ASSERT_EQ(rows, 20U);
+      std::unique_ptr<Iterator> actual(db_->NewIterator(bounded, data));
+      std::unique_ptr<Iterator> expected(db_->NewIterator(bounded, control));
+      actual->SeekToLast();
+      expected->SeekToLast();
+      while (actual->Valid() && expected->Valid()) {
+        ASSERT_EQ(actual->key(), expected->key());
+        ASSERT_EQ(actual->value(), expected->value());
+        actual->Prev();
+        expected->Prev();
+      }
+      ASSERT_EQ(actual->Valid(), expected->Valid());
+    }
+
+    // Relation-wide bounds are 16 bytes, outside the 20-byte prefix domain.
+    {
+      const std::string lower = key(1, 0).substr(0, 16);
+      const std::string upper = CudescWireTestKey(1, 0, 12).substr(0, 16);
+      const Slice lower_slice(lower), upper_slice(upper);
+      ReadOptions bounded;
+      bounded.iterate_lower_bound = &lower_slice;
+      bounded.iterate_upper_bound = &upper_slice;
+      uint64_t rows = 0;
+      compare_iterator(bounded, lower, &rows);
+      ASSERT_EQ(rows, 72U * 5U);
+    }
+
+    // Prefix-only seek (the upper layer's prefix cursor shape).
+    {
+      const std::string prefix = key(5, 0).substr(0, 20);
+      std::unique_ptr<Iterator> actual(db_->NewIterator(ReadOptions(), data));
+      std::unique_ptr<Iterator> expected(
+          db_->NewIterator(ReadOptions(), control));
+      actual->Seek(prefix);
+      expected->Seek(prefix);
+      uint64_t rows = 0;
+      while (actual->Valid() && expected->Valid() &&
+             actual->key().starts_with(prefix)) {
+        ASSERT_TRUE(expected->key().starts_with(prefix));
+        ASSERT_EQ(actual->key(), expected->key());
+        ASSERT_EQ(actual->value(), expected->value());
+        ++rows;
+        actual->Next();
+        expected->Next();
+      }
+      ASSERT_EQ(rows, 72U);
+    }
+
+    TablePropertiesCollection properties;
+    ASSERT_OK(db_->GetPropertiesOfAllTables(data, &properties));
+    ASSERT_FALSE(properties.empty());
+    for (const auto& table : properties) {
+      const auto& p = *table.second;
+      ASSERT_GT(p.filter_size, 0U) << table.first;
+      ASSERT_NE(std::string::npos, p.prefix_extractor_name.find("FixedPrefix"))
+          << p.prefix_extractor_name;
+    }
+    ASSERT_GT(stats->getTickerCount(BLOOM_FILTER_USEFUL), 0U);
+    ASSERT_GT(stats->getTickerCount(BLOOM_FILTER_PREFIX_USEFUL), 0U);
+    db_->ReleaseSnapshot(snapshot);
+    snapshot = nullptr;
+  }
+}
+
+TEST_F(DBBasicTest, CudescCuFenceReadPaths) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_cudesc_cf_cu_fence = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"cudesc", "control"}, options);
+  ColumnFamilyHandle* data = handles_[1];
+  ColumnFamilyHandle* control = handles_[2];
+  unsigned skipped = 0;
+  unsigned range_skipped = 0;
+  NativePointSyncGuard guard;
+  SyncPoint::GetInstance()->SetCallBack("CudescCuFence::Skip",
+                                        [&](void*) { ++skipped; });
+  SyncPoint::GetInstance()->SetCallBack("CudescCuFence::RangeSkip",
+                                        [&](void*) { ++range_skipped; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const auto key = [](uint32_t column, uint32_t cu) {
+    return CudescWireTestKey(column, cu);
+  };
+  const auto value = [](uint32_t column, uint32_t cu, const char* tag) {
+    return std::string(tag) + ":" + std::to_string(column) + ":" +
+           std::to_string(cu);
+  };
+  for (uint32_t pass = 0; pass < 3; ++pass) {
+    for (uint32_t cu = pass * 100; cu < (pass + 1) * 100; ++cu) {
+      for (uint32_t column : {1U, 2U, 5U}) {
+        const std::string k = key(column, cu);
+        const std::string v = value(column, cu, "f");
+        ASSERT_OK(db_->Put(WriteOptions(), data, k, v));
+        ASSERT_OK(db_->Put(WriteOptions(), control, k, v));
+      }
+    }
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Flush(2));
+  }
+  for (uint32_t cu = 0; cu < 400; ++cu) {
+    for (uint32_t column : {1U, 2U, 3U, 5U}) {
+      const std::string k = key(column, cu);
+      std::string actual, expected;
+      const Status a = db_->Get(ReadOptions(), data, k, &actual);
+      const Status e = db_->Get(ReadOptions(), control, k, &expected);
+      ASSERT_EQ(a.ok(), e.ok()) << cu << ":" << column;
+      if (a.ok()) {
+        ASSERT_EQ(actual, expected);
+      }
+    }
+  }
+  ASSERT_GT(skipped, 0U);
+
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(data, &properties));
+  ASSERT_EQ(properties.size(), 3U);
+  for (const auto& table : properties) {
+    const auto& user = table.second->user_collected_properties;
+    const auto min_it = user.find("cudesc.min_cu");
+    const auto max_it = user.find("cudesc.max_cu");
+    ASSERT_NE(min_it, user.end()) << table.first;
+    ASSERT_NE(max_it, user.end()) << table.first;
+    ASSERT_EQ(min_it->second.size(), sizeof(uint32_t));
+    ASSERT_EQ(max_it->second.size(), sizeof(uint32_t));
+    const uint32_t min_cu = DecodeFixed32(min_it->second.data());
+    const uint32_t max_cu = DecodeFixed32(max_it->second.data());
+    ASSERT_LT(min_cu, max_cu);
+    ASSERT_GE(min_cu, (min_cu / 100) * 100);
+    ASSERT_LT(max_cu, (min_cu / 100) * 100 + 100);
+  }
+
+  const std::string lower = key(2, 120);
+  const std::string upper = key(2, 180);
+  const Slice lower_slice(lower), upper_slice(upper);
+  ReadOptions bounded;
+  bounded.iterate_lower_bound = &lower_slice;
+  bounded.iterate_upper_bound = &upper_slice;
+  std::unique_ptr<Iterator> actual(db_->NewIterator(bounded, data));
+  std::unique_ptr<Iterator> expected(db_->NewIterator(bounded, control));
+  actual->Seek(lower);
+  expected->Seek(lower);
+  uint64_t rows = 0;
+  while (actual->Valid() && expected->Valid()) {
+    ASSERT_EQ(actual->key(), expected->key());
+    ASSERT_EQ(actual->value(), expected->value());
+    ++rows;
+    actual->Next();
+    expected->Next();
+  }
+  ASSERT_EQ(actual->Valid(), expected->Valid());
+  ASSERT_EQ(rows, 60U);
+  ASSERT_GT(range_skipped, 0U);
+
+  // A 20-byte column-prefix lower bound means CU 0; the 24-byte upper bound
+  // is still an exclusive CU fence.
+  {
+    const std::string prefix_lower = key(2, 0).substr(0, 20);
+    const std::string prefix_upper = key(2, 180);
+    const Slice prefix_lower_slice(prefix_lower);
+    const Slice prefix_upper_slice(prefix_upper);
+    ReadOptions prefix_bounded;
+    prefix_bounded.iterate_lower_bound = &prefix_lower_slice;
+    prefix_bounded.iterate_upper_bound = &prefix_upper_slice;
+    std::unique_ptr<Iterator> prefix_actual(
+        db_->NewIterator(prefix_bounded, data));
+    std::unique_ptr<Iterator> prefix_expected(
+        db_->NewIterator(prefix_bounded, control));
+    prefix_actual->Seek(prefix_lower);
+    prefix_expected->Seek(prefix_lower);
+    uint64_t prefix_rows = 0;
+    while (prefix_actual->Valid() && prefix_expected->Valid()) {
+      ASSERT_EQ(prefix_actual->key(), prefix_expected->key());
+      ASSERT_EQ(prefix_actual->value(), prefix_expected->value());
+      ++prefix_rows;
+      prefix_actual->Next();
+      prefix_expected->Next();
+    }
+    ASSERT_EQ(prefix_actual->Valid(), prefix_expected->Valid());
+    ASSERT_EQ(prefix_rows, 180U);
+  }
+
+  // A file carrying a range tombstone must never be skipped by the CU fence.
+  // Seed it with one point key at CU 250 so the fence is valid and narrow;
+  // the tombstone still covers CU 275 in an older file. A fence-only skip
+  // would incorrectly return that older value.
+  const std::string seed_key = key(2, 250);
+  ASSERT_OK(db_->Put(WriteOptions(), data, seed_key, value(2, 250, "seed")));
+  ASSERT_OK(db_->Put(WriteOptions(), control, seed_key, value(2, 250, "seed")));
+  const std::string del_lower = key(2, 200);
+  const std::string del_upper = key(2, 300);
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), data, del_lower, del_upper));
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), control, del_lower, del_upper));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Flush(2));
+  TablePropertiesCollection with_range_del;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(data, &with_range_del));
+  bool saw_range_del = false;
+  for (const auto& table : with_range_del) {
+    saw_range_del |= table.second->num_range_deletions != 0;
+  }
+  ASSERT_TRUE(saw_range_del);
+  const auto check_deleted = [&](uint32_t cu) {
+    const std::string k = key(2, cu);
+    std::string actual_value, expected_value;
+    const Status a = db_->Get(ReadOptions(), data, k, &actual_value);
+    const Status e = db_->Get(ReadOptions(), control, k, &expected_value);
+    ASSERT_EQ(a.IsNotFound(), e.IsNotFound()) << cu;
+    ASSERT_TRUE(a.IsNotFound()) << cu;
+  };
+  for (uint32_t cu = 200; cu < 300; cu += 17) {
+    check_deleted(cu);
+  }
+  // 250 is inside the file's point-key fence; 275 is outside it. Both are
+  // covered by the range tombstone.
+  check_deleted(250);
+  check_deleted(275);
+}
+
+TEST_F(DBBasicTest, CudescCuFileAndBlockRouteReadPaths) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_cudesc_cf_cu_fence = true;
+  options.enable_cudesc_cf_cu_file_route = true;
+  options.enable_cudesc_cf_cu_block_route = true;
+  // The resident block directory replaces an index-block cache lookup, so it
+  // is built and consulted when the index is cached rather than pinned.
+  options.cudesc_cf_cache_index_and_filter_blocks = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"cudesc", "control"}, options);
+  ColumnFamilyHandle* data = handles_[1];
+  ColumnFamilyHandle* control = handles_[2];
+
+  unsigned file_candidates = 0;
+  unsigned range_candidates = 0;
+  unsigned block_built = 0;
+  size_t last_candidates = SIZE_MAX;
+  size_t last_range_candidates = SIZE_MAX;
+  NativePointSyncGuard guard;
+  SyncPoint::GetInstance()->SetCallBack("CudescCuFileRoute::PointCandidates",
+                                        [&](void*) { ++file_candidates; });
+  SyncPoint::GetInstance()->SetCallBack("CudescCuFileRoute::RangeCandidates",
+                                        [&](void*) { ++range_candidates; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::CudescBlockFenceBuilt", [&](void*) { ++block_built; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "CudescCuFileRoute::PointCandidateCount",
+      [&](void* arg) { last_candidates = *static_cast<size_t*>(arg); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "CudescCuFileRoute::RangeCandidateCount",
+      [&](void* arg) { last_range_candidates = *static_cast<size_t*>(arg); });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const auto key = [](uint32_t column, uint32_t cu) {
+    return CudescWireTestKey(column, cu);
+  };
+  const auto value = [](uint32_t column, uint32_t cu, const char* tag) {
+    return std::string(tag) + ":" + std::to_string(column) + ":" +
+           std::to_string(cu);
+  };
+  // Each file spans three columns, so only the exact per-column fences can
+  // select a file. A file-level [min_cu, max_cu] fence alone cannot.
+  for (uint32_t pass = 0; pass < 4; ++pass) {
+    for (uint32_t cu = pass * 100; cu < (pass + 1) * 100; ++cu) {
+      for (uint32_t column : {1U, 2U, 5U}) {
+        // Keep one gap inside a file's column CU span so reads also cover a
+        // genuinely missing key after the file route selects the file.
+        if (column == 2 && cu == 150) continue;
+        const std::string k = key(column, cu);
+        const std::string v = value(column, cu, "route");
+        ASSERT_OK(db_->Put(WriteOptions(), data, k, v));
+        ASSERT_OK(db_->Put(WriteOptions(), control, k, v));
+      }
+    }
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Flush(2));
+  }
+
+  const auto check_range = [&](uint32_t begin, uint32_t end) {
+    for (uint32_t cu = begin; cu < end; ++cu) {
+      for (uint32_t column : {1U, 2U, 3U, 5U}) {
+        const std::string k = key(column, cu);
+        std::string actual, expected;
+        const Status a = db_->Get(ReadOptions(), data, k, &actual);
+        const Status e = db_->Get(ReadOptions(), control, k, &expected);
+        ASSERT_EQ(a.ok(), e.ok()) << cu << ":" << column;
+        if (a.ok()) {
+          ASSERT_EQ(actual, expected) << cu << ":" << column;
+        }
+      }
+    }
+  };
+  check_range(0, 450);
+  ASSERT_GT(file_candidates, 0U);
+  ASSERT_GT(block_built, 0U);
+  std::string gap_value;
+  last_candidates = SIZE_MAX;
+  ASSERT_TRUE(
+      db_->Get(ReadOptions(), data, key(2, 150), &gap_value).IsNotFound());
+  ASSERT_EQ(last_candidates, 1U);
+  last_candidates = SIZE_MAX;
+  ASSERT_TRUE(
+      db_->Get(ReadOptions(), data, key(2, 450), &gap_value).IsNotFound());
+  ASSERT_EQ(last_candidates, 0U);
+
+  // Overlapping versions and point deletions must keep every matching file in
+  // the candidate list, newest first. The snapshot must still see the old
+  // value after a newer version and after a point deletion.
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->Put(WriteOptions(), data, key(2, 50), "newer"));
+  ASSERT_OK(db_->Put(WriteOptions(), control, key(2, 50), "newer"));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Flush(2));
+  std::string version_value;
+  ASSERT_OK(db_->Get(ReadOptions(), data, key(2, 50), &version_value));
+  ASSERT_EQ(version_value, "newer");
+  ReadOptions snapshot_read;
+  snapshot_read.snapshot = snapshot;
+  ASSERT_OK(db_->Get(snapshot_read, data, key(2, 50), &version_value));
+  ASSERT_EQ(version_value, "route:2:50");
+  ASSERT_OK(db_->Delete(WriteOptions(), data, key(5, 10)));
+  ASSERT_OK(db_->Delete(WriteOptions(), control, key(5, 10)));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Flush(2));
+  ASSERT_TRUE(
+      db_->Get(ReadOptions(), data, key(5, 10), &version_value).IsNotFound());
+  ASSERT_OK(db_->Get(snapshot_read, data, key(5, 10), &version_value));
+  ASSERT_EQ(version_value, "route:5:10");
+  db_->ReleaseSnapshot(snapshot);
+
+  // Fences must survive the manifest, otherwise the multi-column files would
+  // become unknown candidates and the L0 candidate route would not engage.
+  const unsigned built_before_reopen = block_built;
+  ReopenWithColumnFamilies({"default", "cudesc", "control"}, options);
+  data = handles_[1];
+  control = handles_[2];
+  const unsigned candidates_before_reopen = file_candidates;
+  check_range(0, 450);
+  ASSERT_GT(file_candidates, candidates_before_reopen);
+  ASSERT_GT(block_built, built_before_reopen);
+
+  const auto collect_scan = [&](ColumnFamilyHandle* cf,
+                                const std::string& lower,
+                                const std::string& upper, bool reverse) {
+    const Slice lower_slice(lower);
+    const Slice upper_slice(upper);
+    ReadOptions range_read;
+    range_read.iterate_lower_bound = &lower_slice;
+    range_read.iterate_upper_bound = &upper_slice;
+    std::vector<std::pair<std::string, std::string>> rows;
+    std::unique_ptr<Iterator> it(db_->NewIterator(range_read, cf));
+    if (reverse) {
+      for (it->SeekToLast(); it->Valid(); it->Prev()) {
+        rows.emplace_back(it->key().ToString(), it->value().ToString());
+      }
+    } else {
+      for (it->SeekToFirst(); it->Valid(); it->Next()) {
+        rows.emplace_back(it->key().ToString(), it->value().ToString());
+      }
+    }
+    EXPECT_TRUE(it->status().ok());
+    return rows;
+  };
+
+  // The scan sits in one of four multi-column files. File-wide bounds and the
+  // file-wide CU fence cannot prune the other three; only the exact per-column
+  // L0 route can.
+  const std::string scan_lower = key(2, 151);
+  const std::string scan_upper = key(2, 160);
+  last_range_candidates = SIZE_MAX;
+  const auto forward_rows = collect_scan(data, scan_lower, scan_upper, false);
+  ASSERT_EQ(forward_rows.size(), 9U);
+  ASSERT_EQ(forward_rows, collect_scan(control, scan_lower, scan_upper, false));
+  ASSERT_GT(range_candidates, 0U);
+  ASSERT_EQ(last_range_candidates, 1U);
+  auto reverse_rows = collect_scan(data, scan_lower, scan_upper, true);
+  std::reverse(reverse_rows.begin(), reverse_rows.end());
+  ASSERT_EQ(reverse_rows, forward_rows);
+
+  // A 20-byte column prefix means CU 0 on the lower side.
+  const std::string prefix_lower = key(2, 0).substr(0, 20);
+  const std::string prefix_upper = key(2, 20);
+  const auto prefix_rows =
+      collect_scan(data, prefix_lower, prefix_upper, false);
+  ASSERT_EQ(prefix_rows.size(), 20U);
+  ASSERT_EQ(prefix_rows,
+            collect_scan(control, prefix_lower, prefix_upper, false));
+
+  // A file with a range tombstone must stay on the ordinary path even when a
+  // block directory proves that a CU is absent from its point keys.
+  const std::string seed_key = key(2, 250);
+  ASSERT_OK(db_->Put(WriteOptions(), data, seed_key, value(2, 250, "seed")));
+  ASSERT_OK(db_->Put(WriteOptions(), control, seed_key, value(2, 250, "seed")));
+  const std::string del_lower = key(2, 200);
+  const std::string del_upper = key(2, 300);
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), data, del_lower, del_upper));
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), control, del_lower, del_upper));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Flush(2));
+  for (uint32_t cu = 200; cu < 300; cu += 13) {
+    const std::string k = key(2, cu);
+    std::string actual, expected;
+    const Status a = db_->Get(ReadOptions(), data, k, &actual);
+    const Status e = db_->Get(ReadOptions(), control, k, &expected);
+    ASSERT_EQ(a.IsNotFound(), e.IsNotFound()) << cu;
+  }
+
+  // The covering tombstone lives in a file without per-column fences. The
+  // scan route must keep that unknown file by its complete bounds; dropping it
+  // would resurrect the older point keys in [250, 260).
+  const std::string covered_lower = key(2, 250);
+  const std::string covered_upper = key(2, 260);
+  const unsigned range_candidates_before_covered = range_candidates;
+  ASSERT_TRUE(collect_scan(data, covered_lower, covered_upper, false).empty());
+  ASSERT_TRUE(
+      collect_scan(control, covered_lower, covered_upper, false).empty());
+  ASSERT_GT(range_candidates, range_candidates_before_covered);
+
+  // With the file route and file-level CU fence disabled, every L0 file is
+  // visited. The block directory must then prove the absent CU per file.
+  Options block_only = options;
+  block_only.enable_cudesc_cf_cu_file_route = false;
+  block_only.enable_cudesc_cf_cu_fence = false;
+  const unsigned built_before_block_only = block_built;
+  ReopenWithColumnFamilies({"default", "cudesc", "control"}, block_only);
+  ASSERT_GT(block_built, built_before_block_only);
+  std::string actual, expected;
+  ASSERT_OK(db_->Get(ReadOptions(), handles_[1], key(2, 90), &actual));
+  ASSERT_OK(db_->Get(ReadOptions(), handles_[2], key(2, 90), &expected));
+  ASSERT_EQ(actual, expected);
+  ASSERT_TRUE(
+      db_->Get(ReadOptions(), handles_[1], key(2, 150), &actual).IsNotFound());
+}
+
+TEST_F(DBBasicTest, CudescBlockFenceWithoutPinnedMetadata) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_cudesc_cf_cu_file_route = true;
+  options.enable_cudesc_cf_cu_block_route = true;
+  // The block directory must also be built when the INDEX is cache-managed
+  // rather than pinned. Point Gets then need neither the INDEX nor the Bloom
+  // filter, while scans still use the ordinary INDEX.
+  options.cudesc_cf_cache_index_and_filter_blocks = false;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"cudesc", "control"}, options);
+  ColumnFamilyHandle* data = handles_[1];
+  ColumnFamilyHandle* control = handles_[2];
+
+  unsigned block_built = 0;
+  unsigned direct_handles = 0;
+  NativePointSyncGuard guard;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::CudescBlockFenceBuilt", [&](void*) { ++block_built; });
+  SyncPoint::GetInstance()->SetCallBack("CudescBlockFence::DirectHandles",
+                                        [&](void*) { ++direct_handles; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const auto key = [](uint32_t column, uint32_t cu) {
+    return CudescWireTestKey(column, cu);
+  };
+  const auto value = [](uint32_t column, uint32_t cu) {
+    return std::string("cm0:") + std::to_string(column) + ":" +
+           std::to_string(cu);
+  };
+  for (uint32_t pass = 0; pass < 4; ++pass) {
+    for (uint32_t cu = pass * 100; cu < (pass + 1) * 100; ++cu) {
+      for (uint32_t column : {1U, 3U, 6U}) {
+        if (column == 3 && cu == 250) continue;
+        const std::string k = key(column, cu);
+        const std::string v = value(column, cu);
+        ASSERT_OK(db_->Put(WriteOptions(), data, k, v));
+        ASSERT_OK(db_->Put(WriteOptions(), control, k, v));
+      }
+    }
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Flush(2));
+  }
+
+  for (uint32_t cu = 0; cu < 400; cu += 7) {
+    for (uint32_t column : {1U, 3U, 6U}) {
+      const std::string k = key(column, cu);
+      std::string actual, expected;
+      const Status a = db_->Get(ReadOptions(), data, k, &actual);
+      const Status e = db_->Get(ReadOptions(), control, k, &expected);
+      ASSERT_EQ(a.ok(), e.ok()) << column << ":" << cu;
+      if (a.ok()) {
+        ASSERT_EQ(actual, expected) << column << ":" << cu;
+      }
+    }
+  }
+  ASSERT_GT(block_built, 0U);
+  ASSERT_GT(direct_handles, 0U);
+  std::string value_out;
+  ASSERT_TRUE(
+      db_->Get(ReadOptions(), data, key(3, 250), &value_out).IsNotFound());
+
+  const unsigned built_before_reopen = block_built;
+  const unsigned direct_before_reopen = direct_handles;
+  ReopenWithColumnFamilies({"default", "cudesc", "control"}, options);
+  data = handles_[1];
+  std::string actual, expected;
+  ASSERT_OK(db_->Get(ReadOptions(), data, key(6, 123), &actual));
+  ASSERT_OK(db_->Get(ReadOptions(), handles_[2], key(6, 123), &expected));
+  ASSERT_EQ(actual, expected);
+  ASSERT_GT(block_built, built_before_reopen);
+  ASSERT_GT(direct_handles, direct_before_reopen);
+}
+
+TEST_F(DBBasicTest, CudescDataBlockPointHashReadPaths) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_cudesc_cf_data_block_point_hash = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"cudesc", "control"}, options);
+  ColumnFamilyHandle* data = handles_[1];
+  ColumnFamilyHandle* control = handles_[2];
+
+  unsigned point_index_hits = 0;
+  NativePointSyncGuard guard;
+  SyncPoint::GetInstance()->SetCallBack("DataBlockIter::PointIndexHit",
+                                        [&](void*) { ++point_index_hits; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const auto key = [](uint32_t column, uint32_t cu) {
+    return CudescWireTestKey(column, cu);
+  };
+  const auto pass_value = [](const char* tag, uint32_t cu) {
+    return std::string(tag) + ":" + std::to_string(cu) + ":" +
+           std::string(300, 'v');
+  };
+
+  const std::string versioned = key(2, 77);
+  std::vector<const Snapshot*> snapshots;
+  std::vector<std::string> version_values;
+  for (uint32_t pass = 0; pass < 4; ++pass) {
+    for (uint32_t cu = 0; cu < 100; ++cu) {
+      for (uint32_t column : {1U, 3U}) {
+        const std::string k = key(column, cu);
+        const std::string v = pass_value("fast", pass * 100 + cu);
+        ASSERT_OK(db_->Put(WriteOptions(), data, k, v));
+        ASSERT_OK(db_->Put(WriteOptions(), control, k, v));
+      }
+    }
+    const std::string version_value = pass_value("version", pass);
+    ASSERT_OK(db_->Put(WriteOptions(), data, versioned, version_value));
+    ASSERT_OK(db_->Put(WriteOptions(), control, versioned, version_value));
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Flush(2));
+    version_values.push_back(version_value);
+    snapshots.push_back(db_->GetSnapshot());
+  }
+
+  std::string actual, expected;
+  ASSERT_OK(db_->Get(ReadOptions(), data, versioned, &actual));
+  ASSERT_EQ(actual, version_values.back());
+  for (uint32_t i = 0; i < snapshots.size(); ++i) {
+    ReadOptions snapshot_read;
+    snapshot_read.snapshot = snapshots[i];
+    ASSERT_OK(db_->Get(snapshot_read, data, versioned, &actual));
+    ASSERT_OK(db_->Get(snapshot_read, control, versioned, &expected));
+    ASSERT_EQ(actual, expected);
+    ASSERT_EQ(actual, version_values[i]);
+  }
+
+  for (uint32_t cu = 0; cu < 100; cu += 9) {
+    for (uint32_t column : {1U, 3U}) {
+      const std::string k = key(column, cu);
+      ASSERT_OK(db_->Get(ReadOptions(), data, k, &actual));
+      ASSERT_OK(db_->Get(ReadOptions(), control, k, &expected));
+      ASSERT_EQ(actual, expected);
+    }
+  }
+  ASSERT_TRUE(
+      db_->Get(ReadOptions(), data, key(3, 1000), &actual).IsNotFound());
+  ASSERT_GT(point_index_hits, 0U);
+
+  const std::string lower = key(1, 0);
+  const std::string upper = key(2, 0);
+  const Slice lower_slice(lower);
+  const Slice upper_slice(upper);
+  ReadOptions scan_read;
+  scan_read.iterate_lower_bound = &lower_slice;
+  scan_read.iterate_upper_bound = &upper_slice;
+  std::unique_ptr<Iterator> it(db_->NewIterator(scan_read, data));
+  uint32_t rows = 0;
+  for (it->Seek(lower_slice); it->Valid(); it->Next()) {
+    ASSERT_EQ(it->key().ToString(), key(1, rows));
+    ++rows;
+  }
+  ASSERT_TRUE(it->status().ok());
+  ASSERT_EQ(rows, 100U);
+  it.reset();
+
+  ASSERT_OK(db_->Delete(WriteOptions(), data, versioned));
+  ASSERT_OK(db_->Delete(WriteOptions(), control, versioned));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Flush(2));
+  ASSERT_TRUE(db_->Get(ReadOptions(), data, versioned, &actual).IsNotFound());
+  {
+    ReadOptions snapshot_read;
+    snapshot_read.snapshot = snapshots.back();
+    ASSERT_OK(db_->Get(snapshot_read, data, versioned, &actual));
+    ASSERT_EQ(actual, version_values.back());
+  }
+  for (const Snapshot* snapshot : snapshots) {
+    db_->ReleaseSnapshot(snapshot);
+  }
+
+  const unsigned hits_before_reopen = point_index_hits;
+  ReopenWithColumnFamilies({"default", "cudesc", "control"}, options);
+  data = handles_[1];
+  ASSERT_OK(db_->Get(ReadOptions(), data, key(1, 42), &actual));
+  ASSERT_OK(db_->Get(ReadOptions(), handles_[2], key(1, 42), &expected));
+  ASSERT_EQ(actual, expected);
+  ASSERT_TRUE(db_->Get(ReadOptions(), data, versioned, &actual).IsNotFound());
+  ASSERT_GT(point_index_hits, hits_before_reopen);
+}
+
+TEST_F(DBBasicTest, CudescColumnPartitionerCompaction) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_cudesc_cf_column_partitioner = true;
+  options.target_file_size_base = 256U << 10;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"cudesc"}, options);
+  ColumnFamilyHandle* data = handles_[1];
+  constexpr uint32_t kColumns = 8;
+  constexpr uint32_t kCus = 512;
+  const auto key = [](uint32_t column, uint32_t cu) {
+    return CudescWireTestKey(column, cu);
+  };
+  const auto value = [](uint32_t column, uint32_t cu) {
+    std::string v(256, 'v');
+    v[0] = static_cast<char>(column);
+    v[1] = static_cast<char>(cu >> 8);
+    v[2] = static_cast<char>(cu);
+    return v;
+  };
+  for (uint32_t pass = 0; pass < 4; ++pass) {
+    for (uint32_t cu = pass * (kCus / 4); cu < (pass + 1) * (kCus / 4); ++cu) {
+      for (uint32_t column = 1; column <= kColumns; ++column) {
+        ASSERT_OK(
+            db_->Put(WriteOptions(), data, key(column, cu), value(column, cu)));
+      }
+    }
+    ASSERT_OK(Flush(1));
+  }
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), data, nullptr, nullptr));
+
+  std::vector<LiveFileMetaData> files;
+  db_->GetLiveFilesMetaData(&files);
+  uint64_t cudesc_files = 0;
+  for (const auto& file : files) {
+    if (file.column_family_name != "cudesc") {
+      continue;
+    }
+    ++cudesc_files;
+    ASSERT_GE(file.smallestkey.size(), 20U);
+    ASSERT_GE(file.largestkey.size(), 20U);
+    ASSERT_EQ(file.smallestkey.substr(0, 20), file.largestkey.substr(0, 20))
+        << "file spans columns: " << file.smallestkey.size() << " -> "
+        << file.largestkey.size();
+  }
+  ASSERT_GE(cudesc_files, kColumns);
+
+  uint64_t rows = 0;
+  std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions(), data));
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    ++rows;
+  }
+  ASSERT_OK(it->status());
+  ASSERT_EQ(rows, static_cast<uint64_t>(kColumns) * kCus);
+  for (uint32_t column = 1; column <= kColumns; ++column) {
+    for (uint32_t cu = 0; cu < kCus; cu += 37) {
+      std::string actual;
+      ASSERT_OK(db_->Get(ReadOptions(), data, key(column, cu), &actual));
+      ASSERT_EQ(actual, value(column, cu));
+    }
+  }
+  it.reset();
+  ReopenWithColumnFamilies({"default", "cudesc"}, options);
+  for (uint32_t column = 1; column <= kColumns; ++column) {
+    std::string actual;
+    ASSERT_OK(db_->Get(ReadOptions(), handles_[1], key(column, 1), &actual));
+    ASSERT_EQ(actual, value(column, 1));
+  }
+}
+
+TEST_F(DBBasicTest, L0IntervalRouteWorksWithRangeTombstones) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_index_cudesc_l0_interval_route = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"index", "control"}, options);
+  const auto key = [](uint32_t n) {
+    char buffer[16];
+    snprintf(buffer, sizeof(buffer), "k%08u", n);
+    return std::string(buffer);
+  };
+  const auto put_flush = [&](uint32_t begin, uint32_t end,
+                             const std::string& tag) {
+    for (uint32_t n = begin; n <= end; ++n) {
+      const std::string value = tag + std::to_string(n);
+      ASSERT_OK(db_->Put(WriteOptions(), handles_[1], key(n), value));
+      ASSERT_OK(db_->Put(WriteOptions(), handles_[2], key(n), value));
+    }
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Flush(2));
+  };
+
+  put_flush(0, 10, "a");
+  const std::string range_begin = key(3);
+  const std::string range_end = key(8);
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), handles_[1], range_begin, range_end));
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), handles_[2], range_begin, range_end));
+  put_flush(20, 25, "b");
+  put_flush(5, 15, "c");
+
+  std::string stats;
+  ASSERT_TRUE(db_->GetProperty(handles_[1],
+                               DB::Properties::kL0IntervalRouteStats, &stats));
+  ASSERT_NE(std::string::npos, stats.find("\"source_files\":3")) << stats;
+  ASSERT_NE(std::string::npos, stats.find("\"built\":1")) << stats;
+
+  for (uint32_t n = 0; n <= 30; ++n) {
+    std::string actual, expected;
+    const Status a = db_->Get(ReadOptions(), handles_[1], key(n), &actual);
+    const Status e = db_->Get(ReadOptions(), handles_[2], key(n), &expected);
+    ASSERT_EQ(a.ok(), e.ok()) << n;
+    if (a.ok()) {
+      ASSERT_EQ(actual, expected) << n;
+    }
+  }
+  std::unique_ptr<Iterator> actual(
+      db_->NewIterator(ReadOptions(), handles_[1]));
+  std::unique_ptr<Iterator> expected(
+      db_->NewIterator(ReadOptions(), handles_[2]));
+  actual->SeekToFirst();
+  expected->SeekToFirst();
+  while (actual->Valid() && expected->Valid()) {
+    ASSERT_EQ(actual->key(), expected->key());
+    ASSERT_EQ(actual->value(), expected->value());
+    actual->Next();
+    expected->Next();
+  }
+  ASSERT_EQ(actual->Valid(), expected->Valid());
+}
+
 TEST(NativePointIndexTest,
      ResidentDirectRadixHandleAndContinuationDifferential) {
   test::NativeKVPackComparator comparator(false);
@@ -2396,6 +3608,8 @@ TEST(NativePointIndexTest, DataLayoutAndCommonMetadataCompression) {
     uint32_t num_restarts;
     std::unique_ptr<BlockReadAmpBitmap> read_amp_bitmap;
     DataBlockHashIndex hash_index;
+    DataBlockPointIndex point_index;
+    bool index_aux;
   };
   ASSERT_EQ(sizeof(NativeDataLayout), sizeof(Block));
   ASSERT_EQ(sizeof(Block), sizeof(Block_kData));
@@ -7867,6 +9081,1201 @@ TEST_P(DBBasicTestDeadline, IteratorDeadline) {
                         std::chrono::microseconds::zero(), 0);
   }
   Close();
+}
+
+TEST_F(DBBasicTest, DataBlockPointHashKVPackSnapshotReads) {
+  test::NativeKVPackComparator comparator(false);
+  Options options;
+  options.create_if_missing = true;
+  options.comparator = &comparator;
+  options.env = env_;
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 32U << 10;
+  options.target_file_size_base = 64U << 10;
+  BlockBasedTableOptions table;
+  table.block_size = 256;
+  table.enable_data_block_point_hash = true;
+  table.filter_policy.reset(NewBloomFilterPolicy(10, false));
+  options.table_factory.reset(NewBlockBasedTableFactory(table));
+  DestroyAndReopen(options);
+  NativePointSyncGuard sync_guard;
+  unsigned hits = 0;
+  SyncPoint::GetInstance()->SetCallBack("DataBlockIter::PointIndexHit",
+                                        [&](void*) { ++hits; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const auto key = [&](uint32_t domain, uint32_t number) {
+    return test::NativeKVPackComparator::Pack(
+        1 + domain, test::KVPackPointComparator::kAll, number);
+  };
+  const auto put = [&](uint32_t tag) {
+    for (uint32_t domain = 0; domain < 32; ++domain) {
+      for (uint32_t number = 0; number < 40; ++number) {
+        ASSERT_OK(db_->Put(WriteOptions(), key(domain, number),
+                           std::to_string(tag) + ":" + std::to_string(number)));
+      }
+    }
+  };
+  put(1);
+  const Snapshot* snapshot = db_->GetSnapshot();
+  auto release = MakeScopeGuard([&] { db_->ReleaseSnapshot(snapshot); });
+  put(2);
+  // Both versions of each key are flushed into one SST, so a snapshot read
+  // must advance past versions newer than the snapshot inside the same data
+  // block when the point index jumps directly to the newest entry.
+  ASSERT_OK(Flush());
+
+  ReadOptions snapshot_read;
+  snapshot_read.snapshot = snapshot;
+  for (uint32_t domain = 0; domain < 32; ++domain) {
+    for (uint32_t number = 0; number < 40; ++number) {
+      std::string value;
+      ASSERT_OK(db_->Get(ReadOptions(), key(domain, number), &value));
+      ASSERT_EQ("2:" + std::to_string(number), value);
+      ASSERT_OK(db_->Get(snapshot_read, key(domain, number), &value));
+      ASSERT_EQ("1:" + std::to_string(number), value);
+    }
+  }
+  std::string missing;
+  ASSERT_TRUE(db_->Get(ReadOptions(), key(100, 0), &missing).IsNotFound());
+  ASSERT_TRUE(db_->Get(snapshot_read, key(100, 0), &missing).IsNotFound());
+
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+  iter->Seek(key(3, 7));
+  ASSERT_TRUE(iter->Valid());
+  iter->SeekForPrev(key(3, 7));
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_GT(hits, 0U);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(DBBasicTest, DataBlockPointHashWithoutDeltaEncoding) {
+  test::NativeKVPackComparator comparator(false);
+  Options options;
+  options.create_if_missing = true;
+  options.comparator = &comparator;
+  options.env = env_;
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 32U << 10;
+  BlockBasedTableOptions table;
+  table.block_size = 256;
+  table.use_delta_encoding = false;
+  table.enable_data_block_point_hash = true;
+  options.table_factory.reset(NewBlockBasedTableFactory(table));
+  DestroyAndReopen(options);
+
+  const auto key = [](uint32_t domain, uint32_t number) {
+    return test::NativeKVPackComparator::Pack(
+        1 + domain, test::KVPackPointComparator::kAll, number);
+  };
+  for (uint32_t domain = 0; domain < 16; ++domain) {
+    for (uint32_t number = 0; number < 32; ++number) {
+      ASSERT_OK(db_->Put(WriteOptions(), key(domain, number), "old"));
+    }
+  }
+  const Snapshot* snapshot = db_->GetSnapshot();
+  auto release = MakeScopeGuard([&] { db_->ReleaseSnapshot(snapshot); });
+  for (uint32_t domain = 0; domain < 16; ++domain) {
+    for (uint32_t number = 0; number < 32; ++number) {
+      ASSERT_OK(db_->Put(WriteOptions(), key(domain, number), "new"));
+    }
+  }
+  ASSERT_OK(Flush());
+
+  ReadOptions snapshot_read;
+  snapshot_read.snapshot = snapshot;
+  for (uint32_t domain = 0; domain < 16; ++domain) {
+    for (uint32_t number = 0; number < 32; ++number) {
+      std::string value;
+      ASSERT_OK(db_->Get(ReadOptions(), key(domain, number), &value));
+      ASSERT_EQ("new", value) << domain << ":" << number;
+      ASSERT_OK(db_->Get(snapshot_read, key(domain, number), &value));
+      ASSERT_EQ("old", value) << domain << ":" << number;
+    }
+  }
+}
+
+TEST_F(DBBasicTest, CudescBlockFenceSplitVersions) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_cudesc_cf_cu_file_route = true;
+  options.enable_cudesc_cf_cu_block_route = true;
+  options.cudesc_cf_cache_index_and_filter_blocks = true;
+  options.write_buffer_size = 1U << 20;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"cudesc", "control"}, options);
+  ColumnFamilyHandle* data = handles_[1];
+  ColumnFamilyHandle* control = handles_[2];
+
+  unsigned block_built = 0;
+  NativePointSyncGuard guard;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::CudescBlockFenceBuilt", [&](void*) { ++block_built; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // Large versions of one user key force every data block to end with the
+  // same user key, which makes the INDEX carry sequence-bearing keys. The
+  // block directory must extract the 24-byte user key and return every block
+  // that can hold a version.
+  const std::string k = CudescWireTestKey(5, 1234);
+  std::vector<const Snapshot*> snapshots;
+  constexpr uint32_t kVersions = 5;
+  const std::string filler(700, 'x');
+  const auto value_for = [&](uint32_t i) {
+    return "v:" + std::to_string(i) + filler;
+  };
+  for (uint32_t i = 0; i < kVersions; ++i) {
+    ASSERT_OK(db_->Put(WriteOptions(), data, k, value_for(i)));
+    ASSERT_OK(db_->Put(WriteOptions(), control, k, value_for(i)));
+    snapshots.push_back(db_->GetSnapshot());
+  }
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Flush(2));
+  // A block boundary that splits versions makes the INDEX keep sequence
+  // numbers. Verify that this test really covers that shape.
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(data, &properties));
+  bool sequence_bearing_index = false;
+  for (const auto& table : properties) {
+    sequence_bearing_index |= table.second->index_key_is_user_key == 0;
+  }
+  ASSERT_TRUE(sequence_bearing_index);
+
+  std::string actual, expected;
+  ASSERT_OK(db_->Get(ReadOptions(), data, k, &actual));
+  ASSERT_EQ(actual, value_for(kVersions - 1));
+  for (uint32_t i : {0U, 1U, 3U, 4U}) {
+    ReadOptions snapshot_read;
+    snapshot_read.snapshot = snapshots[i];
+    ASSERT_OK(db_->Get(snapshot_read, data, k, &actual));
+    ASSERT_OK(db_->Get(snapshot_read, control, k, &expected));
+    ASSERT_EQ(actual, expected) << i;
+    ASSERT_EQ(actual, value_for(i)) << i;
+  }
+
+  ASSERT_OK(db_->Delete(WriteOptions(), data, k));
+  ASSERT_OK(db_->Delete(WriteOptions(), control, k));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Flush(2));
+  ASSERT_TRUE(db_->Get(ReadOptions(), data, k, &actual).IsNotFound());
+  ReadOptions snapshot_read;
+  snapshot_read.snapshot = snapshots.back();
+  ASSERT_OK(db_->Get(snapshot_read, data, k, &actual));
+  ASSERT_EQ(actual, value_for(kVersions - 1));
+  for (const Snapshot* snapshot : snapshots) {
+    db_->ReleaseSnapshot(snapshot);
+  }
+  ASSERT_GT(block_built, 0U);
+}
+
+TEST(CudescBlockFenceTest, BoundaryModel) {
+  const auto key = [](uint32_t column, uint32_t cu) {
+    std::string k(24, '\0');
+    const auto put32 = [&](size_t offset, uint32_t value) {
+      for (int shift = 24; shift >= 0; shift -= 8) {
+        k[offset++] = static_cast<char>(value >> shift);
+      }
+    };
+    put32(16, column);
+    put32(20, cu);
+    return k;
+  };
+  CudescBlockFenceBuilder builder;
+  builder.Reset();
+  // col1: blocks [0,9], [9,19]
+  ASSERT_TRUE(builder.AddBlock(key(1, 9), BlockHandle(1, 10)));
+  ASSERT_TRUE(builder.AddBlock(key(1, 19), BlockHandle(2, 10)));
+  // A block ends in col2 CU9. Its col1 fragment starts at CU19 at the
+  // earliest, and its col2 fragment ends at CU9.
+  ASSERT_TRUE(builder.AddBlock(key(2, 9), BlockHandle(3, 10)));
+  // col2 routed block [9,19]
+  ASSERT_TRUE(builder.AddBlock(key(2, 19), BlockHandle(4, 10)));
+  // A block leaves col2 and ends in col5 CU9.
+  ASSERT_TRUE(builder.AddBlock(key(5, 9), BlockHandle(5, 10)));
+  // col5 routed block [9,19]
+  ASSERT_TRUE(builder.AddBlock(key(5, 19), BlockHandle(6, 10)));
+  std::unique_ptr<CudescBlockFence> fence = builder.Finish();
+  ASSERT_NE(fence, nullptr);
+
+  const auto check =
+      [&](uint32_t column, uint32_t cu, CudescBlockFence::Result expected,
+          std::vector<uint64_t> expected_offsets, uint32_t max_handles = 8) {
+        BlockHandle handles[8];
+        uint32_t count = 0;
+        const CudescBlockFence::Result result =
+            fence->Lookup(key(column, cu), handles, max_handles, &count);
+        ASSERT_EQ(result, expected) << column << ":" << cu;
+        if (expected == CudescBlockFence::Result::kMatch) {
+          ASSERT_EQ(count, expected_offsets.size()) << column << ":" << cu;
+          for (size_t i = 0; i < expected_offsets.size(); ++i) {
+            EXPECT_EQ(handles[i].offset(), expected_offsets[i])
+                << column << ":" << cu << ":" << i;
+          }
+        } else {
+          ASSERT_EQ(count, 0U);
+        }
+      };
+
+  check(1, 0, CudescBlockFence::Result::kMatch, {1});
+  // CU9 can be split across the block boundary for multiple versions.
+  check(1, 9, CudescBlockFence::Result::kMatch, {1, 2});
+  check(1, 10, CudescBlockFence::Result::kMatch, {2});
+  check(1, 18, CudescBlockFence::Result::kMatch, {2});
+  // The cross block may still contain col1 CUs at or above 19, including a
+  // split version of the routed block's last user key.
+  check(1, 19, CudescBlockFence::Result::kFallback, {});
+  check(1, 20, CudescBlockFence::Result::kFallback, {});
+  // The entering cross block may contain any col2 CU up to 9.
+  check(2, 0, CudescBlockFence::Result::kFallback, {});
+  check(2, 9, CudescBlockFence::Result::kFallback, {});
+  check(2, 10, CudescBlockFence::Result::kMatch, {4});
+  check(2, 18, CudescBlockFence::Result::kMatch, {4});
+  // The leaving cross block may contain any col2 CU at or above 19, including
+  // a split version of the routed block's last user key.
+  check(2, 19, CudescBlockFence::Result::kFallback, {});
+  check(2, 20, CudescBlockFence::Result::kFallback, {});
+  check(3, 0, CudescBlockFence::Result::kFallback, {});
+  check(3, 100, CudescBlockFence::Result::kFallback, {});
+  check(4, 0, CudescBlockFence::Result::kFallback, {});
+  check(5, 0, CudescBlockFence::Result::kFallback, {});
+  check(5, 10, CudescBlockFence::Result::kMatch, {6});
+  check(5, 19, CudescBlockFence::Result::kMatch, {6});
+  check(5, 20, CudescBlockFence::Result::kNoMatch, {});
+  // The first block may start in an earlier column.
+  check(0, 0, CudescBlockFence::Result::kFallback, {});
+  check(6, 0, CudescBlockFence::Result::kNoMatch, {});
+  // Exceeding the caller's bounded output falls back instead of truncating.
+  check(1, 9, CudescBlockFence::Result::kFallback, {}, 1);
+
+  CudescBlockFenceBuilder bad;
+  bad.Reset();
+  ASSERT_TRUE(bad.AddBlock(key(2, 0), BlockHandle(1, 1)));
+  ASSERT_FALSE(bad.AddBlock(key(1, 0), BlockHandle(2, 1)));
+  ASSERT_EQ(bad.Finish(), nullptr);
+  CudescBlockFenceBuilder short_key;
+  short_key.Reset();
+  ASSERT_FALSE(short_key.AddBlock(Slice("short", 5), BlockHandle(1, 1)));
+  ASSERT_EQ(short_key.Finish(), nullptr);
+}
+
+TEST(CudescBlockFenceTest, DenseCuBucketDirectory) {
+  const auto key = [](uint32_t column, uint32_t cu) {
+    std::string k(24, '\0');
+    const auto put32 = [&](size_t offset, uint32_t value) {
+      for (int shift = 24; shift >= 0; shift -= 8) {
+        k[offset++] = static_cast<char>(value >> shift);
+      }
+    };
+    put32(16, column);
+    put32(20, cu);
+    return k;
+  };
+  CudescBlockFenceBuilder builder;
+  builder.Reset();
+  // 4096 blocks, each spanning [2*i-1, 2*i+1] (the first starts at 0). The CU
+  // range is dense enough to build the two-level bucket directory; even CUs
+  // hit exactly one block while odd CUs are the split-version boundaries.
+  constexpr uint32_t kBlocks = 4096;
+  for (uint32_t i = 0; i < kBlocks; ++i) {
+    ASSERT_TRUE(builder.AddBlock(key(7, 2 * i + 1), BlockHandle(i + 1, 1)));
+  }
+  std::unique_ptr<CudescBlockFence> fence = builder.Finish();
+  ASSERT_NE(fence, nullptr);
+
+  BlockHandle handles[8];
+  uint32_t count = 0;
+  ASSERT_EQ(fence->Lookup(key(7, 0), handles, 8, &count),
+            CudescBlockFence::Result::kMatch);
+  ASSERT_EQ(count, 1U);
+  EXPECT_EQ(handles[0].offset(), 1U);
+
+  ASSERT_EQ(fence->Lookup(key(7, 2), handles, 8, &count),
+            CudescBlockFence::Result::kMatch);
+  ASSERT_EQ(count, 1U);
+  EXPECT_EQ(handles[0].offset(), 2U);
+
+  // Every even CU maps to one exact block across all buckets.
+  for (uint32_t cu = 4; cu < 2 * kBlocks; cu += 2) {
+    ASSERT_EQ(fence->Lookup(key(7, cu), handles, 8, &count),
+              CudescBlockFence::Result::kMatch)
+        << cu;
+    ASSERT_EQ(count, 1U) << cu;
+    EXPECT_EQ(handles[0].offset(), cu / 2 + 1) << cu;
+  }
+
+  // Odd CUs are at block boundaries and may have versions in both neighbors.
+  ASSERT_EQ(fence->Lookup(key(7, 3), handles, 8, &count),
+            CudescBlockFence::Result::kMatch);
+  ASSERT_EQ(count, 2U);
+  EXPECT_EQ(handles[0].offset(), 2U);
+  EXPECT_EQ(handles[1].offset(), 3U);
+
+  // The dense table must not turn out-of-range CUs into matches.
+  ASSERT_EQ(fence->Lookup(key(7, 2 * kBlocks), handles, 8, &count),
+            CudescBlockFence::Result::kNoMatch);
+  ASSERT_EQ(count, 0U);
+  ASSERT_EQ(fence->Lookup(key(7, 100000), handles, 8, &count),
+            CudescBlockFence::Result::kNoMatch);
+  ASSERT_EQ(count, 0U);
+
+  // A second column without routed blocks still falls back as before.
+  CudescBlockFenceBuilder with_other;
+  with_other.Reset();
+  for (uint32_t i = 0; i < kBlocks; ++i) {
+    ASSERT_TRUE(
+        with_other.AddBlock(key(7, 2 * i + 1), BlockHandle(i + 1, 1)));
+  }
+  ASSERT_TRUE(with_other.AddBlock(key(8, 9), BlockHandle(kBlocks + 1, 1)));
+  std::unique_ptr<CudescBlockFence> other = with_other.Finish();
+  ASSERT_NE(other, nullptr);
+  ASSERT_EQ(other->Lookup(key(8, 0), handles, 8, &count),
+            CudescBlockFence::Result::kFallback);
+  ASSERT_EQ(count, 0U);
+  ASSERT_EQ(other->Lookup(key(9, 0), handles, 8, &count),
+            CudescBlockFence::Result::kNoMatch);
+  ASSERT_EQ(count, 0U);
+}
+
+TEST_F(DBBasicTest, IndexCfFileLocationFastPaths) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_index_cf_acceleration = true;
+  options.index_cf_cache_index_and_filter_blocks = true;
+  options.enable_index_cudesc_l0_interval_route = true;
+  options.enable_index_cudesc_level_route = true;
+  options.enable_index_cf_l0_filter_first = true;
+  options.max_open_files = -1;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"index", "control"}, options);
+
+  ColumnFamilyHandle* data_cf = handles_[1];
+  ColumnFamilyHandle* control_cf = handles_[2];
+  NativePointSyncGuard sync_guard;
+  unsigned filter_skips = 0;
+  unsigned point_candidates = 0;
+  SyncPoint::GetInstance()->SetCallBack("L0IntervalRoute::PointCandidates",
+                                        [&](void*) { ++point_candidates; });
+  SyncPoint::GetInstance()->SetCallBack("IndexCfL0FilterFirst::Skip",
+                                        [&](void*) { ++filter_skips; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // Each L0 file covers a 100-key window and consecutive files overlap by 50
+  // keys. A point lookup therefore has about two positive files out of twenty,
+  // while the L0 interval route still has many overlapping candidates.
+  const auto key = [](uint32_t n) {
+    char buffer[32];
+    snprintf(buffer, sizeof(buffer), "%012u", n);
+    return std::string(buffer);
+  };
+  const auto put_file = [&](uint32_t file, const std::string& tag) {
+    const uint32_t begin = file * 100;
+    for (uint32_t j = 0; j < 50; ++j) {
+      const uint32_t n = begin + j * 4;
+      const std::string value = tag + std::to_string(n);
+      ASSERT_OK(db_->Put(WriteOptions(), data_cf, key(n), value));
+      ASSERT_OK(db_->Put(WriteOptions(), control_cf, key(n), value));
+    }
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Flush(2));
+  };
+  for (uint32_t file = 0; file < 10; ++file) put_file(file, "a");
+  const Snapshot* snapshot = db_->GetSnapshot();
+  for (uint32_t file = 10; file < 20; ++file) put_file(file, "b");
+
+  // A point tombstone and a range tombstone exercise the range-deletion guard.
+  ASSERT_OK(db_->Delete(WriteOptions(), data_cf, key(5)));
+  ASSERT_OK(db_->Delete(WriteOptions(), control_cf, key(5)));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Flush(2));
+  const std::string range_low = key(500), range_high = key(600);
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), data_cf, range_low, range_high));
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), control_cf, range_low, range_high));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Flush(2));
+
+  std::string l0_files;
+  ASSERT_TRUE(
+      db_->GetProperty(data_cf, "rocksdb.num-files-at-level0", &l0_files));
+  ASSERT_GT(std::stoul(l0_files), 8U) << l0_files;
+  const auto compare_get = [&](const ReadOptions& ro, const std::string& k) {
+    std::string actual, expected;
+    const Status a = db_->Get(ro, data_cf, k, &actual);
+    const Status e = db_->Get(ro, control_cf, k, &expected);
+    ASSERT_EQ(a.ok(), e.ok()) << k;
+    if (a.ok()) {
+      ASSERT_EQ(actual, expected) << k;
+    }
+  };
+  ReadOptions snapshot_read;
+  snapshot_read.snapshot = snapshot;
+  std::vector<std::string> probes;
+  for (uint32_t n = 0; n < 2100; ++n) probes.push_back(key(n));
+  for (uint32_t n = 3000; n < 3032; ++n) probes.push_back(key(n));
+  for (const auto& probe : probes) {
+    compare_get(ReadOptions(), probe);
+    compare_get(snapshot_read, probe);
+  }
+
+  // MultiGet must preserve per-key results in the presence of overlapping L0
+  // files, tombstones and duplicate keys. The batched single-CF API is the one
+  // that reaches Version::MultiGet; the multi-CF vector API deliberately
+  // executes per-key Gets and is covered above.
+  std::vector<std::string> key_storage;
+  for (uint32_t n = 0; n < 8; ++n) key_storage.push_back(probes[n * 2]);
+  for (uint32_t n = 3000; n < 3008; ++n) key_storage.push_back(key(n));
+  // Deleted key, range-tombstoned key, a key with versions in two L0 files,
+  // and a duplicate key in the same batch.
+  key_storage.push_back(key(5));
+  key_storage.push_back(key(152));
+  key_storage.push_back(key(550));
+  key_storage.push_back(key(152));
+  std::vector<Slice> keys;
+  for (const auto& k : key_storage) keys.emplace_back(k);
+  std::vector<PinnableSlice> data_values(keys.size()),
+      control_values(keys.size());
+  std::vector<Status> data_status(keys.size()), control_status(keys.size());
+  db_->MultiGet(ReadOptions(), data_cf, keys.size(), keys.data(),
+                data_values.data(), data_status.data(), false);
+  db_->MultiGet(ReadOptions(), control_cf, keys.size(), keys.data(),
+                control_values.data(), control_status.data(), false);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    ASSERT_EQ(data_status[i].ok(), control_status[i].ok()) << i;
+    if (data_status[i].ok()) {
+      ASSERT_EQ(data_values[i], control_values[i]) << i;
+    }
+  }
+  for (auto& v : data_values) v.Reset();
+  for (auto& v : control_values) v.Reset();
+  db_->MultiGet(snapshot_read, data_cf, keys.size(), keys.data(),
+                data_values.data(), data_status.data(), false);
+  db_->MultiGet(snapshot_read, control_cf, keys.size(), keys.data(),
+                control_values.data(), control_status.data(), false);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    ASSERT_EQ(data_status[i].ok(), control_status[i].ok()) << i;
+    if (data_status[i].ok()) {
+      ASSERT_EQ(data_values[i], control_values[i]) << i;
+    }
+  }
+
+  // An open-ended scan whose lower bound is at or below every file's largest
+  // key must skip the L0 route traversal/sort and still return the first row.
+  unsigned range_all_files = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "L0IntervalRoute::RangeAllFiles",
+      [&](void*) { ++range_all_files; });
+  {
+    std::string lower_storage = key(0);
+    Slice lower(lower_storage);
+    ReadOptions open_lower;
+    open_lower.iterate_lower_bound = &lower;
+    std::unique_ptr<Iterator> it(db_->NewIterator(open_lower, data_cf));
+    it->Seek(lower);
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ("a0", it->value());
+    ASSERT_OK(it->status());
+  }
+  ASSERT_GT(range_all_files, 0U);
+
+  ASSERT_GT(filter_skips, 0U);
+  ASSERT_GT(point_candidates, 0U);
+  db_->ReleaseSnapshot(snapshot);
+
+  // Manifest reconstruction must produce the same routes and results.
+  ReopenWithColumnFamilies({"default", "index", "control"}, options);
+  data_cf = handles_[1];
+  control_cf = handles_[2];
+  for (const auto& probe : probes) {
+    compare_get(ReadOptions(), probe);
+  }
+}
+
+TEST_F(DBBasicTest, IndexCfScanResidentL0Metadata) {
+  const auto key = [](uint32_t n) {
+    char buffer[32];
+    snprintf(buffer, sizeof(buffer), "%012u", n);
+    return std::string(buffer);
+  };
+  for (bool enabled : {false, true}) {
+    SCOPED_TRACE(enabled ? "enabled" : "disabled");
+    auto options = NativePointOptions();
+    options.env = env_;
+    options.enable_index_cf_acceleration = true;
+    options.index_cf_cache_index_and_filter_blocks = true;
+    options.enable_index_cf_scan_resident_l0_metadata = enabled;
+    options.statistics = CreateDBStatistics();
+    options.max_open_files = -1;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"index", "control"}, options);
+
+    // Four fully overlapping L0 files. The newest file wins each key, and the
+    // control CF receives the identical write/flush sequence.
+    for (uint32_t file = 0; file < 4; ++file) {
+      for (uint32_t j = 0; j < 64; ++j) {
+        const uint32_t n = j * 2 + (file % 2);
+        const std::string k = key(n);
+        const std::string v =
+            "f" + std::to_string(file) + ":" + std::to_string(n);
+        ASSERT_OK(db_->Put(WriteOptions(), handles_[1], k, v));
+        ASSERT_OK(db_->Put(WriteOptions(), handles_[2], k, v));
+      }
+      ASSERT_OK(Flush(1));
+      ASSERT_OK(Flush(2));
+    }
+
+    const auto collect = [&](ColumnFamilyHandle* cf, const ReadOptions& read,
+                             const Slice& lower, size_t limit) {
+      std::vector<std::pair<std::string, std::string>> rows;
+      std::unique_ptr<Iterator> it(db_->NewIterator(read, cf));
+      for (it->Seek(lower); it->Valid() && rows.size() < limit; it->Next()) {
+        rows.emplace_back(it->key().ToString(), it->value().ToString());
+      }
+      EXPECT_OK(it->status());
+      return rows;
+    };
+    const auto compare_scans = [&](const ReadOptions& read, const Slice& lower,
+                                   size_t limit) {
+      const auto actual = collect(handles_[1], read, lower, limit);
+      const auto expected = collect(handles_[2], read, lower, limit);
+      ASSERT_EQ(actual, expected) << lower.ToString();
+    };
+
+    // Open every L0 table reader and populate cached metadata before timing
+    // the metadata ticker deltas.
+    {
+      std::unique_ptr<Iterator> warmup(db_->NewIterator(ReadOptions(),
+                                                        handles_[1]));
+      size_t rows = 0;
+      for (warmup->SeekToFirst(); warmup->Valid(); warmup->Next()) ++rows;
+      ASSERT_OK(warmup->status());
+      ASSERT_GT(rows, 0U);
+    }
+    ReadOptions unbounded;
+    unbounded.total_order_seek = true;
+    ReadOptions bounded = unbounded;
+    std::string upper_storage = key(96);
+    Slice upper(upper_storage);
+    bounded.iterate_upper_bound = &upper;
+    for (uint32_t n = 0; n < 120; n += 7) {
+      std::string lower_storage = key(n);
+      Slice lower(lower_storage);
+      unbounded.iterate_lower_bound = &lower;
+      bounded.iterate_lower_bound = &lower;
+      compare_scans(unbounded, lower, 16);
+      compare_scans(bounded, lower, 16);
+    }
+
+    Statistics* stats = options.statistics.get();
+    const uint64_t index_before = stats->getTickerCount(BLOCK_CACHE_INDEX_HIT) +
+                                  stats->getTickerCount(BLOCK_CACHE_INDEX_MISS);
+    for (uint32_t n = 0; n < 120; n += 7) {
+      std::string lower_storage = key(n);
+      Slice lower(lower_storage);
+      unbounded.iterate_lower_bound = &lower;
+      const auto rows = collect(handles_[1], unbounded, lower, 16);
+      ASSERT_FALSE(rows.empty());
+    }
+    const uint64_t index_after = stats->getTickerCount(BLOCK_CACHE_INDEX_HIT) +
+                                 stats->getTickerCount(BLOCK_CACHE_INDEX_MISS);
+    if (enabled) {
+      // Pinned L0 INDEX blocks are borrowed from the reader, so short scans do
+      // not execute a block-cache lookup per overlapping file.
+      ASSERT_EQ(index_before, index_after);
+    } else {
+      // Every overlapping file still performs the ordinary cache lookup.
+      ASSERT_GT(index_after, index_before);
+    }
+  }
+}
+
+TEST_F(DBBasicTest, IndexCfLatestValueCacheConcurrentReads) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_index_cf_latest_value_cache = true;
+  options.index_cf_latest_value_cache_bytes = 1U << 20;
+  options.enable_index_cf_latest_value_cache_multiget = true;
+  options.max_open_files = -1;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"index"}, options);
+  ColumnFamilyHandle* cf = handles_[1];
+
+  constexpr uint32_t kKeys = 256;
+  const auto key = [](uint32_t i) { return "concurrent-" + std::to_string(i); };
+  const auto value = [](uint32_t i) {
+    return std::string("value-") + std::to_string(i);
+  };
+  for (uint32_t i = 0; i < kKeys; ++i) {
+    ASSERT_OK(db_->Put(WriteOptions(), cf, key(i), value(i)));
+  }
+  ASSERT_OK(Flush(1));
+
+  std::atomic<uint64_t> errors{0};
+  std::vector<std::thread> threads;
+  for (uint32_t t = 0; t < 4; ++t) {
+    threads.emplace_back([&, t] {
+      ReadOptions ro;
+      std::array<std::string, 9> storage;
+      std::array<Slice, 9> keys;
+      std::array<PinnableSlice, 9> values;
+      std::array<Status, 9> statuses;
+      for (uint32_t iter = 0; iter < 600; ++iter) {
+        const uint32_t i = (t * 97 + iter * 13) % kKeys;
+        std::string got;
+        const Status s = db_->Get(ro, cf, key(i), &got);
+        if (!s.ok() || got != value(i)) {
+          ++errors;
+        }
+
+        for (uint32_t k = 0; k < 8; ++k) {
+          const uint32_t idx = (i + k * 31) % kKeys;
+          storage[k] = key(idx);
+          keys[k] = storage[k];
+          values[k].Reset();
+          statuses[k] = Status::OK();
+        }
+        storage[8] = "concurrent-missing-" + std::to_string(iter);
+        keys[8] = storage[8];
+        values[8].Reset();
+        statuses[8] = Status::OK();
+        db_->MultiGet(ro, cf, keys.size(), keys.data(), values.data(),
+                      statuses.data(), false);
+        for (uint32_t k = 0; k < 8; ++k) {
+          const uint32_t idx = (i + k * 31) % kKeys;
+          if (!statuses[k].ok() || values[k] != Slice(value(idx))) {
+            ++errors;
+          }
+        }
+        if (!statuses[8].IsNotFound()) {
+          ++errors;
+        }
+      }
+    });
+  }
+
+  // Concurrent flushes change the Version and invalidate cached entries while
+  // readers keep hitting the same stable keys. The reader's expected values
+  // never change, so any stale-version value or lost update is an error.
+  for (uint32_t round = 0; round < 8; ++round) {
+    const std::string writer_key = "concurrent-writer-" + std::to_string(round);
+    if (!db_->Put(WriteOptions(), cf, writer_key, "writer").ok() ||
+        !Flush(1).ok()) {
+      ++errors;
+      break;
+    }
+  }
+
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  ASSERT_EQ(errors.load(), 0U);
+  std::string value_found;
+  ASSERT_OK(db_->Get(ReadOptions(), cf, key(7), &value_found));
+  ASSERT_EQ(value_found, value(7));
+}
+
+TEST_F(DBBasicTest, IndexCfLatestValueCacheSlotRecycling) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_index_cf_latest_value_cache = true;
+  options.index_cf_latest_value_cache_bytes = 32U << 10;
+  options.max_open_files = -1;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"index"}, options);
+  ColumnFamilyHandle* cf = handles_[1];
+  NativePointSyncGuard sync_guard;
+
+  constexpr uint32_t kKeys = 400;
+  const auto key = [](uint32_t i) { return "slot-" + std::to_string(i); };
+  const auto value = [](uint32_t i, uint32_t generation) {
+    return std::string(48, static_cast<char>('a' + ((i + generation) % 26)));
+  };
+  for (uint32_t i = 0; i < kKeys; ++i) {
+    ASSERT_OK(db_->Put(WriteOptions(), cf, key(i), value(i, 1)));
+  }
+  ASSERT_OK(Flush(1));
+
+  std::atomic<uint64_t> hits{0};
+  std::atomic<uint64_t> errors{0};
+  SyncPoint::GetInstance()->SetCallBack("IndexCfLatestValueCache::Hit",
+                                        [&](void*) { ++hits; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const auto read_all = [&](uint32_t generation_for_first_100) {
+    std::vector<std::thread> threads;
+    for (uint32_t t = 0; t < 4; ++t) {
+      threads.emplace_back([&, t] {
+        ReadOptions ro;
+        for (uint32_t iter = 0; iter < 2000; ++iter) {
+          const uint32_t i = (t * 131 + iter * 17) % kKeys;
+          const uint32_t generation =
+              i < 100 ? generation_for_first_100 : 1;
+          std::string got;
+          const Status s = db_->Get(ro, cf, key(i), &got);
+          if (!s.ok() || got != value(i, generation)) {
+            ++errors;
+          }
+        }
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+  };
+
+  // The 32 KiB budget leaves ~128 value slots for 400 keys, so this exercises
+  // CLOCK eviction, slot pointer recycling and ghost-admission churn while
+  // readers race on the same working set.
+  read_all(1);
+  ASSERT_EQ(errors.load(), 0U);
+  ASSERT_GT(hits.load(), 0U);
+
+  // Reuse the same keys and slots under a new Version. A stale cached value
+  // would be caught by the value check; a stale pointer would be caught by
+  // ASAN.
+  for (uint32_t i = 0; i < 100; ++i) {
+    ASSERT_OK(db_->Put(WriteOptions(), cf, key(i), value(i, 2)));
+  }
+  ASSERT_OK(Flush(1));
+  read_all(2);
+  ASSERT_EQ(errors.load(), 0U);
+}
+
+TEST_F(DBBasicTest, CudescLatestValueCacheVisibility) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_cudesc_cf_latest_value_cache = true;
+  options.cudesc_cf_latest_value_cache_bytes = 64U << 10;
+  options.max_open_files = -1;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"cudesc"}, options);
+  ColumnFamilyHandle* cf = handles_[1];
+  NativePointSyncGuard sync_guard;
+
+  unsigned found_hits = 0, notfound_hits = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "IndexCfLatestValueCache::Hit", [&](void* arg) {
+        if (*static_cast<bool*>(arg)) {
+          ++found_hits;
+        } else {
+          ++notfound_hits;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const std::string k1 = CudescWireTestKey(1, 10);
+  const std::string k2 = CudescWireTestKey(1, 11);
+  const std::string k3 = CudescWireTestKey(2, 10);
+  const std::string missing = CudescWireTestKey(3, 10);
+  ASSERT_OK(db_->Put(WriteOptions(), cf, k1, "v1"));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, k2, "v2"));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, k3, "v3"));
+  ASSERT_OK(Flush(1));
+
+  const auto get = [&](const std::string& key, std::string* value,
+                       const ReadOptions& ro = ReadOptions()) {
+    return db_->Get(ro, cf, key, value);
+  };
+
+  std::string value;
+  for (int i = 0; i < 64 && found_hits < 3; ++i) {
+    ASSERT_OK(get(k1, &value));
+    ASSERT_EQ(value, "v1");
+    ASSERT_OK(get(k2, &value));
+    ASSERT_EQ(value, "v2");
+    ASSERT_OK(get(k3, &value));
+    ASSERT_EQ(value, "v3");
+  }
+  ASSERT_GE(found_hits, 3U);
+  ASSERT_TRUE(get(missing, &value).IsNotFound());
+
+  // The cudesc cache is also used by MultiGet when the cudesc latest-value
+  // cache is enabled.
+  {
+    std::array<std::string, 4> storage{k1, k2, k3, missing};
+    std::array<Slice, 4> keys;
+    std::array<PinnableSlice, 4> values;
+    std::array<Status, 4> statuses;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      keys[i] = storage[i];
+    }
+    db_->MultiGet(ReadOptions(), cf, keys.size(), keys.data(), values.data(),
+                  statuses.data());
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_OK(statuses[2]);
+    ASSERT_TRUE(statuses[3].IsNotFound());
+    ASSERT_EQ(values[0], "v1");
+    ASSERT_EQ(values[1], "v2");
+    ASSERT_EQ(values[2], "v3");
+  }
+
+  // A memtable overwrite is checked before the cache.
+  ASSERT_OK(db_->Put(WriteOptions(), cf, k1, "v1b"));
+  ASSERT_OK(get(k1, &value));
+  ASSERT_EQ(value, "v1b");
+
+  // A snapshot read must bypass the cache and observe the old Version.
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->Put(WriteOptions(), cf, k1, "v1c"));
+  ASSERT_OK(Flush(1));
+  ReadOptions snapshot_read;
+  snapshot_read.snapshot = snapshot;
+  ASSERT_OK(get(k1, &value, snapshot_read));
+  ASSERT_EQ(value, "v1b");
+  ASSERT_OK(get(k1, &value));
+  ASSERT_EQ(value, "v1c");
+  db_->ReleaseSnapshot(snapshot);
+
+  // A point tombstone is cached as NotFound for this Version.
+  ASSERT_OK(db_->Delete(WriteOptions(), cf, k2));
+  ASSERT_OK(Flush(1));
+  for (int i = 0; i < 32; ++i) {
+    ASSERT_TRUE(get(k2, &value).IsNotFound());
+  }
+  const unsigned before_negative_hit = notfound_hits;
+  for (int i = 0; i < 64 && notfound_hits == before_negative_hit; ++i) {
+    ASSERT_TRUE(get(k2, &value).IsNotFound());
+  }
+  ASSERT_GT(notfound_hits, before_negative_hit);
+
+  // The cache remains bounded under many distinct keys and does not retain a
+  // stale value after another Version.
+  for (uint32_t i = 0; i < 1000; ++i) {
+    ASSERT_OK(db_->Put(WriteOptions(), cf, CudescWireTestKey(4, i),
+                       std::string(96, 'x')));
+  }
+  ASSERT_OK(Flush(1));
+  for (uint32_t i = 0; i < 1000; ++i) {
+    ASSERT_OK(get(CudescWireTestKey(4, i), &value));
+    ASSERT_EQ(value, std::string(96, 'x'));
+  }
+}
+
+TEST_F(DBBasicTest, IndexCfLatestValueCacheMultiGetVisibility) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_index_cf_latest_value_cache = true;
+  options.index_cf_latest_value_cache_bytes = 64U << 10;
+  options.enable_index_cf_latest_value_cache_multiget = true;
+  options.max_open_files = -1;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"index"}, options);
+  ColumnFamilyHandle* cf = handles_[1];
+  NativePointSyncGuard sync_guard;
+
+  unsigned found_hits = 0, notfound_hits = 0, found_inserts = 0,
+           notfound_inserts = 0;
+  SyncPoint::GetInstance()->SetCallBack("IndexCfLatestValueCache::MultiGetHit",
+                                        [&](void* arg) {
+                                          if (*static_cast<bool*>(arg)) {
+                                            ++found_hits;
+                                          } else {
+                                            ++notfound_hits;
+                                          }
+                                        });
+  SyncPoint::GetInstance()->SetCallBack(
+      "IndexCfLatestValueCache::MultiGetInsertFound",
+      [&](void*) { ++found_inserts; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "IndexCfLatestValueCache::MultiGetInsertNotFound",
+      [&](void*) { ++notfound_inserts; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const auto multiget = [&](const std::vector<std::string>& keys,
+                            std::vector<PinnableSlice>* values,
+                            std::vector<Status>* statuses,
+                            const ReadOptions& ro = ReadOptions()) {
+    std::vector<Slice> slices;
+    slices.reserve(keys.size());
+    for (const auto& key : keys) {
+      slices.emplace_back(key);
+    }
+    values->clear();
+    values->resize(keys.size());
+    statuses->assign(keys.size(), Status::OK());
+    db_->MultiGet(ro, cf, keys.size(), slices.data(), values->data(),
+                  statuses->data(), false);
+  };
+
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "a", "va"));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "b", "vb"));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "c", "vc"));
+  ASSERT_OK(Flush(1));
+
+  const std::vector<std::string> base_keys = {"a", "b", "c", "missing"};
+  std::vector<PinnableSlice> values;
+  std::vector<Status> statuses;
+  multiget(base_keys, &values, &statuses);
+  ASSERT_EQ(statuses.size(), base_keys.size());
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_OK(statuses[2]);
+  ASSERT_TRUE(statuses[3].IsNotFound());
+  ASSERT_EQ(values[0], "va");
+  ASSERT_EQ(values[1], "vb");
+  ASSERT_EQ(values[2], "vc");
+  // First observation only records admission; it does not copy values.
+  ASSERT_EQ(found_inserts, 0U);
+  ASSERT_EQ(notfound_inserts, 0U);
+
+  // Later batches admit the keys and populate the cache. Admission sampling
+  // means a key may need a few observations, so loop until all four are in.
+  for (int i = 0; i < 64 && (found_inserts < 3 || notfound_inserts < 1); ++i) {
+    multiget(base_keys, &values, &statuses);
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_OK(statuses[2]);
+    ASSERT_TRUE(statuses[3].IsNotFound());
+    ASSERT_EQ(values[0], "va");
+    ASSERT_EQ(values[1], "vb");
+    ASSERT_EQ(values[2], "vc");
+  }
+  ASSERT_GE(found_inserts, 3U);
+  ASSERT_GE(notfound_inserts, 1U);
+
+  // Subsequent batches are answered from the cache, including the negative
+  // entry for the absent key.
+  const unsigned before_found_hits = found_hits;
+  const unsigned before_notfound_hits = notfound_hits;
+  for (int i = 0; i < 64 && (found_hits - before_found_hits < 3 ||
+                             notfound_hits - before_notfound_hits < 1);
+       ++i) {
+    multiget(base_keys, &values, &statuses);
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_OK(statuses[2]);
+    ASSERT_TRUE(statuses[3].IsNotFound());
+    ASSERT_EQ(values[0], "va");
+    ASSERT_EQ(values[1], "vb");
+    ASSERT_EQ(values[2], "vc");
+  }
+  ASSERT_GE(found_hits - before_found_hits, 3U);
+  ASSERT_GE(notfound_hits - before_notfound_hits, 1U);
+
+  // A memtable overwrite is checked before the cache and is never stale.
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "a", "va2"));
+  multiget({"a"}, &values, &statuses);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(values[0], "va2");
+  ASSERT_OK(Flush(1));
+  multiget({"a"}, &values, &statuses);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(values[0], "va2");
+  multiget({"a"}, &values, &statuses);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(values[0], "va2");
+
+  // Snapshot batches bypass the cache and still observe the old Version.
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "a", "va3"));
+  ASSERT_OK(Flush(1));
+  ReadOptions snapshot_read;
+  snapshot_read.snapshot = snapshot;
+  const unsigned before_snapshot_found_hits = found_hits;
+  multiget({"a"}, &values, &statuses, snapshot_read);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(values[0], "va2");
+  ASSERT_EQ(found_hits, before_snapshot_found_hits);
+  multiget({"a"}, &values, &statuses);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(values[0], "va3");
+  multiget({"a"}, &values, &statuses);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(values[0], "va3");
+  db_->ReleaseSnapshot(snapshot);
+
+  // Duplicate keys in one batch return the same value.
+  multiget({"a", "a", "c"}, &values, &statuses);
+  for (size_t i = 0; i < statuses.size(); ++i) {
+    ASSERT_OK(statuses[i]) << i;
+  }
+  ASSERT_EQ(values[0], "va3");
+  ASSERT_EQ(values[1], "va3");
+  ASSERT_EQ(values[2], "vc");
+
+  // Point tombstones are cached as NotFound for this Version.
+  ASSERT_OK(db_->Delete(WriteOptions(), cf, "b"));
+  ASSERT_OK(Flush(1));
+  for (int i = 0; i < 32; ++i) {
+    multiget({"b"}, &values, &statuses);
+    ASSERT_TRUE(statuses[0].IsNotFound());
+  }
+  const unsigned before_delete_notfound_hits = notfound_hits;
+  for (int i = 0; i < 64 && notfound_hits == before_delete_notfound_hits; ++i) {
+    multiget({"b"}, &values, &statuses);
+    ASSERT_TRUE(statuses[0].IsNotFound());
+  }
+  ASSERT_GT(notfound_hits, before_delete_notfound_hits);
+
+  // Range tombstones are cached as NotFound too, and a later flush changes
+  // the Version so a key above the tombstone becomes visible.
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "r1", "r1v"));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "r2", "r2v"));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), cf, "r1", "r3"));
+  ASSERT_OK(Flush(1));
+  for (int i = 0; i < 32; ++i) {
+    multiget({"r1", "r2"}, &values, &statuses);
+    ASSERT_TRUE(statuses[0].IsNotFound());
+    ASSERT_TRUE(statuses[1].IsNotFound());
+  }
+  const unsigned before_range_notfound_hits = notfound_hits;
+  for (int i = 0; i < 64 && notfound_hits == before_range_notfound_hits; ++i) {
+    multiget({"r1", "r2"}, &values, &statuses);
+    ASSERT_TRUE(statuses[0].IsNotFound());
+    ASSERT_TRUE(statuses[1].IsNotFound());
+  }
+  ASSERT_GT(notfound_hits, before_range_notfound_hits);
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "r1", "r1v2"));
+  ASSERT_OK(Flush(1));
+  multiget({"r1"}, &values, &statuses);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(values[0], "r1v2");
+
+  // Mixed cached/cold batch: the fully-cached fast path probes the cached
+  // prefix, sees a cold key, discards its partial values and lets the native
+  // path answer the whole batch. The cached key must still hit.
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "mixed-cached", "mc"));
+  ASSERT_OK(Flush(1));
+  const unsigned before_mixed_warm = found_hits;
+  for (int i = 0; i < 64 && found_hits == before_mixed_warm; ++i) {
+    multiget({"mixed-cached"}, &values, &statuses);
+    ASSERT_OK(statuses[0]);
+    ASSERT_EQ(values[0], "mc");
+  }
+  ASSERT_GT(found_hits, before_mixed_warm);
+  const unsigned before_mixed_batch = found_hits;
+  multiget({"mixed-cached", "mixed-cold"}, &values, &statuses);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(values[0], "mc");
+  ASSERT_TRUE(statuses[1].IsNotFound());
+  ASSERT_GT(found_hits, before_mixed_batch);
+}
+
+TEST_F(DBBasicTest, IndexCfLatestValueCacheVisibility) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  options.enable_index_cf_latest_value_cache = true;
+  options.index_cf_latest_value_cache_bytes = 64U << 10;
+  options.max_open_files = -1;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"index"}, options);
+  ColumnFamilyHandle* cf = handles_[1];
+  NativePointSyncGuard sync_guard;
+
+  unsigned hits = 0, found_inserts = 0, notfound_inserts = 0;
+  bool last_hit_found = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "IndexCfLatestValueCache::Hit", [&](void* arg) {
+        ++hits;
+        last_hit_found = *static_cast<bool*>(arg);
+      });
+  SyncPoint::GetInstance()->SetCallBack("IndexCfLatestValueCache::InsertFound",
+                                        [&](void*) { ++found_inserts; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "IndexCfLatestValueCache::InsertNotFound",
+      [&](void*) { ++notfound_inserts; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const auto get = [&](const std::string& key, std::string* value,
+                       const ReadOptions& ro = ReadOptions()) {
+    return db_->Get(ro, cf, key, value);
+  };
+
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "k", "v1"));
+  ASSERT_OK(Flush(1));
+  std::string value;
+  ASSERT_OK(get("k", &value));
+  ASSERT_EQ(value, "v1");
+  // First observation only records admission; it does not copy the value.
+  ASSERT_EQ(found_inserts, 0U);
+  for (int i = 0; i < 32 && found_inserts == 0; ++i) {
+    ASSERT_OK(get("k", &value));
+    ASSERT_EQ(value, "v1");
+  }
+  ASSERT_GT(found_inserts, 0U);
+  const unsigned before_hit = hits;
+  for (int i = 0; i < 32 && hits == before_hit; ++i) {
+    ASSERT_OK(get("k", &value));
+    ASSERT_EQ(value, "v1");
+  }
+  ASSERT_GT(hits, before_hit);
+  ASSERT_TRUE(last_hit_found);
+
+  // A memtable overwrite is checked before the cache and is never stale.
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "k", "v2"));
+  ASSERT_OK(get("k", &value));
+  ASSERT_EQ(value, "v2");
+  // Flushing installs a new Version; the old cache entry is unreachable.
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(get("k", &value));
+  ASSERT_EQ(value, "v2");
+
+  // Snapshot reads bypass the cache and still observe the old version.
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "k", "v3"));
+  ASSERT_OK(Flush(1));
+  ReadOptions snapshot_read;
+  snapshot_read.snapshot = snapshot;
+  ASSERT_OK(get("k", &value, snapshot_read));
+  ASSERT_EQ(value, "v2");
+  ASSERT_OK(get("k", &value));
+  ASSERT_EQ(value, "v3");
+  ASSERT_OK(get("k", &value));
+  ASSERT_EQ(value, "v3");
+  ASSERT_OK(get("k", &value));
+  ASSERT_EQ(value, "v3");
+  db_->ReleaseSnapshot(snapshot);
+
+  // Tombstones are cached as NotFound for the same Version.
+  ASSERT_OK(db_->Delete(WriteOptions(), cf, "k"));
+  ASSERT_OK(Flush(1));
+  for (int i = 0; i < 32; ++i) {
+    ASSERT_TRUE(get("k", &value).IsNotFound());
+  }
+  ASSERT_GT(notfound_inserts, 0U);
+  const unsigned before_negative_hit = hits;
+  for (int i = 0; i < 32 && hits == before_negative_hit; ++i) {
+    ASSERT_TRUE(get("k", &value).IsNotFound());
+  }
+  ASSERT_GT(hits, before_negative_hit);
+  ASSERT_FALSE(last_hit_found);
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "k", "v4"));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(get("k", &value));
+  ASSERT_EQ(value, "v4");
+
+  // A range tombstone is also cached as NotFound; a later value above the
+  // tombstone becomes visible only after the Version changes.
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "r1", "a"));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "r2", "b"));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), cf, "r1", "r3"));
+  ASSERT_OK(Flush(1));
+  for (int i = 0; i < 32; ++i) {
+    ASSERT_TRUE(get("r1", &value).IsNotFound());
+  }
+  ASSERT_FALSE(get("r2", &value).ok());
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "r1", "c"));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(get("r1", &value));
+  ASSERT_EQ(value, "c");
+
+  // The cache remains bounded under many distinct keys.
+  for (uint32_t i = 0; i < 2000; ++i) {
+    const std::string key = "bounded-" + std::to_string(i);
+    const std::string payload(96, 'x');
+    ASSERT_OK(db_->Put(WriteOptions(), cf, key, payload));
+  }
+  ASSERT_OK(Flush(1));
+  for (uint32_t i = 0; i < 2000; ++i) {
+    const std::string key = "bounded-" + std::to_string(i);
+    ASSERT_OK(get(key, &value));
+    ASSERT_EQ(value, std::string(96, 'x'));
+  }
 }
 
 // Param 0: If true, set read_options.deadline

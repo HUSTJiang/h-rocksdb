@@ -17,18 +17,19 @@
 
 #include "db/blob/blob_file_addition.h"
 #include "db/blob/blob_file_garbage.h"
+#include "db/cudesc_fence.h"
 #include "db/dbformat.h"
 #include "db/wal_edit.h"
 #include "memory/arena.h"
 #include "port/malloc.h"
 #include "rocksdb/advanced_cache.h"
 #include "rocksdb/advanced_options.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/metadata.h"
 #include "table/table_reader.h"
 #include "table/unique_id_impl.h"
 #include "util/autovector.h"
-#include "rocksdb/metadata.h"
 #include "utilities/transactions/gaussdb/gaussdb_db_rel_meta.h"
-#include "rocksdb/file_system.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -102,6 +103,9 @@ enum NewFileCustomTag : uint32_t {
   kUniqueId = 12,
   kEpochNumber = 13,
   kCompensatedRangeDeletionSize = 14,
+  // Exact per-column CU fences for cudesc SSTs. Persisting them lets a
+  // Version build its CU file route after restart without opening every SST.
+  kCudescColumnFences = 62,
   // Reserved for RocksDB upgrade compatibility. This value (63) is the maximum
   // value below kCustomTagNonSafeIgnoreMask, chosen to avoid conflicts with
   // future RocksDB upstream tags.
@@ -314,6 +318,12 @@ struct FileMetaData {
   // collected).
   std::vector<DBRelMetaEntry> db_rel_metas;
 
+  // Exact cudesc (relation, column) -> [min_cu, max_cu] fences. Empty means
+  // unknown, which keeps the file on the original candidate path. The list is
+  // emitted only for files with no range deletions and only fixed 24-byte
+  // keys; writers bound its size with kMaxCudescColumnFences.
+  std::vector<CudescColumnCuFence> cudesc_column_fences;
+
   FileMetaData() = default;
 
   // Missing field in legacy manifests means the original/OBS backend.
@@ -437,6 +447,7 @@ struct FileMetaData {
 #endif  // ROCKSDB_MALLOC_USABLE_SIZE
     usage += smallest.size() + largest.size() + file_checksum.size() +
              file_checksum_func_name.size();
+    usage += cudesc_column_fences.capacity() * sizeof(CudescColumnCuFence);
     return usage;
   }
 };

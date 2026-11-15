@@ -11,7 +11,8 @@
 #include "table/block_based/block_cache.h"
 
 namespace ROCKSDB_NAMESPACE {
-bool BinarySearchIndexReader::GetPointBlock(const Slice& key, IndexValue* value,
+bool BinarySearchIndexReader::GetPointBlock(const ReadOptions& /*read_options*/,
+                                            const Slice& key, IndexValue* value,
                                             uint32_t* ordinal) {
   auto* block = static_cast<Block_kIndex*>(ResidentIndexBlock());
   const auto* rep = table()->get_rep();
@@ -97,9 +98,8 @@ InternalIteratorBase<IndexValue>* BinarySearchIndexReader::NewIterator(
       directory = parsed_index->comparator_point_index();
     }
     it->SetComparatorPointIndex(directory);
-  } else if (get_context == nullptr &&
+  } else if (get_context == nullptr && read_options.snapshot == nullptr &&
              rep->table_options.enable_point_block_index &&
-             read_options.snapshot == nullptr &&
              read_options.iterate_lower_bound != nullptr &&
              read_options.iterate_upper_bound != nullptr &&
              lookup_context != nullptr &&

@@ -909,6 +909,14 @@ Status BuildTable(
       assert(meta->fd.GetFileSize() > 0);
       tp = builder
                ->GetTableProperties();  // refresh now that builder is finished
+      if (tp.num_range_deletions == 0) {
+        const auto fence_it =
+            tp.user_collected_properties.find("cudesc.column_cu_fences");
+        if (fence_it != tp.user_collected_properties.end()) {
+          DecodeCudescColumnCuFences(fence_it->second,
+                                     &meta->cudesc_column_fences);
+        }
+      }
       if (memtable_payload_bytes != nullptr &&
           memtable_garbage_bytes != nullptr) {
         const CompactionIterationStats& ci_stats = c_iter.iter_stats();

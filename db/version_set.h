@@ -19,6 +19,7 @@
 // synchronization on all accesses.
 
 #pragma once
+#include <array>
 #include <atomic>
 #include <deque>
 #include <limits>
@@ -56,13 +57,13 @@
 #include "port/port.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_checksum.h"
+#include "rocksdb/gaussdb/xlog.h"
 #include "table/get_context.h"
 #include "table/multiget_context.h"
 #include "trace_replay/block_cache_tracer.h"
 #include "util/autovector.h"
 #include "util/coro_utils.h"
 #include "util/hash_containers.h"
-#include "rocksdb/gaussdb/xlog.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -121,6 +122,137 @@ extern void DoGenerateLevelFilesBrief(LevelFilesBrief* file_level,
 enum EpochNumberRequirement {
   kMightMissing,
   kMustPresent,
+};
+
+// Immutable interval index over the Version's L0 files. Files are ordered by
+// smallest user key; the augmented max-largest tree lets a point stabbing or a
+// range overlap query skip files whose complete bounds cannot intersect.
+// Output positions are original L0 positions, so callers keep the existing
+// newest-first order and read semantics.
+struct L0IntervalRoute {
+  size_t num_files = 0;
+  const FdWithKeyRange* source_files = nullptr;
+  uint32_t* order = nullptr;
+  // Power-of-two segment tree over `order` positions. Node i stores the
+  // order position with the largest largest_key in its range.
+  uint32_t* max_tree = nullptr;
+  size_t tree_leaf_count = 0;
+  // Smallest file largest_key. When the scan lower bound is at or below it,
+  // every file intersects [lower, infinity), so the range route would return
+  // all files and can skip its traversal and sort.
+  const Slice* min_largest = nullptr;
+  // Largest file smallest_key. When the point key is at or above it and at or
+  // below min_largest, every file contains the key, so the point route would
+  // return all files and can skip its traversal and sort.
+  const Slice* max_smallest = nullptr;
+  bool built = false;
+
+  bool Usable() const {
+    return built && num_files >= 2 && max_tree != nullptr &&
+           tree_leaf_count >= num_files;
+  }
+};
+
+// Immutable radix route over one sorted L1+ level. File bounds are complete
+// user-key ranges. A short varying byte window whose own code order is proven
+// monotone across the level's fences maps a query to a small file interval
+// before the exact comparator lower_bound. The comparator result is always
+// verified before it is consumed; any mismatch falls back to the full binary
+// search.
+struct LevelKeyRoute {
+  static constexpr uint32_t kBucketBits = 12;
+  static constexpr uint32_t kNumBuckets = 1u << kBucketBits;
+  size_t num_files = 0;
+  const FdWithKeyRange* files = nullptr;
+  // kNumBuckets + 1 entries: first file whose window code is >= bucket.
+  const uint32_t* bucket_bounds = nullptr;
+  uint32_t window_offset = 0;
+  bool reverse_code = false;
+  bool built = false;
+
+  bool Usable() const {
+    return built && num_files >= 8 && bucket_bounds != nullptr;
+  }
+};
+
+// One exact cudesc (relation, column) -> CU interval entry. Entries are sorted
+// by the 20-byte column prefix and then by min_cu; file indexes are positions
+// in the level's FdWithKeyRange array. Files whose fences are unknown are kept
+// separately and always remain candidates, so a mixed Version still returns
+// every possible file.
+struct CudescCuRouteEntry {
+  std::array<char, 20> column{};
+  uint32_t min_cu = 0;
+  uint32_t max_cu = 0;
+  uint32_t file_index = 0;
+};
+
+struct CudescCuLevelRoute {
+  std::vector<CudescCuRouteEntry> entries;
+  // Parallel packed copies of entries[i].min_cu and entries[i].max_cu. The
+  // point/range bounds binary-search these 4-byte arrays, so each step touches
+  // one cache line instead of a 32-byte route entry.
+  std::vector<uint32_t> min_cus;
+  std::vector<uint32_t> max_cus;
+  // One entry per unique 20-byte column, in column order. Point/range queries
+  // locate the column here (a few comparisons) instead of binary-searching the
+  // whole entry array, then operate only inside [first_entry, count).
+  struct ColumnRange {
+    std::array<char, 20> column{};
+    uint32_t column_id = 0;
+    uint32_t first_entry = 0;
+    uint32_t entry_count = 0;
+    // True when every entry's max_cu is strictly below the next entry's
+    // min_cu. Then a point lookup is one upper_bound on min_cu and a range
+    // lookup is one lower_bound on max_cu, with no tree traversal.
+    bool disjoint = false;
+  };
+  std::vector<ColumnRange> columns;
+  // When every column in this level shares the first 16 bytes (the relation
+  // prefix), a query verifies that prefix once and binary-searches the 4-byte
+  // column field as an integer instead of doing 20-byte memcmp per step.
+  bool single_relation = false;
+  std::array<char, 16> relation{};
+  std::vector<uint32_t> unknown_files;
+  // Power-of-two max tree over entries. A query restricts the range to one
+  // column and to entries whose min_cu <= query_cu (or < scan upper), then
+  // prunes every subtree whose largest max_cu is too small. This makes a
+  // point/range lookup O(log files + candidates) instead of walking the
+  // column or exploring entries that start after the query.
+  std::vector<uint32_t> max_tree;
+  uint32_t tree_leaf_count = 0;
+  const FdWithKeyRange* files = nullptr;
+  size_t num_files = 0;
+};
+
+// Immutable CU file-selection route for one Version. The route only proposes
+// files; the existing per-file CU fence, Bloom, INDEX and data-block paths
+// remain responsible for finding the key and for visibility. Any missing,
+// malformed or out-of-shape metadata is treated as an unknown file, never as
+// proof of absence.
+struct CudescCuFileRoute {
+  static constexpr size_t kMaxEntries = 1u << 20;
+  std::vector<CudescCuLevelRoute> levels;
+  bool built = false;
+  bool disabled = false;
+
+  bool Usable() const { return built && !disabled; }
+
+  // Appends every L0 file whose exact column/CU fence may contain the key, in
+  // original (newest-first) L0 order. Returns false when the route cannot be
+  // used for this key shape.
+  bool PointFiles(int level, const Slice& user_key,
+                  autovector<uint32_t, 8>* files) const;
+
+  // Appends every L0 file whose exact column/CU fence intersects the
+  // single-column scan [lower_key, upper_key). `lower_cu`/`upper_cu` are the
+  // decoded CU bounds; the lower key may be a 20-byte column prefix (CU 0).
+  // Unknown files are kept only when their complete key bounds intersect the
+  // scan, so range tombstones (which live in files without fences) remain
+  // visible. Returns false when the route cannot be used.
+  bool RangeFiles(int level, const Slice& lower_key, const Slice& upper_key,
+                  uint32_t lower_cu, uint32_t upper_cu,
+                  autovector<uint32_t, 8>* files) const;
 };
 
 // Information of the storage associated with each Version, including number of
@@ -182,7 +314,10 @@ class VersionStorageInfo {
 
   void PrepareForVersionAppend(const ImmutableOptions& immutable_options,
                                const MutableCFOptions& mutable_cf_options,
-                               bool prepare_index_l0_run = false);
+                               bool prepare_index_l0_run = false,
+                               bool prepare_l0_interval_route = false,
+                               bool prepare_level_key_routes = false,
+                               bool prepare_cudesc_cu_file_route = false);
 
   // REQUIRES: PrepareForVersionAppend has been called
   void SetFinalized();
@@ -452,6 +587,23 @@ class VersionStorageInfo {
     return index_l0_run_;
   }
 
+  // L0 interval route for accelerated index/cudesc candidate-file selection.
+  const L0IntervalRoute& L0Route() const { return l0_interval_route_; }
+
+  // Radix route for one sorted level. Levels without a usable route return an
+  // empty object and keep the original FileIndexer/binary-search path.
+  const LevelKeyRoute& LevelRoute(int level) const {
+    if (level < 0 || static_cast<size_t>(level) >= level_key_routes_.size()) {
+      static const LevelKeyRoute empty;
+      return empty;
+    }
+    return level_key_routes_[level];
+  }
+
+  const CudescCuFileRoute& CudescCuRoute() const {
+    return cudesc_cu_file_route_;
+  }
+
   // REQUIRES: PrepareForVersionAppend has been called
   const std::vector<int>& FilesByCompactionPri(int level) const {
     assert(finalized_);
@@ -624,6 +776,9 @@ class VersionStorageInfo {
 
   void GenerateLevelFilesBrief();
   void GenerateLevel0NonOverlapping(bool prepare_index_l0_run);
+  void GenerateL0IntervalRoute(bool prepare_l0_route);
+  void GenerateLevelKeyRoutes(bool prepare_level_routes);
+  void GenerateCudescCuFileRoute(bool prepare_cudesc_cu_route);
   void GenerateBottommostFiles();
   void GenerateFileLocationIndex();
 
@@ -638,6 +793,9 @@ class VersionStorageInfo {
   // A short brief metadata of files per level
   autovector<ROCKSDB_NAMESPACE::LevelFilesBrief> level_files_brief_;
   ROCKSDB_NAMESPACE::LevelFilesBrief index_l0_run_;
+  L0IntervalRoute l0_interval_route_;
+  std::vector<LevelKeyRoute> level_key_routes_;
+  CudescCuFileRoute cudesc_cu_file_route_;
   FileIndexer file_indexer_;
   Arena arena_;  // Used to allocate space for file_levels_
 
@@ -1278,7 +1436,6 @@ class VersionSet {
   Status DumpManifest(Options& options, std::string& manifestFileName,
                       bool verbose, bool hex = false, bool json = false);
 
-
   const std::string& DbSessionId() const { return db_session_id_; }
 
   // Return the current manifest file number
@@ -1307,8 +1464,9 @@ class VersionSet {
   // Set file number
   void SetFileNumber(uint64_t file_number) {
     uint64_t current_number = next_file_number_.load();
-    while (file_number > current_number && 
-          !next_file_number_.compare_exchange_strong(current_number, file_number));
+    while (file_number > current_number &&
+           !next_file_number_.compare_exchange_strong(current_number,
+                                                      file_number));
   }
 
   // Return the last sequence number.
@@ -1578,7 +1736,7 @@ class VersionSet {
 
   IOStatus WriteManifestLogToXlogIfNeeded(VersionEdit& edit,
                                           std::string& log_entry);
-  IOStatus AppendXlogLsnIfNeeded(VersionEdit& edit, std::string &log_entry);
+  IOStatus AppendXlogLsnIfNeeded(VersionEdit& edit, std::string& log_entry);
   IOStatus WriteNewManifestToXlog(const std::string& new_manifest_log_file_name,
                                   uint64_t new_manifest_log_file_number,
                                   size_t new_manifest_log_file_size);
@@ -1666,9 +1824,9 @@ class VersionSet {
   std::shared_ptr<IOTracer> io_tracer_;
 
   std::string db_session_id_;
-  
+
   // The xlog lsn of manifest data written to the descriptor (manifest
-  // file). 
+  // file).
   XlogLsn last_xlog_lsn_ = kInvalidXlogLsn;
   XlogLsn tmp_last_xlog_lsn_ = kInvalidXlogLsn;
 

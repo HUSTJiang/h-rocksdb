@@ -13,6 +13,7 @@
 #include <array>
 #include <cinttypes>
 #include <cstdio>
+#include <cstring>
 #include <list>
 #include <map>
 #include <set>
@@ -27,7 +28,9 @@
 #include "db/blob/blob_source.h"
 #include "db/compaction/compaction.h"
 #include "db/compaction/file_pri.h"
+#include "db/cudesc_fence.h"
 #include "db/dbformat.h"
+#include "db/index_cf_latest_value_cache.h"
 #include "db/internal_stats.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
@@ -91,6 +94,8 @@ namespace ROCKSDB_NAMESPACE {
 
 namespace {
 
+uint32_t DecodeCudescCu(const Slice& key);
+
 // Find File in LevelFilesBrief data structure
 // Within an index range defined by left and right
 int FindFileInRange(const InternalKeyComparator& icmp,
@@ -130,6 +135,275 @@ Status OverlapWithIterator(const Comparator* ucmp,
   return iter->status();
 }
 
+uint32_t LevelRouteWindowCode(const Slice& user_key, uint32_t offset,
+                              bool reverse_code = false) {
+  const uint8_t first =
+      offset < user_key.size() ? static_cast<uint8_t>(user_key[offset]) : 0;
+  const uint8_t second = offset + 1 < user_key.size()
+                             ? static_cast<uint8_t>(user_key[offset + 1])
+                             : 0;
+  const uint32_t code = (static_cast<uint32_t>(first) << 4) |
+                        (static_cast<uint32_t>(second) >> 4);
+  return reverse_code ? LevelKeyRoute::kNumBuckets - 1 - code : code;
+}
+
+// Exact lower_bound over complete file bounds. The radix bucket only proposes
+// an interval; the real comparator result and both neighbouring fences are
+// verified. A mismatch (for example a comparator whose byte ordering differs
+// from the packed encoding) falls back to a full binary search.
+size_t RouteLevelLowerBound(const LevelKeyRoute& route,
+                            const InternalKeyComparator& icmp,
+                            const Slice& ikey) {
+  TEST_SYNC_POINT("LevelKeyRoute::LowerBound");
+  const Slice user_key = ExtractUserKey(ikey);
+  const auto cmp = [&](const FdWithKeyRange& f, const Slice& key) {
+    return icmp.InternalKeyComparator::Compare(f.largest_key, key) < 0;
+  };
+  const auto full_search = [&]() {
+    return static_cast<size_t>(std::lower_bound(route.files,
+                                                route.files + route.num_files,
+                                                ikey, cmp) -
+                               route.files);
+  };
+  const auto verified = [&](size_t pos) {
+    return (pos == 0 || icmp.InternalKeyComparator::Compare(
+                            route.files[pos - 1].largest_key, ikey) < 0) &&
+           (pos == route.num_files ||
+            icmp.InternalKeyComparator::Compare(route.files[pos].largest_key,
+                                                ikey) >= 0);
+  };
+
+  size_t lo = 0, hi = route.num_files;
+  const uint32_t* bounds = route.bucket_bounds;
+  if (bounds == nullptr) {
+    return full_search();
+  }
+  const uint32_t code = LevelRouteWindowCode(user_key, route.window_offset,
+                                             route.reverse_code);
+  lo = std::max(lo, static_cast<size_t>(bounds[code]));
+  hi = std::min(hi, static_cast<size_t>(bounds[code + 1]));
+  if (lo > hi) {
+    return full_search();
+  }
+  const size_t pos = static_cast<size_t>(
+      std::lower_bound(route.files + lo, route.files + hi, ikey, cmp) -
+      route.files);
+  if (verified(pos)) {
+    return pos;
+  }
+  return full_search();
+}
+
+constexpr uint32_t kL0RouteEmpty = 0xFFFFFFFFu;
+
+void CollectL0RouteTree(const L0IntervalRoute& route,
+                        const Comparator* user_comparator, size_t node,
+                        size_t left, size_t right, size_t prefix_end,
+                        const Slice* lower,
+                        autovector<uint32_t, 8>* candidates) {
+  if (left >= prefix_end || left >= route.num_files) {
+    return;
+  }
+  if (lower != nullptr) {
+    const uint32_t max_pos = route.max_tree[node];
+    if (max_pos == kL0RouteEmpty) {
+      return;
+    }
+    const Slice max_key =
+        ExtractUserKey(route.source_files[route.order[max_pos]].largest_key);
+    if (user_comparator->CompareWithoutTimestamp(max_key, *lower) < 0) {
+      return;
+    }
+  }
+  if (right - left == 1) {
+    candidates->push_back(route.order[left]);
+    return;
+  }
+  const size_t mid = left + (right - left) / 2;
+  CollectL0RouteTree(route, user_comparator, 2 * node, left, mid, prefix_end,
+                     lower, candidates);
+  CollectL0RouteTree(route, user_comparator, 2 * node + 1, mid, right,
+                     prefix_end, lower, candidates);
+}
+
+// Count files with smallest user key <= key (inclusive) or < key (exclusive).
+size_t L0RoutePrefixEnd(const L0IntervalRoute& route,
+                        const Comparator* user_comparator, const Slice& key,
+                        bool inclusive) {
+  size_t left = 0;
+  size_t right = route.num_files;
+  while (left < right) {
+    const size_t mid = left + (right - left) / 2;
+    const Slice smallest =
+        ExtractUserKey(route.source_files[route.order[mid]].smallest_key);
+    const int cmp = user_comparator->CompareWithoutTimestamp(smallest, key);
+    if (cmp < 0 || (inclusive && cmp == 0)) {
+      left = mid + 1;
+    } else {
+      right = mid;
+    }
+  }
+  return left;
+}
+
+// Point stabbing: all L0 files whose complete bounds contain `user_key`.
+void CollectL0PointCandidates(const L0IntervalRoute& route,
+                              const Comparator* user_comparator,
+                              const Slice& user_key,
+                              autovector<uint32_t, 8>* candidates) {
+  candidates->clear();
+  if (!route.Usable()) {
+    return;
+  }
+  const size_t prefix_end =
+      L0RoutePrefixEnd(route, user_comparator, user_key, true);
+  CollectL0RouteTree(route, user_comparator, 1, 0, route.tree_leaf_count,
+                     prefix_end, &user_key, candidates);
+  std::sort(candidates->begin(), candidates->end());
+}
+
+// Range overlap: all L0 files whose complete bounds intersect the half-open
+// user-key range [lower, upper). Missing bounds are treated as unbounded.
+void CollectL0RangeCandidates(const L0IntervalRoute& route,
+                              const Comparator* user_comparator,
+                              const Slice* lower, const Slice* upper,
+                              autovector<uint32_t, 8>* candidates) {
+  candidates->clear();
+  if (!route.Usable()) {
+    return;
+  }
+  const size_t prefix_end =
+      upper == nullptr
+          ? route.num_files
+          : L0RoutePrefixEnd(route, user_comparator, *upper, false);
+  CollectL0RouteTree(route, user_comparator, 1, 0, route.tree_leaf_count,
+                     prefix_end, lower, candidates);
+  std::sort(candidates->begin(), candidates->end());
+}
+
+void CollectCudescCuTree(const CudescCuLevelRoute& route, size_t node,
+                         size_t left, size_t right, size_t query_left,
+                         size_t query_right, uint32_t cu,
+                         autovector<uint32_t, 8>* files) {
+  if (right <= query_left || left >= query_right || route.max_tree[node] < cu) {
+    return;
+  }
+  if (right - left == 1) {
+    if (left < route.entries.size()) {
+      const CudescCuRouteEntry& entry = route.entries[left];
+      if (cu >= entry.min_cu && cu <= entry.max_cu) {
+        files->push_back(entry.file_index);
+      }
+    }
+    return;
+  }
+  const size_t mid = left + (right - left) / 2;
+  CollectCudescCuTree(route, 2 * node, left, mid, query_left, query_right, cu,
+                      files);
+  CollectCudescCuTree(route, 2 * node + 1, mid, right, query_left, query_right,
+                      cu, files);
+}
+
+// Half-open scan [lower_cu, upper_cu). The caller already restricted
+// query_right to entries with min_cu < upper_cu, so only the lower bound and
+// the subtree max need checking.
+void CollectCudescCuRangeTree(const CudescCuLevelRoute& route, size_t node,
+                              size_t left, size_t right, size_t query_left,
+                              size_t query_right, uint32_t lower_cu,
+                              autovector<uint32_t, 8>* files) {
+  if (right <= query_left || left >= query_right ||
+      route.max_tree[node] < lower_cu) {
+    return;
+  }
+  if (right - left == 1) {
+    if (left < route.entries.size()) {
+      const CudescCuRouteEntry& entry = route.entries[left];
+      if (entry.max_cu >= lower_cu) {
+        files->push_back(entry.file_index);
+      }
+    }
+    return;
+  }
+  const size_t mid = left + (right - left) / 2;
+  CollectCudescCuRangeTree(route, 2 * node, left, mid, query_left, query_right,
+                           lower_cu, files);
+  CollectCudescCuRangeTree(route, 2 * node + 1, mid, right, query_left,
+                           query_right, lower_cu, files);
+}
+
+struct CudescScanCuRange {
+  bool valid = false;
+  uint32_t lower = 0;
+  uint32_t upper = UINT32_MAX;
+};
+
+// The cudesc CU is the big-endian 32-bit field at bytes [20, 24). Callers
+// must check the key length first.
+uint32_t DecodeCudescCu(const Slice& key) {
+  return (static_cast<uint32_t>(static_cast<unsigned char>(key[20])) << 24) |
+         (static_cast<uint32_t>(static_cast<unsigned char>(key[21])) << 16) |
+         (static_cast<uint32_t>(static_cast<unsigned char>(key[22])) << 8) |
+         static_cast<uint32_t>(static_cast<unsigned char>(key[23]));
+}
+
+inline uint32_t DecodeCudescColumnId(const char* column_tail) {
+  return (static_cast<uint32_t>(static_cast<unsigned char>(column_tail[0]))
+          << 24) |
+         (static_cast<uint32_t>(static_cast<unsigned char>(column_tail[1]))
+          << 16) |
+         (static_cast<uint32_t>(static_cast<unsigned char>(column_tail[2]))
+          << 8) |
+         static_cast<uint32_t>(static_cast<unsigned char>(column_tail[3]));
+}
+
+const CudescCuLevelRoute::ColumnRange* FindCudescColumn(
+    const CudescCuLevelRoute& route, const char* column) {
+  if (route.single_relation) {
+    if (memcmp(column, route.relation.data(), route.relation.size()) != 0) {
+      return nullptr;
+    }
+    const uint32_t column_id = DecodeCudescColumnId(column + 16);
+    auto it = std::lower_bound(
+        route.columns.begin(), route.columns.end(), column_id,
+        [](const CudescCuLevelRoute::ColumnRange& candidate, uint32_t key) {
+          return candidate.column_id < key;
+        });
+    if (it == route.columns.end() || it->column_id != column_id) {
+      return nullptr;
+    }
+    return &*it;
+  }
+  auto it = std::lower_bound(
+      route.columns.begin(), route.columns.end(), column,
+      [](const CudescCuLevelRoute::ColumnRange& candidate, const char* key) {
+        return memcmp(candidate.column.data(), key, 20) < 0;
+      });
+  if (it == route.columns.end() || memcmp(it->column.data(), column, 20) != 0) {
+    return nullptr;
+  }
+  return &*it;
+}
+
+// The scan bounds of a cudesc single-column range. The lower bound may be the
+// 20-byte column prefix (meaning CU 0) or an exact 24-byte key; the upper
+// bound must be an exact 24-byte key. Longer bounds are not translated because
+// a longer upper key also includes keys at its own CU number. Any
+// relation-wide, multi-column or missing bound keeps the original file loop.
+CudescScanCuRange GetCudescScanCuRange(const ReadOptions& read_options) {
+  CudescScanCuRange result;
+  const Slice* lower = read_options.iterate_lower_bound;
+  const Slice* upper = read_options.iterate_upper_bound;
+  if (lower == nullptr || upper == nullptr ||
+      (lower->size() != 20 && lower->size() != 24) || upper->size() != 24 ||
+      memcmp(lower->data(), upper->data(), 20) != 0) {
+    return result;
+  }
+  result.lower = lower->size() == 20 ? 0 : DecodeCudescCu(*lower);
+  result.upper = DecodeCudescCu(*upper);
+  result.valid = result.lower < result.upper;
+  return result;
+}
+
 // Class to help choose the next file to search for the particular key.
 // Searches and returns files level by level.
 // We can search level-by-level since entries never hop across
@@ -141,7 +415,10 @@ class FilePicker {
   FilePicker(const Slice& user_key, const Slice& ikey,
              autovector<LevelFilesBrief>* file_levels, unsigned int num_levels,
              FileIndexer* file_indexer, const Comparator* user_comparator,
-             const InternalKeyComparator* internal_comparator)
+             const InternalKeyComparator* internal_comparator,
+             const L0IntervalRoute* l0_route = nullptr,
+             const std::vector<LevelKeyRoute>* level_routes = nullptr,
+             const CudescCuFileRoute* cudesc_cu_route = nullptr)
       : num_levels_(num_levels),
         curr_level_(static_cast<unsigned int>(-1)),
         returned_file_level_(static_cast<unsigned int>(-1)),
@@ -155,15 +432,70 @@ class FilePicker {
         ikey_(ikey),
         file_indexer_(file_indexer),
         user_comparator_(user_comparator),
-        internal_comparator_(internal_comparator) {
+        internal_comparator_(internal_comparator),
+        l0_route_(l0_route),
+        level_routes_(level_routes),
+        cudesc_cu_route_(cudesc_cu_route),
+        use_l0_candidates_(false),
+        l0_candidate_count_(0) {
+    if (cudesc_cu_route_ != nullptr && cudesc_cu_route_->Usable() &&
+        (*level_files_brief_)[0].num_files > 3 &&
+        cudesc_cu_route_->PointFiles(0, user_key, &l0_candidate_indices_)) {
+      if (l0_candidate_indices_.size() < (*level_files_brief_)[0].num_files) {
+        use_l0_candidates_ = true;
+        l0_candidate_count_ = l0_candidate_indices_.size();
+        l0_candidate_level_.num_files = l0_candidate_count_;
+        TEST_SYNC_POINT("CudescCuFileRoute::PointCandidates");
+      } else {
+        l0_candidate_indices_.clear();
+      }
+    }
+    if (!use_l0_candidates_ && l0_route_ && l0_route_->Usable() &&
+        (*level_files_brief_)[0].num_files > 3) {
+      const bool all_files_contain_key =
+          l0_route_->max_smallest != nullptr &&
+          l0_route_->min_largest != nullptr &&
+          user_comparator_->CompareWithoutTimestamp(
+              user_key, ExtractUserKey(*l0_route_->max_smallest)) >= 0 &&
+          user_comparator_->CompareWithoutTimestamp(
+              user_key, ExtractUserKey(*l0_route_->min_largest)) <= 0;
+      if (all_files_contain_key) {
+        // Every file's complete bounds contain the key, so the route would
+        // return all files and the ordinary L0 loop is already the shortest
+        // path. Skip the tree traversal and sort entirely.
+        TEST_SYNC_POINT("L0IntervalRoute::PointAllFiles");
+      } else {
+        CollectL0PointCandidates(*l0_route_, user_comparator_, user_key,
+                                 &l0_candidate_indices_);
+        if (l0_candidate_indices_.size() <
+            (*level_files_brief_)[0].num_files) {
+          use_l0_candidates_ = true;
+          l0_candidate_count_ = l0_candidate_indices_.size();
+          l0_candidate_level_.num_files = l0_candidate_count_;
+          TEST_SYNC_POINT("L0IntervalRoute::PointCandidates");
+        }
+      }
+    }
     // Setup member variables to search first level.
     search_ended_ = !PrepareNextLevel();
     if (!search_ended_) {
       // Prefetch Level 0 table data to avoid cache miss if possible.
-      for (unsigned int i = 0; i < (*level_files_brief_)[0].num_files; ++i) {
-        TableReader* r = (*level_files_brief_)[0].files[i].file_metadata->fd.table_reader;
-        if (r) {
-          r->Prepare(ikey);
+      if (use_l0_candidates_) {
+        for (size_t i = 0; i < l0_candidate_count_; ++i) {
+          TableReader* r = (*level_files_brief_)[0]
+                               .files[l0_candidate_indices_[i]]
+                               .file_metadata->fd.table_reader;
+          if (r) {
+            r->Prepare(ikey);
+          }
+        }
+      } else {
+        for (unsigned int i = 0; i < (*level_files_brief_)[0].num_files; ++i) {
+          TableReader* r =
+              (*level_files_brief_)[0].files[i].file_metadata->fd.table_reader;
+          if (r) {
+            r->Prepare(ikey);
+          }
         }
       }
     }
@@ -174,11 +506,19 @@ class FilePicker {
   FdWithKeyRange* GetNextFile() {
     while (!search_ended_) {  // Loops over different levels.
       while (curr_index_in_curr_level_ < curr_file_level_->num_files) {
-        // Loops over all files in current level.
-        FdWithKeyRange* f = &curr_file_level_->files[curr_index_in_curr_level_];
+        // Loops over all files in current level. Routed L0 candidates keep
+        // their original file indexes so no FdWithKeyRange copy is needed.
+        FdWithKeyRange* f =
+            (curr_level_ == 0 && use_l0_candidates_)
+                ? &(*level_files_brief_)[0]
+                       .files[l0_candidate_indices_[curr_index_in_curr_level_]]
+                : &curr_file_level_->files[curr_index_in_curr_level_];
         hit_file_level_ = curr_level_;
         is_hit_file_last_in_level_ =
-            curr_index_in_curr_level_ == curr_file_level_->num_files - 1;
+            (curr_level_ == 0 && use_l0_candidates_)
+                ? l0_candidate_indices_[curr_index_in_curr_level_] ==
+                      (*level_files_brief_)[0].num_files - 1
+                : curr_index_in_curr_level_ == curr_file_level_->num_files - 1;
         int cmp_largest = -1;
 
         // Do key range filtering of files or/and fractional cascading if:
@@ -189,7 +529,13 @@ class FilePicker {
         // is highly tuned to minimize number of tables queried by each query,
         // so it is unlikely that key range filtering is more efficient than
         // querying the files.
-        if (num_levels_ > 1 || curr_file_level_->num_files > 3) {
+        // Cu-routed L0 candidates were already checked against the exact file
+        // bounds in CudescCuFileRoute::PointFiles. Their per-file range
+        // filtering is redundant (and unlike the ordinary path, the route has
+        // no level-index bounds to update), so go straight to the file.
+        const bool routed_l0 = curr_level_ == 0 && use_l0_candidates_;
+        if (!routed_l0 &&
+            (num_levels_ > 1 || curr_file_level_->num_files > 3)) {
           // Check if key is within a file's range. If search left bound and
           // right bound point to the same find, we are sure key falls in
           // range.
@@ -266,6 +612,13 @@ class FilePicker {
   FileIndexer* file_indexer_;
   const Comparator* user_comparator_;
   const InternalKeyComparator* internal_comparator_;
+  const L0IntervalRoute* l0_route_;
+  const std::vector<LevelKeyRoute>* level_routes_;
+  const CudescCuFileRoute* cudesc_cu_route_;
+  bool use_l0_candidates_;
+  size_t l0_candidate_count_;
+  autovector<uint32_t, 8> l0_candidate_indices_;
+  LevelFilesBrief l0_candidate_level_;
 
   // Setup local variables to search next level.
   // Returns false if there are no more levels to search.
@@ -273,6 +626,9 @@ class FilePicker {
     curr_level_++;
     while (curr_level_ < num_levels_) {
       curr_file_level_ = &(*level_files_brief_)[curr_level_];
+      if (curr_level_ == 0 && use_l0_candidates_) {
+        curr_file_level_ = &l0_candidate_level_;
+      }
       if (curr_file_level_->num_files == 0) {
         // When current level is empty, the search bound generated from upper
         // level must be [0, -1] or [0, FileIndexer::kLevelMaxIndex] if it is
@@ -298,10 +654,29 @@ class FilePicker {
         // On Level-0, we read through all files to check for overlap.
         start_index = 0;
       } else {
-        // On Level-n (n>=1), files are sorted. Binary search to find the
-        // earliest file whose largest key >= ikey. Search left bound and
-        // right bound are used to narrow the range.
-        if (search_left_bound_ <= search_right_bound_) {
+        const LevelKeyRoute* route =
+            level_routes_ != nullptr &&
+                    static_cast<size_t>(curr_level_) < level_routes_->size()
+                ? &(*level_routes_)[curr_level_]
+                : nullptr;
+        if (route != nullptr && route->Usable()) {
+          // The radix bucket proposes a small interval; RouteLevelLowerBound
+          // verifies and returns the exact lower_bound or falls back.
+          const size_t routed =
+              RouteLevelLowerBound(*route, *internal_comparator_, ikey_);
+          if (routed >= curr_file_level_->num_files) {
+            search_left_bound_ = 0;
+            search_right_bound_ = FileIndexer::kLevelMaxIndex;
+            curr_level_++;
+            continue;
+          }
+          start_index = static_cast<int32_t>(routed);
+          search_left_bound_ = 0;
+          search_right_bound_ = FileIndexer::kLevelMaxIndex;
+        } else if (search_left_bound_ <= search_right_bound_) {
+          // On Level-n (n>=1), files are sorted. Binary search to find the
+          // earliest file whose largest key >= ikey. Search left bound and
+          // right bound are used to narrow the range.
           if (search_right_bound_ == FileIndexer::kLevelMaxIndex) {
             search_right_bound_ =
                 static_cast<int32_t>(curr_file_level_->num_files) - 1;
@@ -344,6 +719,173 @@ class FilePicker {
 };
 }  // anonymous namespace
 
+bool CudescCuFileRoute::PointFiles(int level, const Slice& user_key,
+                                   autovector<uint32_t, 8>* files) const {
+  files->clear();
+  if (!Usable() || user_key.size() != 24 || level < 0 ||
+      static_cast<size_t>(level) >= levels.size()) {
+    return false;
+  }
+  const CudescCuLevelRoute& route = levels[level];
+  if (route.files == nullptr) {
+    return false;
+  }
+  const uint32_t cu = DecodeCudescCu(user_key);
+  const char* column = user_key.data();
+  const CudescCuLevelRoute::ColumnRange* column_it =
+      FindCudescColumn(route, column);
+  if (column_it != nullptr && column_it->entry_count != 0) {
+    const size_t query_left = column_it->first_entry;
+    const size_t column_end = query_left + column_it->entry_count;
+    // Entries are sorted by min_cu inside one column. Only entries whose
+    // fence starts at or before the query can contain it.
+    const auto first_after =
+        std::upper_bound(route.min_cus.begin() + query_left,
+                         route.min_cus.begin() + column_end, cu);
+    if (first_after != route.min_cus.begin() + query_left) {
+      if (column_it->disjoint) {
+        // Disjoint fences: only the last entry starting at or before the
+        // query can contain it. max_cu is strictly increasing across entries.
+        const CudescCuRouteEntry& candidate =
+            route.entries[static_cast<size_t>(first_after -
+                                              route.min_cus.begin()) -
+                          1];
+        if (candidate.max_cu >= cu) {
+          files->push_back(candidate.file_index);
+        }
+      } else if (!route.max_tree.empty()) {
+        // Overlapping fences: exclude the whole tail with min_cu > cu, then
+        // let the max tree report every remaining fence containing cu.
+        const size_t query_right =
+            static_cast<size_t>(first_after - route.min_cus.begin());
+        CollectCudescCuTree(route, 1, 0, route.tree_leaf_count, query_left,
+                            query_right, cu, files);
+      }
+    }
+  }
+  const auto in_bounds = [&](uint32_t file_index) {
+    const FdWithKeyRange& file = route.files[file_index];
+    // The route is only built for bytewise cudesc, where the fixed 24-byte
+    // wire order is the user-key order.
+    return user_key.compare(ExtractUserKey(file.smallest_key)) >= 0 &&
+           user_key.compare(ExtractUserKey(file.largest_key)) <= 0;
+  };
+  // A routed entry is exact, but keep the complete-bounds check as a final
+  // guard against corrupt/malformed metadata.
+  size_t kept = 0;
+  for (size_t i = 0; i < files->size(); ++i) {
+    if ((*files)[i] < route.num_files && in_bounds((*files)[i])) {
+      (*files)[kept++] = (*files)[i];
+    }
+  }
+  while (files->size() > kept) {
+    files->pop_back();
+  }
+  for (uint32_t file_index : route.unknown_files) {
+    if (file_index < route.num_files && in_bounds(file_index)) {
+      files->push_back(file_index);
+    }
+  }
+  std::sort(files->begin(), files->end());
+  size_t unique = 0;
+  for (size_t i = 0; i < files->size(); ++i) {
+    if (unique == 0 || (*files)[unique - 1] != (*files)[i]) {
+      (*files)[unique++] = (*files)[i];
+    }
+  }
+  while (files->size() > unique) {
+    files->pop_back();
+  }
+  size_t candidate_count = files->size();
+  TEST_SYNC_POINT_CALLBACK("CudescCuFileRoute::PointCandidateCount",
+                           &candidate_count);
+  return true;
+}
+
+bool CudescCuFileRoute::RangeFiles(int level, const Slice& lower_key,
+                                   const Slice& upper_key, uint32_t lower_cu,
+                                   uint32_t upper_cu,
+                                   autovector<uint32_t, 8>* files) const {
+  files->clear();
+  if (!Usable() || (lower_key.size() != 20 && lower_key.size() != 24) ||
+      upper_key.size() != 24 || lower_cu >= upper_cu || level < 0 ||
+      static_cast<size_t>(level) >= levels.size() ||
+      memcmp(lower_key.data(), upper_key.data(), 20) != 0) {
+    return false;
+  }
+  const CudescCuLevelRoute& route = levels[level];
+  if (route.files == nullptr) {
+    return false;
+  }
+  const char* column = lower_key.data();
+  const CudescCuLevelRoute::ColumnRange* column_it =
+      FindCudescColumn(route, column);
+  if (column_it != nullptr && column_it->entry_count != 0) {
+    const size_t query_left = column_it->first_entry;
+    const size_t column_end = query_left + column_it->entry_count;
+    if (column_it->disjoint) {
+      // Disjoint fences: max_cu is strictly increasing, so the first entry
+      // that can reach lower_cu is the first with max_cu >= lower_cu. Every
+      // following entry also reaches it; stop once min_cu >= upper_cu.
+      auto it = std::lower_bound(route.max_cus.begin() + query_left,
+                                 route.max_cus.begin() + column_end, lower_cu);
+      size_t i = static_cast<size_t>(it - route.max_cus.begin());
+      for (; i < column_end && route.min_cus[i] < upper_cu; ++i) {
+        files->push_back(route.entries[i].file_index);
+      }
+    } else if (!route.max_tree.empty()) {
+      // Entries are sorted by min_cu. The half-open scan can only intersect
+      // entries whose fence starts before upper_cu; restricting the tree
+      // range removes the whole tail before the max-tree traversal.
+      const auto first_at_or_after_upper =
+          std::lower_bound(route.min_cus.begin() + query_left,
+                           route.min_cus.begin() + column_end, upper_cu);
+      const size_t query_right =
+          static_cast<size_t>(first_at_or_after_upper - route.min_cus.begin());
+      if (query_left < query_right) {
+        CollectCudescCuRangeTree(route, 1, 0, route.tree_leaf_count, query_left,
+                                 query_right, lower_cu, files);
+      }
+    }
+  }
+  const auto overlaps = [&](uint32_t file_index) {
+    if (file_index >= route.num_files) {
+      return false;
+    }
+    const FdWithKeyRange& file = route.files[file_index];
+    return ExtractUserKey(file.largest_key).compare(lower_key) >= 0 &&
+           ExtractUserKey(file.smallest_key).compare(upper_key) < 0;
+  };
+  size_t kept = 0;
+  for (size_t i = 0; i < files->size(); ++i) {
+    if (overlaps((*files)[i])) {
+      (*files)[kept++] = (*files)[i];
+    }
+  }
+  while (files->size() > kept) {
+    files->pop_back();
+  }
+  for (uint32_t file_index : route.unknown_files) {
+    if (overlaps(file_index)) {
+      files->push_back(file_index);
+    }
+  }
+  std::sort(files->begin(), files->end());
+  size_t unique = 0;
+  for (size_t i = 0; i < files->size(); ++i) {
+    if (unique == 0 || (*files)[unique - 1] != (*files)[i]) {
+      (*files)[unique++] = (*files)[i];
+    }
+  }
+  while (files->size() > unique) {
+    files->pop_back();
+  }
+  size_t candidate_count = files->size();
+  TEST_SYNC_POINT_CALLBACK("CudescCuFileRoute::RangeCandidateCount",
+                           &candidate_count);
+  return true;
+}
+
 class FilePickerMultiGet {
  private:
   struct FilePickerContext;
@@ -353,7 +895,8 @@ class FilePickerMultiGet {
                      autovector<LevelFilesBrief>* file_levels,
                      unsigned int num_levels, FileIndexer* file_indexer,
                      const Comparator* user_comparator,
-                     const InternalKeyComparator* internal_comparator)
+                     const InternalKeyComparator* internal_comparator,
+                     const std::vector<LevelKeyRoute>* level_routes = nullptr)
       : num_levels_(num_levels),
         curr_level_(static_cast<unsigned int>(-1)),
         returned_file_level_(static_cast<unsigned int>(-1)),
@@ -371,6 +914,7 @@ class FilePickerMultiGet {
         file_indexer_(file_indexer),
         user_comparator_(user_comparator),
         internal_comparator_(internal_comparator),
+        level_routes_(level_routes),
         hit_file_(nullptr) {
     for (auto iter = range_.begin(); iter != range_.end(); ++iter) {
       fp_ctx_array_[iter.index()] =
@@ -415,6 +959,7 @@ class FilePickerMultiGet {
         file_indexer_(other.file_indexer_),
         user_comparator_(other.user_comparator_),
         internal_comparator_(other.internal_comparator_),
+        level_routes_(other.level_routes_),
         hit_file_(nullptr) {
     PrepareNextLevelForSearch();
   }
@@ -531,6 +1076,7 @@ class FilePickerMultiGet {
         file_indexer_(other.file_indexer_),
         user_comparator_(other.user_comparator_),
         internal_comparator_(other.internal_comparator_),
+        level_routes_(other.level_routes_),
         hit_file_(other.hit_file_) {}
 
  private:
@@ -575,6 +1121,7 @@ class FilePickerMultiGet {
   FileIndexer* file_indexer_;
   const Comparator* user_comparator_;
   const InternalKeyComparator* internal_comparator_;
+  const std::vector<LevelKeyRoute>* level_routes_;
   FdWithKeyRange* hit_file_;
 
   // Iterates through files in the current level until it finds a file that
@@ -759,10 +1306,28 @@ class FilePickerMultiGet {
           start_index = 0;
           level_contains_keys = true;
         } else {
-          // On Level-n (n>=1), files are sorted. Binary search to find the
-          // earliest file whose largest key >= ikey. Search left bound and
-          // right bound are used to narrow the range.
-          if (fp_ctx.search_left_bound <= fp_ctx.search_right_bound) {
+          const LevelKeyRoute* route =
+              level_routes_ != nullptr &&
+                      static_cast<size_t>(curr_level_) < level_routes_->size()
+                  ? &(*level_routes_)[curr_level_]
+                  : nullptr;
+          if (route != nullptr && route->Usable()) {
+            const size_t routed = RouteLevelLowerBound(
+                *route, *internal_comparator_, mget_iter->ikey);
+            if (routed >= curr_file_level_->num_files) {
+              fp_ctx.search_left_bound = 0;
+              fp_ctx.search_right_bound = FileIndexer::kLevelMaxIndex;
+              current_level_range_.SkipKey(mget_iter);
+              continue;
+            }
+            start_index = static_cast<int32_t>(routed);
+            fp_ctx.search_left_bound = 0;
+            fp_ctx.search_right_bound = FileIndexer::kLevelMaxIndex;
+            level_contains_keys = true;
+          } else if (fp_ctx.search_left_bound <= fp_ctx.search_right_bound) {
+            // On Level-n (n>=1), files are sorted. Binary search to find the
+            // earliest file whose largest key >= ikey. Search left bound and
+            // right bound are used to narrow the range.
             if (fp_ctx.search_right_bound == FileIndexer::kLevelMaxIndex) {
               fp_ctx.search_right_bound =
                   static_cast<int32_t>(curr_file_level_->num_files) - 1;
@@ -954,7 +1519,8 @@ class LevelIterator final : public InternalIterator {
       bool allow_unprepared_value = false,
       TruncatedRangeDelIterator**** range_tombstone_iter_ptr_ = nullptr,
       bool index_user_iterator = false,
-      size_t max_file_size_for_l0_meta_pin = 0)
+      size_t max_file_size_for_l0_meta_pin = 0,
+      const LevelKeyRoute* level_key_route = nullptr)
       : table_cache_(table_cache),
         read_options_(read_options),
         file_options_(file_options),
@@ -976,7 +1542,8 @@ class LevelIterator final : public InternalIterator {
         is_next_read_sequential_(false),
         range_tombstone_iter_(nullptr),
         to_return_sentinel_(false),
-        max_file_size_for_l0_meta_pin_(max_file_size_for_l0_meta_pin) {
+        max_file_size_for_l0_meta_pin_(max_file_size_for_l0_meta_pin),
+        level_key_route_(level_key_route) {
     // Empty level is not supported.
     assert(flevel_ != nullptr && flevel_->num_files > 0);
     if (range_tombstone_iter_ptr_) {
@@ -1219,6 +1786,7 @@ class LevelIterator final : public InternalIterator {
   // will not move to next file when this flag is set.
   bool prefix_exhausted_ = false;
   const size_t max_file_size_for_l0_meta_pin_;
+  const LevelKeyRoute* level_key_route_;
 };
 
 void LevelIterator::TrySetDeleteRangeSentinel(const Slice& boundary_key) {
@@ -1248,7 +1816,10 @@ void LevelIterator::Seek(const Slice& target) {
   }
   if (need_to_reseek) {
     TEST_SYNC_POINT("LevelIterator::Seek:BeforeFindFile");
-    size_t new_file_index = FindFile(icomparator_, *flevel_, target);
+    size_t new_file_index =
+        level_key_route_ != nullptr && level_key_route_->Usable()
+            ? RouteLevelLowerBound(*level_key_route_, icomparator_, target)
+            : FindFile(icomparator_, *flevel_, target);
     if (index_user_iterator_ &&
         user_comparator_.user_comparator()->timestamp_size() == 0 &&
         new_file_index < flevel_->num_files &&
@@ -1972,10 +2543,80 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
   const auto& index_l0_run = storage_info_.IndexL0Run();
   const bool concatenate_l0 = level == 0 && index_l0_run.num_files > 1;
   if (level == 0 && !concatenate_l0) {
-    // Merge all level zero files together since they may overlap
-    TruncatedRangeDelIterator* tombstone_iter = nullptr;
-    for (size_t i = 0; i < storage_info_.LevelFilesBrief(0).num_files; i++) {
+    // If the caller supplied a bounded range, route only the L0 files whose
+    // complete bounds intersect it. This avoids opening and seeking every
+    // overlapping L0 file for a short scan while preserving the original
+    // per-file merge order and all range-tombstone lifetimes.
+    autovector<uint32_t, 8> routed_files;
+    bool use_route = false;
+    const L0IntervalRoute& l0_route = storage_info_.L0Route();
+    const size_t num_l0_files = storage_info_.LevelFilesBrief(0).num_files;
+    bool all_files_intersect = false;
+    if (l0_route.Usable() && read_options.iterate_upper_bound == nullptr &&
+        read_options.iterate_lower_bound != nullptr &&
+        l0_route.min_largest != nullptr &&
+        user_comparator()->CompareWithoutTimestamp(
+            *read_options.iterate_lower_bound,
+            ExtractUserKey(*l0_route.min_largest)) <= 0) {
+      // The open-ended range [lower, infinity) intersects every file. The route
+      // could only return the complete file set, so skip its traversal/sort.
+      all_files_intersect = true;
+      TEST_SYNC_POINT("L0IntervalRoute::RangeAllFiles");
+    }
+    if (!all_files_intersect && l0_route.Usable() &&
+        (read_options.iterate_lower_bound != nullptr ||
+         read_options.iterate_upper_bound != nullptr)) {
+      CollectL0RangeCandidates(l0_route, user_comparator(),
+                               read_options.iterate_lower_bound,
+                               read_options.iterate_upper_bound, &routed_files);
+      use_route = routed_files.size() < num_l0_files;
+      if (use_route) {
+        TEST_SYNC_POINT("L0IntervalRoute::RangeCandidates");
+      }
+    }
+    const bool cudesc_cf = cfd_ != nullptr && cfd_->GetName() == "cudesc";
+    const bool cudesc_cu_fence =
+        cudesc_cf && cfd_->ioptions()->enable_cudesc_cf_cu_fence;
+    const bool cudesc_cu_file_route =
+        cudesc_cf && cfd_->ioptions()->enable_cudesc_cf_cu_file_route;
+    const CudescScanCuRange cudesc_scan_range =
+        (cudesc_cu_fence || cudesc_cu_file_route)
+            ? GetCudescScanCuRange(read_options)
+            : CudescScanCuRange();
+    // A single-column scan can use the exact per-column L0 fences: a
+    // multi-column file spans all columns, so its file-wide min/max CU cannot
+    // reject it, while its per-column fence can. This is the range half of the
+    // same CU route that selects point-read files.
+    autovector<uint32_t, 8> cudesc_routed_files;
+    bool use_cudesc_route = false;
+    if (cudesc_scan_range.valid && cudesc_cu_file_route && num_l0_files > 3 &&
+        read_options.iterate_lower_bound != nullptr &&
+        read_options.iterate_upper_bound != nullptr) {
+      use_cudesc_route = storage_info_.CudescCuRoute().RangeFiles(
+          0, *read_options.iterate_lower_bound,
+          *read_options.iterate_upper_bound, cudesc_scan_range.lower,
+          cudesc_scan_range.upper, &cudesc_routed_files);
+      if (use_cudesc_route && cudesc_routed_files.size() >= num_l0_files) {
+        use_cudesc_route = false;
+      }
+      if (use_cudesc_route) {
+        TEST_SYNC_POINT("CudescCuFileRoute::RangeCandidates");
+      }
+    }
+    const auto file_allowed = [&](size_t i) {
+      if (!cudesc_scan_range.valid) {
+        return true;
+      }
+      TableReader* reader = storage_info_.LevelFilesBrief(0)
+                                .files[i]
+                                .file_metadata->fd.table_reader;
+      return reader == nullptr ||
+             reader->CudescCuRangeMayMatch(cudesc_scan_range.lower,
+                                           cudesc_scan_range.upper);
+    };
+    const auto add_file = [&](size_t i) {
       const auto& file = storage_info_.LevelFilesBrief(0).files[i];
+      TruncatedRangeDelIterator* tombstone_iter = nullptr;
       auto table_iter = cfd_->table_cache()->NewIterator(
           read_options, soptions, cfd_->internal_comparator(),
           *file.file_metadata, /*range_del_agg=*/nullptr,
@@ -1991,6 +2632,26 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
       } else {
         merge_iter_builder->AddPointAndTombstoneIterator(table_iter,
                                                          tombstone_iter);
+      }
+    };
+    if (use_cudesc_route) {
+      for (uint32_t index : cudesc_routed_files) {
+        if (file_allowed(index)) {
+          add_file(index);
+        }
+      }
+    } else if (use_route) {
+      for (uint32_t index : routed_files) {
+        if (file_allowed(index)) {
+          add_file(index);
+        }
+      }
+    } else {
+      // Merge all level zero files together since they may overlap.
+      for (size_t i = 0; i < num_l0_files; i++) {
+        if (file_allowed(i)) {
+          add_file(i);
+        }
       }
     }
     if (should_sample) {
@@ -2023,7 +2684,8 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
         cfd_->GetName() == "index" ||
             (cfd_->GetName() == "cudesc" &&
              cfd_->ioptions()->enable_cudesc_cf_acceleration),
-        level == 0 ? max_file_size_for_l0_meta_pin_ : 0);
+        level == 0 ? max_file_size_for_l0_meta_pin_ : 0,
+        &storage_info_.LevelRoute(level));
     if (read_options.ignore_range_deletions) {
       merge_iter_builder->AddIterator(level_iter);
     } else {
@@ -2081,7 +2743,7 @@ Status Version::OverlapWithLevelIterator(const ReadOptions& read_options,
         mutable_cf_options_.prefix_extractor, should_sample_file_read(),
         cfd_->internal_stats()->GetFileReadHist(level),
         TableReaderCaller::kUserIterator, IsFilterSkipped(level), level,
-        &range_del_agg));
+        &range_del_agg, nullptr, false, 0, &storage_info_.LevelRoute(level)));
     status = OverlapWithIterator(ucmp, smallest_user_key, largest_user_key,
                                  iter.get(), overlap);
   }
@@ -2340,8 +3002,55 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
   // need to provide it here.
   bool is_blob_index = false;
   bool* const is_blob_to_use = is_blob ? is_blob : &is_blob_index;
-  BlobFetcher blob_fetcher(this, read_options);
 
+  // Latest-version point Gets for the index CF may be answered from a
+  // Version-scoped value cache. A cached value is only accepted for reads
+  // that cannot be satisfied by an older snapshot or a transaction callback:
+  // the memtable was already checked by the caller for this SuperVersion, so
+  // an entry tagged with this exact Version number is the latest file value.
+  // Check this before constructing GetContext/BlobFetcher and before pinning
+  // merge operands; a hit needs none of that machinery.
+  IndexCfLatestValueCache* const latest_value_cache =
+      (cfd_ != nullptr && value != nullptr && columns == nullptr &&
+       timestamp == nullptr && key_exists == nullptr &&
+       value_found == nullptr && seq == nullptr && callback == nullptr &&
+       do_merge && read_options.snapshot == nullptr &&
+       read_options.read_tier == kReadAllTier &&
+       !read_options.ignore_range_deletions &&
+       read_options.timestamp == nullptr &&
+       user_comparator()->timestamp_size() == 0 &&
+       *max_covering_tombstone_seq == 0 && status->ok())
+          ? cfd_->index_cf_latest_value_cache()
+          : nullptr;
+  bool admit_latest_value = false;
+  if (latest_value_cache != nullptr) {
+    bool cached_found = false;
+    const bool cache_hit = latest_value_cache->Lookup(
+        GetVersionNumber(), user_key, &cached_found,
+        [&](const Slice& cached_value) {
+          if (cached_value.size() > read_options.value_size_soft_limit) {
+            return false;
+          }
+          value->PinSelf(cached_value);
+          return true;
+        },
+        &admit_latest_value);
+    if (cache_hit) {
+      TEST_SYNC_POINT_CALLBACK("IndexCfLatestValueCache::Hit", &cached_found);
+      if (cached_found) {
+        *status = Status::OK();
+        if (is_blob != nullptr) {
+          *is_blob = false;
+        }
+      } else {
+        // A cached NotFound is already the final answer for this Version.
+        *status = Status::NotFound();
+      }
+      return;
+    }
+  }
+
+  BlobFetcher blob_fetcher(this, read_options);
   assert(pinned_iters_mgr);
   GetContext get_context(
       user_comparator(), merge_operator_, info_log_, db_statistics_,
@@ -2357,17 +3066,96 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
     pinned_iters_mgr->StartPinning();
   }
 
-  FilePicker fp(user_key, ikey, &storage_info_.level_files_brief_,
-                storage_info_.num_non_empty_levels_,
-                &storage_info_.file_indexer_, user_comparator(),
-                internal_comparator());
+  FilePicker fp(
+      user_key, ikey, &storage_info_.level_files_brief_,
+      storage_info_.num_non_empty_levels_, &storage_info_.file_indexer_,
+      user_comparator(), internal_comparator(), &storage_info_.L0Route(),
+      &storage_info_.level_key_routes_, &storage_info_.CudescCuRoute());
   FdWithKeyRange* f = fp.GetNextFile();
+
+  // cudesc point keys end in a big-endian CU number. A file property fence
+  // can prove that a file has no key with this CU, so its Bloom and index
+  // blocks need not be touched. Any other key shape or missing property keeps
+  // the original loop unchanged.
+  const bool cudesc_cu_fence =
+      cfd_ != nullptr && cfd_->ioptions()->enable_cudesc_cf_cu_fence &&
+      cfd_->GetName() == "cudesc" && user_key.size() == 24;
+  const uint32_t cudesc_query_cu =
+      cudesc_cu_fence ? DecodeCudescCu(user_key) : 0;
+
+  // Index CF point lookups can spend most of their time opening overlapping
+  // L0 readers only to learn from the per-file Bloom/prefix filter that the
+  // key is absent. Probe that filter first and open the table only on a
+  // possible match. A positive probe is carried into TableCache::Get so the
+  // filter is not queried twice.
+  const bool index_l0_filter_first =
+      cfd_ != nullptr && cfd_->GetName() == "index" &&
+      cfd_->ioptions()->enable_index_cf_l0_filter_first &&
+      storage_info_.num_non_empty_levels() > 0 &&
+      storage_info_.LevelFilesBrief(0).num_files >=
+          cfd_->ioptions()->index_cf_l0_filter_first_min_files;
+  struct IndexL0FilterFirstStats {
+    uint64_t candidates = 0;
+    uint64_t checked = 0;
+    uint64_t skipped = 0;
+    uint64_t filter_reused = 0;
+  } l0_filter_stats;
 
   while (f != nullptr) {
     if (*max_covering_tombstone_seq > 0) {
       // The remaining files we look at will only contain covered keys, so we
       // stop here.
       break;
+    }
+    if (cudesc_cu_fence) {
+      TableReader* reader = f->file_metadata->fd.table_reader;
+      if (reader != nullptr && !reader->CudescCuMayMatch(cudesc_query_cu)) {
+        f = fp.GetNextFile();
+        continue;
+      }
+    }
+    bool filter_prechecked = false;
+    if (index_l0_filter_first && fp.GetHitFileLevel() == 0 &&
+        f->file_metadata->num_range_deletions == 0) {
+      ++l0_filter_stats.candidates;
+      bool checked = false;
+      bool may_match = true;
+      TableReader* reader = f->file_metadata->fd.table_reader;
+      if (reader != nullptr) {
+        may_match = reader->FilterKeyMayMatch(
+            read_options, ikey, mutable_cf_options_.prefix_extractor.get(),
+            &checked);
+      } else {
+        // Readers are lazily opened under normal max_open_files. Ask the
+        // table cache to open/look up this reader, run only its filter, and
+        // release the handle before the ordinary Get below.
+        const Status filter_status = table_cache_->FilterKeyMayMatch(
+            read_options, *internal_comparator(), *f->file_metadata, ikey,
+            mutable_cf_options_.prefix_extractor,
+            cfd_->internal_stats()->GetFileReadHist(
+                static_cast<int>(fp.GetHitFileLevel())),
+            static_cast<int>(fp.GetHitFileLevel()),
+            max_file_size_for_l0_meta_pin_, &checked, &may_match);
+        if (!filter_status.ok()) {
+          // The ordinary Get below owns error/no_io reporting.
+          may_match = true;
+          checked = false;
+        }
+      }
+      if (!may_match) {
+        ++l0_filter_stats.checked;
+        ++l0_filter_stats.skipped;
+        TEST_SYNC_POINT_CALLBACK("IndexCfL0FilterFirst::Skip",
+                                 &l0_filter_stats);
+        f = fp.GetNextFile();
+        continue;
+      }
+      if (checked) {
+        ++l0_filter_stats.checked;
+        ++l0_filter_stats.filter_reused;
+        filter_prechecked = true;
+      }
+      TEST_SYNC_POINT_CALLBACK("IndexCfL0FilterFirst::Probe", &l0_filter_stats);
     }
     if (get_context.sample()) {
       sample_file_read_inc(f->file_metadata);
@@ -2381,8 +3169,9 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
         read_options, *internal_comparator(), *f->file_metadata, ikey,
         &get_context, mutable_cf_options_.prefix_extractor,
         cfd_->internal_stats()->GetFileReadHist(fp.GetHitFileLevel()),
-        IsFilterSkipped(static_cast<int>(fp.GetHitFileLevel()),
-                        fp.IsHitFileLastInLevel()),
+        filter_prechecked ||
+            IsFilterSkipped(static_cast<int>(fp.GetHitFileLevel()),
+                            fp.IsHitFileLastInLevel()),
         fp.GetHitFileLevel(), max_file_size_for_l0_meta_pin_);
     // TODO: examine the behavior for corrupted key
     if (timer_enabled) {
@@ -2455,10 +3244,22 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
           }
         }
 
+        if (latest_value_cache != nullptr && admit_latest_value &&
+            value != nullptr &&
+            value->size() <= read_options.value_size_soft_limit) {
+          latest_value_cache->Insert(GetVersionNumber(), user_key,
+                                     /*found=*/true, *value);
+          TEST_SYNC_POINT("IndexCfLatestValueCache::InsertFound");
+        }
         return;
       case GetContext::kDeleted:
         // Use empty error message for speed
         *status = Status::NotFound();
+        if (latest_value_cache != nullptr && admit_latest_value) {
+          latest_value_cache->Insert(GetVersionNumber(), user_key,
+                                     /*found=*/false, Slice());
+          TEST_SYNC_POINT("IndexCfLatestValueCache::InsertNotFound");
+        }
         return;
       case GetContext::kCorrupt:
         *status = Status::Corruption("corrupted key for ", user_key);
@@ -2514,12 +3315,100 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
       *key_exists = false;
     }
     *status = Status::NotFound();  // Use an empty error message for speed
+    if (latest_value_cache != nullptr && admit_latest_value) {
+      latest_value_cache->Insert(GetVersionNumber(), user_key,
+                                 /*found=*/false, Slice());
+      TEST_SYNC_POINT("IndexCfLatestValueCache::InsertNotFound");
+    }
   }
 }
 
 void Version::MultiGet(const ReadOptions& read_options, MultiGetRange* range,
                        ReadCallback* callback) {
   PinnedIteratorsManager pinned_iters_mgr;
+
+  // The same bounded latest-value cache used by point Gets can answer
+  // individual keys of a batched MultiGet. Do this before constructing
+  // GetContext objects so a fully cached batch only pays for copying values
+  // and statuses. This only applies to the batched single-CF API: the
+  // multi-CF vector API executes per-key Gets and therefore already reaches
+  // the point-Get cache. Every cache hit is marked done before the file
+  // picker is created, so the picker only sees the remaining keys. Keys with
+  // a memtable merge, a covering range tombstone, a snapshot/callback/
+  // timestamp read, wide columns or an IO error stay on the native path.
+  IndexCfLatestValueCache* latest_value_cache = nullptr;
+  uint64_t cache_hit_mask = 0;
+  uint64_t cache_admit_mask = 0;
+  autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> all_keys;
+  autovector<size_t, MultiGetContext::MAX_BATCH_SIZE> all_key_indices;
+  if (cfd_ != nullptr && cfd_->ioptions() != nullptr &&
+      (cfd_->GetName() == "cudesc"
+           ? cfd_->ioptions()->enable_cudesc_cf_latest_value_cache
+           : cfd_->ioptions()->enable_index_cf_latest_value_cache_multiget) &&
+      read_options.snapshot == nullptr && callback == nullptr &&
+      read_options.read_tier == kReadAllTier &&
+      !read_options.ignore_range_deletions &&
+      read_options.timestamp == nullptr &&
+      user_comparator()->timestamp_size() == 0) {
+    latest_value_cache = cfd_->index_cf_latest_value_cache();
+  }
+  if (latest_value_cache != nullptr) {
+    // Only the enabled path pays for remembering the batch layout; the default
+    // path keeps the native MultiGet structure unchanged.
+    for (auto iter = range->begin(); iter != range->end(); ++iter) {
+      all_keys.push_back(&(*iter));
+      all_key_indices.push_back(iter.index());
+    }
+    for (size_t i = 0; i < all_keys.size(); ++i) {
+      KeyContext* key_context = all_keys[i];
+      if (key_context->value == nullptr || key_context->columns != nullptr ||
+          key_context->timestamp != nullptr ||
+          key_context->max_covering_tombstone_seq != 0 ||
+          !key_context->s->ok()) {
+        continue;
+      }
+      bool cached_found = false;
+      bool admit_on_miss = false;
+      const bool cache_hit = latest_value_cache->Lookup(
+          GetVersionNumber(), key_context->ukey_without_ts, &cached_found,
+          [&](const Slice& cached_value) {
+            if (range->GetValueSize() + cached_value.size() >
+                read_options.value_size_soft_limit) {
+              return false;
+            }
+            key_context->value->PinSelf(cached_value);
+            return true;
+          },
+          &admit_on_miss);
+      if (!cache_hit) {
+        if (admit_on_miss) {
+          cache_admit_mask |= (uint64_t{1} << all_key_indices[i]);
+        }
+        continue;
+      }
+      cache_hit_mask |= (uint64_t{1} << all_key_indices[i]);
+      TEST_SYNC_POINT_CALLBACK("IndexCfLatestValueCache::MultiGetHit",
+                               &cached_found);
+      if (cached_found) {
+        *(key_context->s) = Status::OK();
+        key_context->is_blob_index = false;
+        range->AddValueSize(key_context->value->size());
+      } else {
+        *(key_context->s) = Status::NotFound();
+      }
+    }
+    for (auto iter = range->begin(); iter != range->end(); ++iter) {
+      if (cache_hit_mask & (uint64_t{1} << iter.index())) {
+        range->MarkKeyDone(iter);
+      }
+    }
+    if (range->empty()) {
+      // A fully cached batch needs no GetContext, blob state, file picker or
+      // per-file lookup. DBImpl::MultiGetImpl still performs its accounting
+      // and returns the statuses/values already written here.
+      return;
+    }
+  }
 
   // Pin blocks that we read to hold merge operands
   if (merge_operator_) {
@@ -2570,11 +3459,13 @@ void Version::MultiGet(const ReadOptions& read_options, MultiGetRange* range,
 #endif  // USE_COROUTINES
   {
     MultiGetRange file_picker_range(*range, range->begin(), range->end());
-    FilePickerMultiGet fp(&file_picker_range, &storage_info_.level_files_brief_,
-                          storage_info_.num_non_empty_levels_,
-                          &storage_info_.file_indexer_, user_comparator(),
-                          internal_comparator());
-    FdWithKeyRange* f = fp.GetNextFileInLevel();
+    FilePickerMultiGet fp(
+        &file_picker_range, &storage_info_.level_files_brief_,
+        storage_info_.num_non_empty_levels_, &storage_info_.file_indexer_,
+        user_comparator(), internal_comparator(),
+        &storage_info_.level_key_routes_);
+    FdWithKeyRange* f =
+        file_picker_range.empty() ? nullptr : fp.GetNextFileInLevel();
     uint64_t num_index_read = 0;
     uint64_t num_filter_read = 0;
     uint64_t num_sst_read = 0;
@@ -2775,6 +3666,43 @@ void Version::MultiGet(const ReadOptions& read_options, MultiGetRange* range,
     range->MarkKeyDone(iter);
     *(iter->s) = s;
   }
+
+  // Populate the cache only from final native results of this Version. Keys
+  // served from the cache are skipped, merge results are left out, and an
+  // error anywhere in the batch disables all inserts for this call.
+  if (latest_value_cache != nullptr && s.ok() &&
+      range->GetValueSize() <= read_options.value_size_soft_limit) {
+    for (size_t i = 0; i < all_keys.size(); ++i) {
+      const size_t key_index = all_key_indices[i];
+      const uint64_t key_bit = uint64_t{1} << key_index;
+      if ((cache_hit_mask & key_bit) != 0 ||
+          (cache_admit_mask & key_bit) == 0) {
+        // Value hit, or first observation that was not admitted yet.
+        continue;
+      }
+      KeyContext* key_context = all_keys[i];
+      if (key_context->value == nullptr || key_context->columns != nullptr ||
+          key_context->timestamp != nullptr ||
+          key_context->get_context == nullptr) {
+        continue;
+      }
+      const GetContext::GetState state = key_context->get_context->State();
+      if (key_context->s->ok() && state == GetContext::kFound &&
+          key_context->value->size() <= read_options.value_size_soft_limit) {
+        latest_value_cache->Insert(GetVersionNumber(),
+                                   key_context->ukey_without_ts,
+                                   /*found=*/true, *key_context->value);
+        TEST_SYNC_POINT("IndexCfLatestValueCache::MultiGetInsertFound");
+      } else if (key_context->s->IsNotFound() &&
+                 (state == GetContext::kNotFound ||
+                  state == GetContext::kDeleted)) {
+        latest_value_cache->Insert(GetVersionNumber(),
+                                   key_context->ukey_without_ts,
+                                   /*found=*/false, Slice());
+        TEST_SYNC_POINT("IndexCfLatestValueCache::MultiGetInsertNotFound");
+      }
+    }
+  }
 }
 
 #ifdef USE_COROUTINES
@@ -2898,10 +3826,11 @@ Status Version::MultiGetAsync(
   std::unordered_map<int, std::tuple<uint64_t, uint64_t, uint64_t>> mget_stats;
 
   // Create the initial batch with the input range
-  batches.emplace_back(range, &storage_info_.level_files_brief_,
-                       storage_info_.num_non_empty_levels_,
-                       &storage_info_.file_indexer_, user_comparator(),
-                       internal_comparator());
+  batches.emplace_back(
+      range, &storage_info_.level_files_brief_,
+      storage_info_.num_non_empty_levels_, &storage_info_.file_indexer_,
+      user_comparator(), internal_comparator(),
+      &storage_info_.level_key_routes_);
   to_process.emplace_back(0);
 
   while (!to_process.empty()) {
@@ -3026,7 +3955,9 @@ void VersionStorageInfo::GenerateLevelFilesBrief() {
 
 void VersionStorageInfo::PrepareForVersionAppend(
     const ImmutableOptions& immutable_options,
-    const MutableCFOptions& mutable_cf_options, bool prepare_index_l0_run) {
+    const MutableCFOptions& mutable_cf_options, bool prepare_index_l0_run,
+    bool prepare_l0_interval_route, bool prepare_level_key_routes,
+    bool prepare_cudesc_cu_file_route) {
   ComputeCompensatedSizes();
   UpdateNumNonEmptyLevels();
   CalculateBaseBytes(immutable_options, mutable_cf_options);
@@ -3034,6 +3965,9 @@ void VersionStorageInfo::PrepareForVersionAppend(
   GenerateFileIndexer();
   GenerateLevelFilesBrief();
   GenerateLevel0NonOverlapping(prepare_index_l0_run);
+  GenerateL0IntervalRoute(prepare_l0_interval_route);
+  GenerateLevelKeyRoutes(prepare_level_key_routes);
+  GenerateCudescCuFileRoute(prepare_cudesc_cu_file_route);
   if (!immutable_options.allow_ingest_behind) {
     GenerateBottommostFiles();
   }
@@ -3050,14 +3984,21 @@ void Version::PrepareAppend(const MutableCFOptions& mutable_cf_options,
     UpdateAccumulatedStats();
   }
 
-  storage_info_.PrepareForVersionAppend(
-      *cfd_->ioptions(), mutable_cf_options,
+  const bool prepare_index_l0_run =
       ((cfd_->GetName() == "index" &&
         cfd_->ioptions()->enable_index_cf_acceleration) ||
        (cfd_->GetName() == "cudesc" &&
         cfd_->ioptions()->enable_cudesc_cf_acceleration &&
         cfd_->user_comparator() == BytewiseComparator())) &&
-          cfd_->user_comparator()->timestamp_size() == 0);
+      cfd_->user_comparator()->timestamp_size() == 0;
+  storage_info_.PrepareForVersionAppend(
+      *cfd_->ioptions(), mutable_cf_options, prepare_index_l0_run,
+      prepare_index_l0_run &&
+          cfd_->ioptions()->enable_index_cudesc_l0_interval_route,
+      prepare_index_l0_run &&
+          cfd_->ioptions()->enable_index_cudesc_level_route,
+      prepare_index_l0_run && cfd_->GetName() == "cudesc" &&
+          cfd_->ioptions()->enable_cudesc_cf_cu_file_route);
 }
 
 bool Version::MaybeInitializeFileMetaData(FileMetaData* file_meta) {
@@ -3080,6 +4021,14 @@ bool Version::MaybeInitializeFileMetaData(FileMetaData* file_meta) {
   file_meta->raw_value_size = tp->raw_value_size;
   file_meta->raw_key_size = tp->raw_key_size;
   file_meta->num_range_deletions = tp->num_range_deletions;
+  if (tp->num_range_deletions == 0 && file_meta->cudesc_column_fences.empty()) {
+    const auto fence_it =
+        tp->user_collected_properties.find("cudesc.column_cu_fences");
+    if (fence_it != tp->user_collected_properties.end()) {
+      DecodeCudescColumnCuFences(fence_it->second,
+                                 &file_meta->cudesc_column_fences);
+    }
+  }
   return true;
 }
 
@@ -4075,6 +5024,342 @@ void VersionStorageInfo::GenerateLevel0NonOverlapping(bool prepare_index_l0_run)
               index_l0_run_.files);
     index_l0_run_.num_files = count;
   }
+}
+
+void VersionStorageInfo::GenerateL0IntervalRoute(bool prepare_l0_route) {
+  l0_interval_route_ = L0IntervalRoute();
+  if (!prepare_l0_route || level_files_brief_.size() == 0 ||
+      user_comparator_->timestamp_size() != 0) {
+    return;
+  }
+  const size_t count = level_files_brief_[0].num_files;
+  if (count < 2) {
+    return;
+  }
+  const FdWithKeyRange* source = level_files_brief_[0].files;
+  uint32_t* order = reinterpret_cast<uint32_t*>(
+      arena_.AllocateAligned(count * sizeof(uint32_t)));
+  for (size_t i = 0; i < count; ++i) {
+    order[i] = static_cast<uint32_t>(i);
+  }
+  std::stable_sort(order, order + count,
+                   [this, source](uint32_t a, uint32_t b) {
+                     int cmp = user_comparator_->CompareWithoutTimestamp(
+                         ExtractUserKey(source[a].smallest_key),
+                         ExtractUserKey(source[b].smallest_key));
+                     if (cmp != 0) return cmp < 0;
+                     cmp = user_comparator_->CompareWithoutTimestamp(
+                         ExtractUserKey(source[a].largest_key),
+                         ExtractUserKey(source[b].largest_key));
+                     if (cmp != 0) return cmp < 0;
+                     return a < b;
+                   });
+
+  size_t leaf_count = 1;
+  while (leaf_count < count) {
+    leaf_count <<= 1;
+  }
+  uint32_t* max_tree = reinterpret_cast<uint32_t*>(
+      arena_.AllocateAligned(2 * leaf_count * sizeof(uint32_t)));
+  for (size_t i = 0; i < 2 * leaf_count; ++i) {
+    max_tree[i] = kL0RouteEmpty;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    max_tree[leaf_count + i] = static_cast<uint32_t>(i);
+  }
+  const auto larger = [this, source, order](uint32_t a, uint32_t b) {
+    if (a == kL0RouteEmpty) return b;
+    if (b == kL0RouteEmpty) return a;
+    const Slice a_key = ExtractUserKey(source[order[a]].largest_key);
+    const Slice b_key = ExtractUserKey(source[order[b]].largest_key);
+    return user_comparator_->CompareWithoutTimestamp(a_key, b_key) >= 0 ? a : b;
+  };
+  for (size_t i = leaf_count - 1; i > 0; --i) {
+    max_tree[i] = larger(max_tree[2 * i], max_tree[2 * i + 1]);
+  }
+  const Slice* min_largest = nullptr;
+  const Slice* max_smallest = nullptr;
+  for (size_t i = 0; i < count; ++i) {
+    const Slice largest = ExtractUserKey(source[i].largest_key);
+    if (min_largest == nullptr ||
+        user_comparator_->CompareWithoutTimestamp(
+            largest, ExtractUserKey(*min_largest)) < 0) {
+      min_largest = &source[i].largest_key;
+    }
+    const Slice smallest = ExtractUserKey(source[i].smallest_key);
+    if (max_smallest == nullptr ||
+        user_comparator_->CompareWithoutTimestamp(
+            smallest, ExtractUserKey(*max_smallest)) > 0) {
+      max_smallest = &source[i].smallest_key;
+    }
+  }
+  l0_interval_route_.min_largest = min_largest;
+  l0_interval_route_.max_smallest = max_smallest;
+  l0_interval_route_.num_files = count;
+  l0_interval_route_.source_files = source;
+  l0_interval_route_.order = order;
+  l0_interval_route_.max_tree = max_tree;
+  l0_interval_route_.tree_leaf_count = leaf_count;
+  l0_interval_route_.built = true;
+}
+
+void VersionStorageInfo::GenerateLevelKeyRoutes(bool prepare_level_routes) {
+  level_key_routes_.clear();
+  level_key_routes_.resize(num_levels_);
+  if (!prepare_level_routes || user_comparator_->timestamp_size() != 0 ||
+      level_files_brief_.size() <= 1) {
+    return;
+  }
+
+  constexpr size_t kBoundsBytes =
+      (LevelKeyRoute::kNumBuckets + 1) * sizeof(uint32_t);
+  const auto choose_window = [](const FdWithKeyRange* files, size_t begin,
+                                size_t end, uint32_t* best_offset,
+                                bool* reverse_code) {
+    if (end <= begin) {
+      return end - begin;
+    }
+    const Slice first_user = ExtractUserKey(files[begin].largest_key);
+    const Slice last_user = ExtractUserKey(files[end - 1].largest_key);
+    if (first_user.empty() || last_user.empty()) {
+      return end - begin;
+    }
+    size_t common = 0;
+    const size_t common_limit = std::min(first_user.size(), last_user.size());
+    while (common < common_limit && first_user[common] == last_user[common]) {
+      ++common;
+    }
+    const size_t max_key = std::max(first_user.size(), last_user.size());
+    if (common + 2 > max_key) {
+      return end - begin;
+    }
+    size_t best_run = end - begin + 1;
+    const uint32_t last_candidate =
+        static_cast<uint32_t>(std::min<size_t>(common + 4, max_key - 2));
+    for (uint32_t offset = static_cast<uint32_t>(common);
+         offset <= last_candidate; ++offset) {
+      bool nondecreasing = true;
+      bool nonincreasing = true;
+      uint32_t previous_raw = LevelRouteWindowCode(first_user, offset, false);
+      for (size_t i = begin + 1; i < end; ++i) {
+        const uint32_t raw = LevelRouteWindowCode(
+            ExtractUserKey(files[i].largest_key), offset, false);
+        if (raw < previous_raw) {
+          nondecreasing = false;
+        }
+        if (raw > previous_raw) {
+          nonincreasing = false;
+        }
+        previous_raw = raw;
+      }
+      if (!nondecreasing && !nonincreasing) {
+        continue;
+      }
+      const bool reverse = nonincreasing && !nondecreasing;
+      size_t run = 0;
+      size_t max_run = 0;
+      uint32_t previous_code =
+          LevelRouteWindowCode(first_user, offset, reverse);
+      for (size_t i = begin; i < end; ++i) {
+        const uint32_t code = LevelRouteWindowCode(
+            ExtractUserKey(files[i].largest_key), offset, reverse);
+        if (i == begin || code == previous_code) {
+          ++run;
+        } else {
+          previous_code = code;
+          run = 1;
+        }
+        max_run = std::max(max_run, run);
+      }
+      if (max_run < best_run) {
+        best_run = max_run;
+        *best_offset = offset;
+        *reverse_code = reverse;
+      }
+    }
+    return best_run;
+  };
+
+  for (int level = 1; level < num_non_empty_levels_; ++level) {
+    const ROCKSDB_NAMESPACE::LevelFilesBrief& brief = level_files_brief_[level];
+    const size_t count = brief.num_files;
+    if (count < 8) {
+      continue;
+    }
+    const FdWithKeyRange* files = brief.files;
+    LevelKeyRoute& route = level_key_routes_[level];
+    route.num_files = count;
+    route.files = files;
+
+    uint32_t global_offset = 0;
+    bool global_reverse = false;
+    const size_t global_run =
+        choose_window(files, 0, count, &global_offset, &global_reverse);
+    if (global_run < count) {
+      uint32_t* bounds =
+          reinterpret_cast<uint32_t*>(arena_.AllocateAligned(kBoundsBytes));
+      size_t file = 0;
+      for (uint32_t bucket = 0; bucket <= LevelKeyRoute::kNumBuckets;
+           ++bucket) {
+        while (file < count &&
+               LevelRouteWindowCode(ExtractUserKey(files[file].largest_key),
+                                    global_offset, global_reverse) < bucket) {
+          ++file;
+        }
+        bounds[bucket] = static_cast<uint32_t>(file);
+      }
+      route.bucket_bounds = bounds;
+      route.window_offset = global_offset;
+      route.reverse_code = global_reverse;
+      route.built = true;
+    }
+  }
+}
+
+void VersionStorageInfo::GenerateCudescCuFileRoute(
+    bool prepare_cudesc_cu_route) {
+  cudesc_cu_file_route_ = CudescCuFileRoute();
+  if (!prepare_cudesc_cu_route || level_files_brief_.empty() ||
+      user_comparator_->timestamp_size() != 0) {
+    return;
+  }
+  cudesc_cu_file_route_.levels.resize(level_files_brief_.size());
+  size_t total_entries = 0;
+  // L0 is the only level where the ordinary loop visits every overlapping
+  // file. L1+ is sorted and non-overlapping, so binary search plus the
+  // per-file fence/block directory is already optimal; building CU entries
+  // for those levels only adds Version memory and rebuild cost.
+  for (size_t level = 0; level < level_files_brief_.size() && level == 0;
+       ++level) {
+    const ROCKSDB_NAMESPACE::LevelFilesBrief& brief = level_files_brief_[level];
+    CudescCuLevelRoute& route = cudesc_cu_file_route_.levels[level];
+    route.files = brief.files;
+    route.num_files = brief.num_files;
+    if (brief.num_files == 0) {
+      continue;
+    }
+    for (size_t i = 0; i < brief.num_files; ++i) {
+      const FdWithKeyRange& file = brief.files[i];
+      if (file.file_metadata == nullptr) {
+        route.unknown_files.push_back(static_cast<uint32_t>(i));
+        continue;
+      }
+      if (!file.file_metadata->cudesc_column_fences.empty()) {
+        const Slice smallest = ExtractUserKey(file.smallest_key);
+        const Slice largest = ExtractUserKey(file.largest_key);
+        const auto& fences = file.file_metadata->cudesc_column_fences;
+        if (smallest.size() != 24 || largest.size() != 24 ||
+            memcmp(smallest.data(), fences.front().column.data(), 20) != 0 ||
+            memcmp(largest.data(), fences.back().column.data(), 20) != 0) {
+          // Do not trust a list that does not agree with the file's own
+          // smallest/largest column prefixes.
+          route.unknown_files.push_back(static_cast<uint32_t>(i));
+          continue;
+        }
+        for (const auto& fence : file.file_metadata->cudesc_column_fences) {
+          if (fence.min_cu > fence.max_cu ||
+              total_entries >= CudescCuFileRoute::kMaxEntries) {
+            cudesc_cu_file_route_.disabled = true;
+            cudesc_cu_file_route_.levels.clear();
+            return;
+          }
+          CudescCuRouteEntry entry;
+          entry.column = fence.column;
+          entry.min_cu = fence.min_cu;
+          entry.max_cu = fence.max_cu;
+          entry.file_index = static_cast<uint32_t>(i);
+          route.entries.push_back(entry);
+          ++total_entries;
+        }
+        continue;
+      }
+      CudescColumnCuFence derived;
+      if (DeriveSingleColumnCudescFence(ExtractUserKey(file.smallest_key),
+                                        ExtractUserKey(file.largest_key),
+                                        &derived)) {
+        if (total_entries >= CudescCuFileRoute::kMaxEntries) {
+          cudesc_cu_file_route_.disabled = true;
+          cudesc_cu_file_route_.levels.clear();
+          return;
+        }
+        CudescCuRouteEntry entry;
+        entry.column = derived.column;
+        entry.min_cu = derived.min_cu;
+        entry.max_cu = derived.max_cu;
+        entry.file_index = static_cast<uint32_t>(i);
+        route.entries.push_back(entry);
+        ++total_entries;
+      } else {
+        // Mixed/legacy file: keep it as a candidate. It is checked against its
+        // complete key bounds by PointFiles or keeps the whole level eligible.
+        route.unknown_files.push_back(static_cast<uint32_t>(i));
+      }
+    }
+    std::sort(route.entries.begin(), route.entries.end(),
+              [](const CudescCuRouteEntry& a, const CudescCuRouteEntry& b) {
+                const int cmp = memcmp(a.column.data(), b.column.data(), 20);
+                if (cmp != 0) return cmp < 0;
+                if (a.min_cu != b.min_cu) return a.min_cu < b.min_cu;
+                return a.file_index < b.file_index;
+              });
+    // Group the sorted entries by exact 20-byte column once, so a query only
+    // binary-searches the few unique columns and then works inside one small
+    // [first_entry, count) range.
+    route.min_cus.resize(route.entries.size());
+    route.max_cus.resize(route.entries.size());
+    for (size_t i = 0; i < route.entries.size(); ++i) {
+      route.min_cus[i] = route.entries[i].min_cu;
+      route.max_cus[i] = route.entries[i].max_cu;
+    }
+    for (size_t i = 0; i < route.entries.size();) {
+      size_t j = i + 1;
+      while (j < route.entries.size() &&
+             memcmp(route.entries[i].column.data(),
+                    route.entries[j].column.data(), 20) == 0) {
+        ++j;
+      }
+      CudescCuLevelRoute::ColumnRange column;
+      column.column = route.entries[i].column;
+      column.column_id = DecodeCudescColumnId(column.column.data() + 16);
+      column.first_entry = static_cast<uint32_t>(i);
+      column.entry_count = static_cast<uint32_t>(j - i);
+      column.disjoint = true;
+      for (size_t k = i; k + 1 < j; ++k) {
+        if (route.entries[k].max_cu >= route.entries[k + 1].min_cu) {
+          column.disjoint = false;
+          break;
+        }
+      }
+      route.columns.push_back(column);
+      i = j;
+    }
+    if (!route.columns.empty()) {
+      route.single_relation = true;
+      memcpy(route.relation.data(), route.columns.front().column.data(),
+             route.relation.size());
+      for (const auto& column : route.columns) {
+        if (memcmp(column.column.data(), route.relation.data(),
+                   route.relation.size()) != 0) {
+          route.single_relation = false;
+          break;
+        }
+      }
+    }
+    if (!route.entries.empty()) {
+      size_t leaves = 1;
+      while (leaves < route.entries.size()) leaves <<= 1;
+      route.max_tree.assign(2 * leaves, 0);
+      route.tree_leaf_count = static_cast<uint32_t>(leaves);
+      for (size_t i = 0; i < route.entries.size(); ++i) {
+        route.max_tree[leaves + i] = route.entries[i].max_cu;
+      }
+      for (size_t i = leaves - 1; i > 0; --i) {
+        route.max_tree[i] =
+            std::max(route.max_tree[2 * i], route.max_tree[2 * i + 1]);
+      }
+    }
+  }
+  cudesc_cu_file_route_.built = true;
 }
 
 void VersionStorageInfo::GenerateBottommostFiles() {
@@ -6286,9 +7571,11 @@ Status VersionSet::DumpManifest(Options& options, std::string& dscname,
       dscname, options.env->GetFileSystem().get(), &column_families);
   if (!s.ok()) {
     if (verbose) {
-      fprintf(stderr, "Error in processing file %s %s. Force setting column families to {default, index, delta, cudesc}\n",
+      fprintf(stderr,
+              "Error in processing file %s %s. Force setting column families "
+              "to {default, index, delta, cudesc}\n",
               dscname.c_str(), s.ToString().c_str());
-      column_families = { "default", "index", "delta", "cudesc" };
+      column_families = {"default", "index", "delta", "cudesc"};
     }
     return s;
   }

@@ -24,6 +24,7 @@
 #include "table/block_based/block_cache.h"
 #include "table/block_based/block_type.h"
 #include "table/block_based/cachable_entry.h"
+#include "table/block_based/cudesc_block_fence.h"
 #include "table/block_based/filter_block.h"
 #include "table/block_based/uncompression_dict_reader.h"
 #include "table/format.h"
@@ -140,6 +141,11 @@ class BlockBasedTable : public TableReader {
              GetContext* get_context, const SliceTransform* prefix_extractor,
              bool skip_filters = false) override;
 
+  bool FilterKeyMayMatch(const ReadOptions& read_options,
+                         const Slice& internal_key,
+                         const SliceTransform* prefix_extractor,
+                         bool* checked) override;
+
   Status MultiGetFilter(const ReadOptions& read_options,
                         const SliceTransform* prefix_extractor,
                         MultiGetRange* mget_range) override;
@@ -186,6 +192,11 @@ class BlockBasedTable : public TableReader {
 
   std::shared_ptr<const TableProperties> GetTableProperties() const override;
 
+  bool CudescCuMayMatch(uint32_t cu) const override;
+
+  bool CudescCuRangeMayMatch(uint32_t lower_cu,
+                             uint32_t upper_cu) const override;
+
   size_t ApproximateMemoryUsage() const override;
 
   // convert SST file to a human readable form
@@ -217,8 +228,11 @@ class BlockBasedTable : public TableReader {
         IndexBlockIter* iter, GetContext* get_context,
         BlockCacheLookupContext* lookup_context) = 0;
 
-    virtual bool GetPointBlock(const Slice& /*key*/, IndexValue* /*value*/,
-                               uint32_t* /*ordinal*/) { return false; }
+    virtual bool GetPointBlock(const ReadOptions& /*read_options*/,
+                               const Slice& /*key*/, IndexValue* /*value*/,
+                               uint32_t* /*ordinal*/) {
+      return false;
+    }
 
     // Report an approximation of how much memory has been used other than
     // memory that was allocated in block cache.
@@ -436,7 +450,8 @@ class BlockBasedTable : public TableReader {
                              const SliceTransform* prefix_extractor,
                              GetContext* get_context,
                              BlockCacheLookupContext* lookup_context,
-                             Env::IOPriority rate_limiter_priority) const;
+                             Env::IOPriority rate_limiter_priority,
+                             bool* filter_checked = nullptr) const;
 
   void FullFilterKeysMayMatch(FilterBlockReader* filter, MultiGetRange* range,
                               const bool no_io,
@@ -464,6 +479,10 @@ class BlockBasedTable : public TableReader {
                            InternalIterator* meta_iter,
                            const InternalKeyComparator& internal_comparator,
                            BlockCacheLookupContext* lookup_context);
+  // Builds the optional resident cudesc CU -> data-block directory from the
+  // complete INDEX keys. Failure is non-fatal and simply leaves the ordinary
+  // index path in place.
+  void BuildCudescBlockFence(BlockCacheLookupContext* lookup_context);
   Status PrefetchIndexAndFilterBlocks(
       const ReadOptions& ro, FilePrefetchBuffer* prefetch_buffer,
       InternalIterator* meta_iter, BlockBasedTable* new_table,
@@ -574,6 +593,12 @@ struct BlockBasedTable::Rep {
   BlockHandle compression_dict_handle;
 
   std::shared_ptr<const TableProperties> table_properties;
+  // Parsed from the cudesc CU fence table properties. A missing or invalid
+  // property leaves this false and keeps every file eligible.
+  bool cudesc_cu_fence_valid = false;
+  uint32_t cudesc_cu_min = 0;
+  uint32_t cudesc_cu_max = 0;
+  std::unique_ptr<CudescBlockFence> cudesc_block_fence;
   BlockBasedTableOptions::IndexType index_type;
   bool whole_key_filtering;
   bool prefix_filtering;

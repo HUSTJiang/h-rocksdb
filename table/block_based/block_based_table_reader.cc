@@ -52,7 +52,6 @@
 #include "table/block_based/block.h"
 #include "table/block_based/block_based_table_factory.h"
 #include "table/block_based/block_based_table_iterator.h"
-#include "table/block_based/block_based_table_iterator.h"
 #include "table/block_based/block_prefix_index.h"
 #include "table/block_based/block_type.h"
 #include "table/block_based/delta_cu_consume.h"
@@ -565,9 +564,8 @@ namespace {
 class DeltaCuDirectoryProvider {
  public:
   virtual ~DeltaCuDirectoryProvider() = default;
-  virtual Status SeekDataDirectory(InternalIterator* data,
-                                    const Slice& target, bool fill_cache,
-                                    bool* positioned) const = 0;
+  virtual Status SeekDataDirectory(InternalIterator* data, const Slice& target,
+                                   bool fill_cache, bool* positioned) const = 0;
   // Conservative metadata test only. False proves that no consume record can
   // precede the current data candidate in this seek direction.
   virtual bool GetConsumeSeekBound(const Slice& target, bool reverse,
@@ -579,11 +577,12 @@ class DeltaCuDirectoryProvider {
 // child must answer upper-bound queries even after becoming invalid.
 class DeltaCuSstIterator final : public InternalIterator {
  public:
-  DeltaCuSstIterator(const InternalKeyComparator& cmp, InternalIterator* data,
-                     InternalIterator* consume, bool arena, bool fill_cache,
-                     const DeltaCuDirectoryProvider* directory_provider = nullptr,
-                     std::unique_ptr<ReadOptions> data_options = nullptr,
-                     bool internal_async = false)
+  DeltaCuSstIterator(
+      const InternalKeyComparator& cmp, InternalIterator* data,
+      InternalIterator* consume, bool arena, bool fill_cache,
+      const DeltaCuDirectoryProvider* directory_provider = nullptr,
+      std::unique_ptr<ReadOptions> data_options = nullptr,
+      bool internal_async = false)
       : cmp_(cmp),
         arena_(arena),
         fill_cache_(fill_cache),
@@ -612,19 +611,19 @@ class DeltaCuSstIterator final : public InternalIterator {
   bool IsValuePinned() const override {
     return children_[current_].IsValuePinned();
   }
-  Status GetConsumeHistory(
-      const Slice& user_key, SequenceNumber sequence,
-      std::vector<MemTableRep::ConsumeSpan>* spans,
-      bool* found) const override {
+  Status GetConsumeHistory(const Slice& user_key, SequenceNumber sequence,
+                           std::vector<MemTableRep::ConsumeSpan>* spans,
+                           bool* found) const override {
     spans->clear();
     *found = false;
     if (children_[1].iter() == nullptr) return Status::OK();
     return children_[1].iter()->GetConsumeHistory(user_key, sequence, spans,
                                                   found);
   }
-  Status GetLatestConsumeSequence(
-      const Slice& user_key, SequenceNumber after, SequenceNumber through,
-      SequenceNumber* sequence, bool* found) const override {
+  Status GetLatestConsumeSequence(const Slice& user_key, SequenceNumber after,
+                                  SequenceNumber through,
+                                  SequenceNumber* sequence,
+                                  bool* found) const override {
     *found = false;
     if (children_[1].iter() == nullptr) return Status::OK();
     return children_[1].iter()->GetLatestConsumeSequence(
@@ -756,13 +755,16 @@ class DeltaCuSstIterator final : public InternalIterator {
     if (!resumed) {
       consume_bound_exists_ =
           directory_provider_ && directory_provider_->GetConsumeSeekBound(
-                                  target, reverse, &consume_bound_);
+                                     target, reverse, &consume_bound_);
     }
     bool anchored = false;
     if (!reverse && directory_provider_) {
       status_ = directory_provider_->SeekDataDirectory(
           children_[0].iter(), target, fill_cache_, &anchored);
-      if (!status_.ok()) { current_ = -1; return; }
+      if (!status_.ok()) {
+        current_ = -1;
+        return;
+      }
     }
     if (!anchored) {
       if (reverse)
@@ -872,7 +874,8 @@ class CUBlockCursor final : public InternalIterator {
     assert(cu.size() == cu_.size());
     memcpy(cu_.data(), cu.data(), cu_.size());
     std::string lower(cu.data(), cu.size());
-    lower_key_ = InternalKey(lower, kMaxSequenceNumber, kTypeValue).Encode().ToString();
+    lower_key_ =
+        InternalKey(lower, kMaxSequenceNumber, kTypeValue).Encode().ToString();
     std::string next(cu.data(), cu.size());
     next_key_valid_ = false;
     for (size_t i = next.size(); i > 0; --i) {
@@ -890,16 +893,25 @@ class CUBlockCursor final : public InternalIterator {
   }
   ~CUBlockCursor() override {
     if (child_) {
-      if (arena_) child_->~InternalIterator();
-      else delete child_;
+      if (arena_)
+        child_->~InternalIterator();
+      else
+        delete child_;
     }
   }
   bool Valid() const override {
-    return child_ && child_->Valid() && child_->key().size() >= cu_.size() + 8 &&
+    return child_ && child_->Valid() &&
+           child_->key().size() >= cu_.size() + 8 &&
            memcmp(child_->key().data(), cu_.data(), cu_.size()) == 0;
   }
-  Slice key() const override { assert(Valid()); return child_->key(); }
-  Slice value() const override { assert(Valid()); return child_->value(); }
+  Slice key() const override {
+    assert(Valid());
+    return child_->key();
+  }
+  Slice value() const override {
+    assert(Valid());
+    return child_->value();
+  }
   Status status() const override { return child_->status(); }
   bool IsKeyPinned() const override { return child_->IsKeyPinned(); }
   bool IsValuePinned() const override { return child_->IsValuePinned(); }
@@ -917,28 +929,34 @@ class CUBlockCursor final : public InternalIterator {
     return Valid() && child_->MayBeOutOfLowerBound();
   }
   IterBoundCheck UpperBoundCheckResult() override {
-    return Valid() ? child_->UpperBoundCheckResult() : IterBoundCheck::kOutOfBound;
+    return Valid() ? child_->UpperBoundCheckResult()
+                   : IterBoundCheck::kOutOfBound;
   }
   Status GetConsumeHistory(const Slice& user_key, SequenceNumber sequence,
                            std::vector<MemTableRep::ConsumeSpan>* spans,
                            bool* found) const override {
     return child_->GetConsumeHistory(user_key, sequence, spans, found);
   }
-  Status GetLatestConsumeSequence(
-      const Slice& user_key, SequenceNumber after, SequenceNumber through,
-      SequenceNumber* sequence, bool* found) const override {
-    return child_->GetLatestConsumeSequence(user_key, after, through,
-                                            sequence, found);
+  Status GetLatestConsumeSequence(const Slice& user_key, SequenceNumber after,
+                                  SequenceNumber through,
+                                  SequenceNumber* sequence,
+                                  bool* found) const override {
+    return child_->GetLatestConsumeSequence(user_key, after, through, sequence,
+                                            found);
   }
   bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const override {
     return child_->GetCurrentConsumeSpan(span);
   }
   void Seek(const Slice& target) override { child_->Seek(target); }
-  void SeekForPrev(const Slice& target) override { child_->SeekForPrev(target); }
+  void SeekForPrev(const Slice& target) override {
+    child_->SeekForPrev(target);
+  }
   void SeekToFirst() override { child_->Seek(lower_key_); }
   void SeekToLast() override {
-    if (next_key_valid_) child_->SeekForPrev(next_key_);
-    else child_->SeekToLast();
+    if (next_key_valid_)
+      child_->SeekForPrev(next_key_);
+    else
+      child_->SeekToLast();
   }
   void Next() override { child_->Next(); }
   bool NextAndGetResult(IterateResult* result) override {
@@ -1008,8 +1026,8 @@ class DeltaCuTableReader final : public BlockBasedTable,
   }
   bool GetConsumeSeekBound(const Slice& target, bool reverse,
                            std::string* bound) const override {
-    return consume_.GetSeekBound(target, reverse,
-                                 rep_->get_global_seqno(BlockType::kData), bound);
+    return consume_.GetSeekBound(
+        target, reverse, rep_->get_global_seqno(BlockType::kData), bound);
   }
   void MarkAsyncUnsupported() const override {
     async_supported_.store(false, std::memory_order_relaxed);
@@ -1030,7 +1048,8 @@ class DeltaCuTableReader final : public BlockBasedTable,
                       rep_->ioptions.fs->use_async_io() &&
                       !rep_->ioptions.allow_mmap_reads &&
                       options.read_tier != kBlockCacheTier;
-    const bool have_data = DataKeyMayMatch(options, key, prefix, skip_filters, context);
+    const bool have_data =
+        DataKeyMayMatch(options, key, prefix, skip_filters, context);
     std::unique_ptr<InternalIterator> point(consume_.NewIterator(
         this, rep_->internal_comparator, lookup, nullptr,
         rep_->get_global_seqno(BlockType::kData), &key, page_begin, page_end));
@@ -1042,15 +1061,16 @@ class DeltaCuTableReader final : public BlockBasedTable,
     Status status;
     if (have_data && directory_.data.NumPages()) {
       size_t index;
-      status = directory_.data.FindBound(this, lookup, Slice(key.data(), 28),
-          false, true, kDisableGlobalSequenceNumber, 0, SIZE_MAX,
-          &directory_lookup, &index);
+      status = directory_.data.FindBound(
+          this, lookup, Slice(key.data(), 28), false, true,
+          kDisableGlobalSequenceNumber, 0, SIZE_MAX, &directory_lookup, &index);
       if (!status.ok()) {
         if (status.IsIncomplete()) context->MarkKeyMayExist();
         return status;
       }
       if (index < directory_.data.NumPages()) {
-        status = directory_.data.GetPage(this, lookup, index, &directory_lookup, &block);
+        status = directory_.data.GetPage(this, lookup, index, &directory_lookup,
+                                         &block);
         if (!status.ok()) {
           if (status.IsIncomplete()) context->MarkKeyMayExist();
           return status;
@@ -1071,8 +1091,9 @@ class DeltaCuTableReader final : public BlockBasedTable,
       }
       auto* iter = NewDataBlockIterator<DataBlockIter>(
           lookup, block->handle, static_cast<DataBlockIter*>(data.get()),
-          BlockType::kData, context, &cache_context, prefetcher.prefetch_buffer(),
-          false, first_pass && lookup.async_io, status);
+          BlockType::kData, context, &cache_context,
+          prefetcher.prefetch_buffer(), false, first_pass && lookup.async_io,
+          status);
       if (!data) data.reset(iter);
       pending = status.IsTryAgain();
       if (!pending && status.ok()) iter->Seek(key);
@@ -1083,14 +1104,17 @@ class DeltaCuTableReader final : public BlockBasedTable,
       read_exact(true);
       TEST_SYNC_POINT("DeltaCuTableReader::Get:DirectoryAnchor");
     } else {
-      data.reset(BlockBasedTable::NewIterator(
-          lookup, prefix, nullptr, true, TableReaderCaller::kUserGet));
+      data.reset(BlockBasedTable::NewIterator(lookup, prefix, nullptr, true,
+                                              TableReaderCaller::kUserGet));
       native = true;
-      static_cast<BlockBasedTableIterator*>(data.get())->BeginInternalAsyncSeek();
+      static_cast<BlockBasedTableIterator*>(data.get())
+          ->BeginInternalAsyncSeek();
       data->Seek(key);
       pending = data->status().IsTryAgain();
     }
-    if (pending) { TEST_SYNC_POINT("DeltaCuTableReader::Get:DataPending"); }
+    if (pending) {
+      TEST_SYNC_POINT("DeltaCuTableReader::Get:DataPending");
+    }
     point->Seek(key);
     if (exact_block) {
       if (pending) read_exact(false);
@@ -1113,7 +1137,8 @@ class DeltaCuTableReader final : public BlockBasedTable,
         static_cast<BlockBasedTableIterator*>(data.get())->ResetDataIter();
         data->Seek(key);
       }
-      static_cast<BlockBasedTableIterator*>(data.get())->FinishInternalAsyncSeek();
+      static_cast<BlockBasedTableIterator*>(data.get())
+          ->FinishInternalAsyncSeek();
     }
     lookup.async_io = false;
     if (!point->status().ok()) {
@@ -1124,8 +1149,11 @@ class DeltaCuTableReader final : public BlockBasedTable,
       if (data->status().IsIncomplete()) context->MarkKeyMayExist();
       return data->status();
     }
-    if (point->Valid()) { TEST_SYNC_POINT("DeltaCuTableReader::Get:ConsumePointValid"); }
-    DeltaCuSstIterator merged(rep_->internal_comparator,
+    if (point->Valid()) {
+      TEST_SYNC_POINT("DeltaCuTableReader::Get:ConsumePointValid");
+    }
+    DeltaCuSstIterator merged(
+        rep_->internal_comparator,
         new CUBlockCursor(Slice(key.data(), 16), data.release(), false),
         point.release(), false, lookup.fill_cache);
     merged.SeekWithPositionedChildren();
@@ -1134,13 +1162,14 @@ class DeltaCuTableReader final : public BlockBasedTable,
       status = ParseInternalKey(merged.key(), &parsed, false);
       if (!status.ok()) return status;
       bool matched = false;
-      if (!context->SaveValue(parsed, merged.value(), &matched, nullptr) || !matched)
+      if (!context->SaveValue(parsed, merged.value(), &matched, nullptr) ||
+          !matched)
         break;
     }
     return merged.status();
   }
-  Status SeekDataDirectory(InternalIterator* data, const Slice& target,
-                      bool, bool* positioned) const override {
+  Status SeekDataDirectory(InternalIterator* data, const Slice& target, bool,
+                           bool* positioned) const override {
     *positioned = false;
     // Delta full user keys are 28B (36B internal). All bench/production Delta
     // Seeks are 20B prefixes (28B internal, prefix_same_as_start) for per-row
@@ -1152,8 +1181,7 @@ class DeltaCuTableReader final : public BlockBasedTable,
     // non-full keys falls back to native index+data binary search, which is
     // correct (same keys/snapshots/merge) and faster for prefixes. Full-key
     // Gets (if any in future) still use the directory.
-    if (target.size() != 36 || !directory_.data.NumPages())
-      return Status::OK();
+    if (target.size() != 36 || !directory_.data.NumPages()) return Status::OK();
     // An iterator can start the native async DATA read immediately on a cold
     // metadata miss. Never serialize a speculative directory I/O before it.
     ReadOptions options;
@@ -1162,7 +1190,8 @@ class DeltaCuTableReader final : public BlockBasedTable,
     DeltaCuConsumePages::Lookup lookup;
     size_t index;
     auto status = directory_.data.FindBound(this, options, target, false, false,
-        kDisableGlobalSequenceNumber, 0, SIZE_MAX, &lookup, &index);
+                                            kDisableGlobalSequenceNumber, 0,
+                                            SIZE_MAX, &lookup, &index);
     if (!status.ok()) return status.IsIncomplete() ? Status::OK() : status;
     if (index == directory_.data.NumPages()) return Status::OK();
     const DeltaCuPage* page;
@@ -1171,9 +1200,12 @@ class DeltaCuTableReader final : public BlockBasedTable,
     std::array<char, 28> first, last;
     memcpy(first.data(), page->first.data(), 28);
     memcpy(last.data(), page->last.data(), 28);
-    const bool used = static_cast<BlockBasedTableIterator*>(data)
-        ->SeekFromDataBlockAnchor(page->handle, target, &first, &last, true);
-    if (used) { TEST_SYNC_POINT("DeltaCuTableReader::IteratorDataDirectory:Hit"); }
+    const bool used =
+        static_cast<BlockBasedTableIterator*>(data)->SeekFromDataBlockAnchor(
+            page->handle, target, &first, &last, true);
+    if (used) {
+      TEST_SYNC_POINT("DeltaCuTableReader::IteratorDataDirectory:Hit");
+    }
     *positioned = used;
     return Status::OK();
   }
@@ -1204,8 +1236,9 @@ class DeltaCuTableReader final : public BlockBasedTable,
         (uint64_t{1} << 62) | (block_handle.offset() >> 2));
     if (cache) {
       if (auto* handle = cache->Lookup(key.AsSlice())) {
-        output->SetCachedValue(static_cast<DeltaCuDirectoryNode*>(cache->Value(handle)),
-                               cache, handle);
+        output->SetCachedValue(
+            static_cast<DeltaCuDirectoryNode*>(cache->Value(handle)), cache,
+            handle);
         return Status::OK();
       }
     }
@@ -1215,21 +1248,25 @@ class DeltaCuTableReader final : public BlockBasedTable,
     DataBlockIter iter;
     Status io_status;
     NewDataBlockIterator<DataBlockIter>(lookup, block_handle, &iter,
-        BlockType::kData, nullptr, &context, nullptr, false, false, io_status);
+                                        BlockType::kData, nullptr, &context,
+                                        nullptr, false, false, io_status);
     iter.SeekToFirst();
     if (!iter.status().ok()) return iter.status();
-    if (!iter.Valid()) return Status::Corruption("Empty Delta CU directory block");
+    if (!iter.Valid())
+      return Status::Corruption("Empty Delta CU directory block");
     auto parsed = std::make_unique<DeltaCuDirectoryNode>();
     auto status = parsed->DecodeFrom(iter.value(), rep_->file_size);
     if (!status.ok()) return status;
     iter.Next();
     if (!iter.status().ok()) return iter.status();
-    if (iter.Valid()) return Status::Corruption("Extra Delta CU directory record");
+    if (iter.Valid())
+      return Status::Corruption("Extra Delta CU directory record");
     if (cache && options.fill_cache) {
       if (rep_->table_options.prepopulate_block_cache !=
           BlockBasedTableOptions::PrepopulateBlockCache::kDisable)
         cache->Erase(GetCacheKey(rep_->base_cache_key, block_handle).AsSlice());
-      static const Cache::CacheItemHelper helper(CacheEntryRole::kIndexBlock,
+      static const Cache::CacheItemHelper helper(
+          CacheEntryRole::kIndexBlock,
           [](Cache::ObjectPtr value, MemoryAllocator*) {
             delete static_cast<DeltaCuDirectoryNode*>(value);
           });
@@ -1327,7 +1364,8 @@ class DeltaCuTableReader final : public BlockBasedTable,
                            rep_->persistent_cache_options);
       return fetcher.ReadBlockContents();
     };
-    auto walk = [&](const auto& self, const DeltaCuDirectoryNode& node) -> Status {
+    auto walk = [&](const auto& self,
+                    const DeltaCuDirectoryNode& node) -> Status {
       if (node.height == 0) {
         if (node.consumption) {
           for (const auto& page : node.pages) {
@@ -1345,7 +1383,8 @@ class DeltaCuTableReader final : public BlockBasedTable,
           const auto* next = entry.GetValue();
           if (next->height + 1 != node.height ||
               next->consumption != node.consumption ||
-              next->NumPages() != child.count || next->entries != child.entries ||
+              next->NumPages() != child.count ||
+              next->entries != child.entries ||
               (next->height && next->children.front().begin != child.begin) ||
               next->First() != child.first || next->Last() != child.last)
             return Status::Corruption("Delta CU directory verification");
@@ -1615,6 +1654,13 @@ Status BlockBasedTable::Open(
       max_file_size_for_l0_meta_pin, &lookup_context);
 
   if (s.ok()) {
+    if (table_options.enable_cudesc_block_fence && rep->table_properties &&
+        rep->table_properties->column_family_name == "cudesc") {
+      // The directory is built from the INDEX once at open. It is independent
+      // of whether the INDEX is pinned: point Gets route straight to data
+      // block handles, while scans/iterators keep using the ordinary INDEX.
+      new_table->BuildCudescBlockFence(&lookup_context);
+    }
     // Update tail prefetch stats
     assert(prefetch_buffer.get() != nullptr);
     if (tail_prefetch_stats != nullptr) {
@@ -1628,6 +1674,14 @@ Status BlockBasedTable::Open(
     std::size_t mem_usage = new_table->ApproximateMemoryUsage();
     s = table_reader_cache_res_mgr->MakeCacheReservation(
         mem_usage, &(rep->table_reader_cache_res_handle));
+    if (s.IsMemoryLimit() && rep->cudesc_block_fence) {
+      // The optional CU block directory is an accelerator, never a condition
+      // for opening the file. Shed it and retry the mandatory reservation.
+      rep->cudesc_block_fence.reset();
+      mem_usage = new_table->ApproximateMemoryUsage();
+      s = table_reader_cache_res_mgr->MakeCacheReservation(
+          mem_usage, &(rep->table_reader_cache_res_handle));
+    }
     if (s.IsMemoryLimit()) {
       s = Status::MemoryLimit(
           "Can't allocate " +
@@ -1736,6 +1790,18 @@ Status BlockBasedTable::ReadPropertiesBlock(
       rep_->blocks_maybe_compressed =
           rep_->table_properties->compression_name !=
           CompressionTypeToString(kNoCompression);
+      const auto& user_props =
+          rep_->table_properties->user_collected_properties;
+      const auto min_it = user_props.find("cudesc.min_cu");
+      const auto max_it = user_props.find("cudesc.max_cu");
+      if (min_it != user_props.end() && max_it != user_props.end() &&
+          min_it->second.size() == sizeof(uint32_t) &&
+          max_it->second.size() == sizeof(uint32_t)) {
+        rep_->cudesc_cu_min = DecodeFixed32(min_it->second.data());
+        rep_->cudesc_cu_max = DecodeFixed32(max_it->second.data());
+        rep_->cudesc_cu_fence_valid =
+            rep_->cudesc_cu_min <= rep_->cudesc_cu_max;
+      }
     }
   } else {
     ROCKS_LOG_ERROR(rep_->ioptions.logger,
@@ -1814,6 +1880,50 @@ Status BlockBasedTable::ReadRangeDelBlock(
     }
   }
   return s;
+}
+
+void BlockBasedTable::BuildCudescBlockFence(
+    BlockCacheLookupContext* lookup_context) {
+  if (rep_->index_type != BlockBasedTableOptions::kBinarySearch ||
+      rep_->index_reader == nullptr) {
+    return;
+  }
+  if (rep_->table_properties == nullptr ||
+      rep_->table_properties->num_range_deletions != 0) {
+    // A file with a covering tombstone cannot be skipped, and a point block
+    // selected only by CU would not expose that tombstone. Keep fallback.
+    return;
+  }
+  if (rep_->table_properties->user_collected_properties.find(
+          kCudescFullIndexKeysProperty) ==
+      rep_->table_properties->user_collected_properties.end()) {
+    // Legacy/shortened INDEX keys may not be real block-last keys.
+    return;
+  }
+  std::unique_ptr<InternalIteratorBase<IndexValue>> index_iter(NewIndexIterator(
+      ReadOptions(), /*need_upper_bound_check=*/false,
+      /*input_iter=*/nullptr, /*get_context=*/nullptr, lookup_context));
+  if (index_iter == nullptr || !index_iter->status().ok()) {
+    return;
+  }
+  CudescBlockFenceBuilder builder;
+  builder.Reset();
+  for (index_iter->SeekToFirst(); index_iter->Valid(); index_iter->Next()) {
+    Slice key = index_iter->key();
+    if (rep_->index_key_includes_seq) {
+      key = ExtractUserKey(key);
+    }
+    if (!builder.AddBlock(key, index_iter->value().handle)) {
+      return;
+    }
+  }
+  if (!index_iter->status().ok()) {
+    return;
+  }
+  rep_->cudesc_block_fence = builder.Finish();
+  if (rep_->cudesc_block_fence != nullptr) {
+    TEST_SYNC_POINT("BlockBasedTable::CudescBlockFenceBuilt");
+  }
 }
 
 Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
@@ -2044,6 +2154,39 @@ std::shared_ptr<const TableProperties> BlockBasedTable::GetTableProperties()
   return rep_->table_properties;
 }
 
+bool BlockBasedTable::CudescCuMayMatch(uint32_t cu) const {
+  if (!rep_->cudesc_cu_fence_valid) {
+    return true;
+  }
+  // Range tombstones are not point keys. A file that has any must stay in the
+  // candidate loop so its covering tombstones are still observed.
+  if (rep_->table_properties &&
+      rep_->table_properties->num_range_deletions != 0) {
+    return true;
+  }
+  if (cu < rep_->cudesc_cu_min || cu > rep_->cudesc_cu_max) {
+    TEST_SYNC_POINT("CudescCuFence::Skip");
+    return false;
+  }
+  return true;
+}
+
+bool BlockBasedTable::CudescCuRangeMayMatch(uint32_t lower_cu,
+                                            uint32_t upper_cu) const {
+  if (!rep_->cudesc_cu_fence_valid || lower_cu >= upper_cu) {
+    return true;
+  }
+  if (rep_->table_properties &&
+      rep_->table_properties->num_range_deletions != 0) {
+    return true;
+  }
+  if (upper_cu <= rep_->cudesc_cu_min || lower_cu > rep_->cudesc_cu_max) {
+    TEST_SYNC_POINT("CudescCuFence::RangeSkip");
+    return false;
+  }
+  return true;
+}
+
 size_t BlockBasedTable::ApproximateMemoryUsage() const {
   size_t usage = 0;
   if (rep_) {
@@ -2062,6 +2205,9 @@ size_t BlockBasedTable::ApproximateMemoryUsage() const {
   }
   if (rep_->table_properties) {
     usage += rep_->table_properties->ApproximateMemoryUsage();
+  }
+  if (rep_->cudesc_block_fence) {
+    usage += rep_->cudesc_block_fence->ApproximateMemoryUsage();
   }
   return usage;
 }
@@ -2705,7 +2851,10 @@ bool BlockBasedTable::FullFilterKeyMayMatch(
     FilterBlockReader* filter, const Slice& internal_key, const bool no_io,
     const SliceTransform* prefix_extractor, GetContext* get_context,
     BlockCacheLookupContext* lookup_context,
-    Env::IOPriority rate_limiter_priority) const {
+    Env::IOPriority rate_limiter_priority, bool* filter_checked) const {
+  if (filter_checked != nullptr) {
+    *filter_checked = false;
+  }
   if (filter == nullptr) {
     return true;
   }
@@ -2715,18 +2864,25 @@ bool BlockBasedTable::FullFilterKeyMayMatch(
   size_t ts_sz = rep_->internal_comparator.user_comparator()->timestamp_size();
   Slice user_key_without_ts = StripTimestampFromUserKey(user_key, ts_sz);
   if (rep_->whole_key_filtering) {
+    if (filter_checked != nullptr) {
+      *filter_checked = true;
+    }
     may_match =
         filter->KeyMayMatch(user_key_without_ts, no_io, const_ikey_ptr,
                             get_context, lookup_context, rate_limiter_priority);
-  } else if (!PrefixExtractorChanged(prefix_extractor) &&
-             prefix_extractor->InDomain(user_key_without_ts) &&
-             !filter->PrefixMayMatch(
-                 prefix_extractor->Transform(user_key_without_ts), no_io,
-                 const_ikey_ptr, get_context, lookup_context,
-                 rate_limiter_priority)) {
-    // FIXME ^^^: there should be no reason for Get() to depend on current
-    // prefix_extractor at all. It should always use table_prefix_extractor.
-    may_match = false;
+  } else if (prefix_extractor != nullptr &&
+             !PrefixExtractorChanged(prefix_extractor) &&
+             prefix_extractor->InDomain(user_key_without_ts)) {
+    if (filter_checked != nullptr) {
+      *filter_checked = true;
+    }
+    if (!filter->PrefixMayMatch(prefix_extractor->Transform(user_key_without_ts),
+                                no_io, const_ikey_ptr, get_context,
+                                lookup_context, rate_limiter_priority)) {
+      // FIXME ^^^: there should be no reason for Get() to depend on current
+      // prefix_extractor at all. It should always use table_prefix_extractor.
+      may_match = false;
+    }
   }
   if (may_match) {
     RecordTick(rep_->ioptions.stats, BLOOM_FILTER_FULL_POSITIVE);
@@ -2880,10 +3036,45 @@ Status BlockBasedTable::Get(const ReadOptions& read_options, const Slice& key,
     lookup_context.get_from_user_specified_snapshot =
         read_options.snapshot != nullptr;
   }
+
+  // A cudesc block fence is built from complete INDEX keys, so it can decide
+  // the whole lookup by itself. kNoMatch proves this file has no key with the
+  // requested (column, CU) and skips the Bloom filter as well. kMatch proves
+  // the requested CU lies inside a routed data block's span; the filter can
+  // only add false positives at this point, so it is skipped too.
+  BlockHandle cudesc_handles[8];
+  uint32_t cudesc_handle_count = 0;
+  bool cudesc_block_mode = false;
+  bool cudesc_may_match = false;
+  if (rep_->cudesc_block_fence != nullptr) {
+    const CudescBlockFence::Result routed = rep_->cudesc_block_fence->Lookup(
+        ExtractUserKey(key), cudesc_handles,
+        static_cast<uint32_t>(sizeof(cudesc_handles) /
+                              sizeof(cudesc_handles[0])),
+        &cudesc_handle_count);
+    if (routed == CudescBlockFence::Result::kNoMatch) {
+      // Exact write-time fences prove this file has no key with this
+      // (column, CU). No INDEX or data block needs to be touched.
+      TEST_SYNC_POINT("CudescBlockFence::NoMatch");
+      return s;
+    }
+    // Direct handles avoid an index-block lookup. The directory is built at
+    // table open whether or not the INDEX is pinned, so point Gets can use it
+    // in both configurations.
+    if (routed == CudescBlockFence::Result::kMatch) {
+      cudesc_block_mode = true;
+      cudesc_may_match = true;
+      TEST_SYNC_POINT("CudescBlockFence::DirectHandles");
+    }
+  }
+
   TEST_SYNC_POINT("BlockBasedTable::Get:BeforeFilterMatch");
-  const bool may_match = FullFilterKeyMayMatch(
-      filter, key, no_io, prefix_extractor, get_context, &lookup_context,
-      read_options.rate_limiter_priority);
+  bool may_match = true;
+  if (!cudesc_may_match) {
+    may_match = FullFilterKeyMayMatch(filter, key, no_io, prefix_extractor,
+                                      get_context, &lookup_context,
+                                      read_options.rate_limiter_priority);
+  }
   TEST_SYNC_POINT("BlockBasedTable::Get:AfterFilterMatch");
   if (!may_match) {
     RecordTick(rep_->ioptions.stats, BLOOM_FILTER_USEFUL);
@@ -2892,11 +3083,14 @@ Status BlockBasedTable::Get(const ReadOptions& read_options, const Slice& key,
     std::optional<IndexBlockIter> iiter_on_stack;
     IndexValue point_value;
     uint32_t point_ordinal = 0;
-    bool direct_point =
+    const bool can_use_point_block =
         rep_->table_options.enable_point_block_index &&
-        !rep_->table_options.cache_index_and_filter_blocks &&
         read_options.snapshot == nullptr &&
-        rep_->index_reader->GetPointBlock(key, &point_value, &point_ordinal);
+        !rep_->table_options.cache_index_and_filter_blocks;
+    bool direct_point =
+        !cudesc_block_mode && can_use_point_block &&
+        rep_->index_reader->GetPointBlock(read_options, key, &point_value,
+                                          &point_ordinal);
     // if prefix_extractor found in block differs from options, disable
     // BlockPrefixIndex. Only do this check when index_type is kHashSearch.
     bool need_upper_bound_check = false;
@@ -2916,14 +3110,22 @@ Status BlockBasedTable::Get(const ReadOptions& read_options, const Slice& key,
         iiter->Seek(key);
       }
     };
-    if (!direct_point) prepare_index_iterator(false);
+    if (!direct_point && !cudesc_block_mode) {
+      prepare_index_iterator(false);
+    }
 
     size_t ts_sz =
         rep_->internal_comparator.user_comparator()->timestamp_size();
     bool matched = false;  // if such user key matched a key in SST
     bool done = false;
-    while (!done && (direct_point || iiter->Valid())) {
-      IndexValue v = direct_point ? point_value : iiter->value();
+    size_t cudesc_position = 0;
+    while (!done &&
+           ((cudesc_block_mode && cudesc_position < cudesc_handle_count) ||
+            direct_point || (!cudesc_block_mode && iiter->Valid()))) {
+      IndexValue v =
+          cudesc_block_mode
+              ? IndexValue(cudesc_handles[cudesc_position++], Slice())
+              : (direct_point ? point_value : iiter->value());
 
       if (!v.first_internal_key.empty() && !skip_filters &&
           UserComparatorWrapper(rep_->internal_comparator.user_comparator())
@@ -3038,19 +3240,38 @@ Status BlockBasedTable::Get(const ReadOptions& read_options, const Slice& key,
         prepare_index_iterator(true);
         direct_point = false;
       }
-      if (iiter->Valid()) iiter->Next();
+      if (!cudesc_block_mode && iiter->Valid()) iiter->Next();
     }
     if (matched && filter != nullptr) {
       RecordTick(rep_->ioptions.stats, BLOOM_FILTER_FULL_TRUE_POSITIVE);
       PERF_COUNTER_BY_LEVEL_ADD(bloom_filter_full_true_positive, 1,
                                 rep_->level);
     }
-    if (s.ok() && iiter != nullptr && !iiter->status().IsNotFound()) {
+    if (s.ok() && !cudesc_block_mode && iiter != nullptr &&
+        !iiter->status().IsNotFound()) {
       s = iiter->status();
     }
   }
 
   return s;
+}
+
+bool BlockBasedTable::FilterKeyMayMatch(
+    const ReadOptions& read_options, const Slice& internal_key,
+    const SliceTransform* prefix_extractor, bool* checked) {
+  if (rep_->filter == nullptr) {
+    if (checked != nullptr) {
+      *checked = false;
+    }
+    return true;
+  }
+  BlockCacheLookupContext lookup_context{TableReaderCaller::kUserGet, 0,
+                                         false};
+  return FullFilterKeyMayMatch(
+      rep_->filter.get(), internal_key,
+      read_options.read_tier == kBlockCacheTier, prefix_extractor,
+      /*get_context=*/nullptr, &lookup_context,
+      read_options.rate_limiter_priority, checked);
 }
 
 Status BlockBasedTable::MultiGetFilter(const ReadOptions& read_options,

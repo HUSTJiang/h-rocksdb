@@ -37,6 +37,7 @@
 #include "db/flush_job.h"
 #include "db/forward_iterator.h"
 #include "db/import_column_family_job.h"
+#include "db/index_cf_latest_value_cache.h"
 #include "db/job_context.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
@@ -2982,6 +2983,98 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
       tracer_->MultiGet(num_keys, column_family, keys).PermitUncheckedError();
     }
   }
+
+  // C2 fast path: when the memtables are empty, a batch whose keys are all
+  // resident in the Version-scoped latest-value cache can be answered without
+  // key contexts, key sorting, LookupKeys, memtable scans or a file picker.
+  // The gate is conservative: any miss, any non-empty memtable, or any
+  // advanced read option falls back to the native path. A first-key miss
+  // breaks immediately, so a unique-key batch pays at most one extra probe.
+  if (num_keys != 0 && values != nullptr && columns == nullptr &&
+      timestamps == nullptr && read_options.snapshot == nullptr &&
+      read_options.timestamp == nullptr &&
+      read_options.read_tier == kReadAllTier &&
+      !read_options.ignore_range_deletions &&
+      read_options.deadline.count() == 0 &&
+      num_keys <= MultiGetContext::MAX_BATCH_SIZE && column_family != nullptr) {
+    ColumnFamilyData* cfd =
+        static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+    IndexCfLatestValueCache* cache =
+        (cfd != nullptr && cfd->ioptions() != nullptr &&
+         (cfd->GetName() == "cudesc"
+              ? cfd->ioptions()->enable_cudesc_cf_latest_value_cache
+              : cfd->ioptions()
+                    ->enable_index_cf_latest_value_cache_multiget) &&
+         cfd->user_comparator()->timestamp_size() == 0)
+            ? cfd->index_cf_latest_value_cache()
+            : nullptr;
+    if (cache != nullptr && cache->resident_entries() >= num_keys) {
+      const uint64_t start_micros =
+          (stats_ != nullptr &&
+           stats_->get_stats_level() >= StatsLevel::kExceptTimers &&
+           stats_->HistEnabledForType(DB_MULTIGET))
+              ? immutable_db_options_.clock->NowMicros()
+              : 0;
+      SuperVersion* sv = GetAndRefSuperVersion(cfd);
+      if (sv->mem->IsEmpty() && sv->imm->NumMemtables() == 0) {
+        const uint64_t version = sv->current->GetVersionNumber();
+        uint64_t value_size = 0;
+        size_t found_count = 0;
+        bool all_hit = true;
+        for (size_t i = 0; i < num_keys; ++i) {
+          values[i].Reset();
+          bool found = false;
+          const bool hit = cache->Lookup(
+              version, keys[i], &found,
+              [&](const Slice& cached_value) {
+                if (cached_value.size() > read_options.value_size_soft_limit ||
+                    value_size + cached_value.size() >
+                        read_options.value_size_soft_limit) {
+                  return false;
+                }
+                values[i].PinSelf(cached_value);
+                value_size += cached_value.size();
+                return true;
+              },
+              /*admit_on_miss=*/nullptr, /*consume_misses=*/false);
+          if (!hit) {
+            all_hit = false;
+            break;
+          }
+          TEST_SYNC_POINT_CALLBACK("IndexCfLatestValueCache::MultiGetHit",
+                                   &found);
+          if (found) {
+            statuses[i] = Status::OK();
+            ++found_count;
+          } else {
+            statuses[i] = Status::NotFound();
+          }
+        }
+        if (all_hit) {
+          if (start_micros != 0) {
+            stats_->reportTimeToHistogram(
+                DB_MULTIGET,
+                immutable_db_options_.clock->NowMicros() - start_micros);
+          }
+          RecordTick(stats_, MEMTABLE_MISS, num_keys);
+          RecordTick(stats_, NUMBER_MULTIGET_CALLS);
+          RecordTick(stats_, NUMBER_MULTIGET_KEYS_READ, num_keys);
+          RecordTick(stats_, NUMBER_MULTIGET_KEYS_FOUND, found_count);
+          RecordTick(stats_, NUMBER_MULTIGET_BYTES_READ, value_size);
+          RecordInHistogram(stats_, BYTES_PER_MULTIGET, value_size);
+          PERF_COUNTER_ADD(multiget_read_bytes, value_size);
+          ReturnAndCleanupSuperVersion(cfd, sv);
+          return;
+        }
+        // Partial batch: discard values already filled and use the native
+        // path for every key so hit/miss handling stays in one place.
+        for (size_t i = 0; i < num_keys; ++i) {
+          values[i].Reset();
+        }
+      }
+      ReturnAndCleanupSuperVersion(cfd, sv);
+    }
+  }
   autovector<KeyContext, MultiGetContext::MAX_BATCH_SIZE> key_context;
   autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> sorted_keys;
   sorted_keys.resize(num_keys);
@@ -3634,8 +3727,9 @@ ArenaWrappedDBIter* DBImpl::NewIteratorImpl(const ReadOptions& read_options,
   // likely that any iterator pointer is close to the iterator it points to so
   // that they are likely to be in the same cache line and/or page.
   ArenaWrappedDBIter* db_iter = NewArenaWrappedDbIterator(
-      env_, read_options, *cfd->ioptions(), sv->mutable_cf_options, sv->current,
-      snapshot, sv->mutable_cf_options.max_sequential_skip_in_iterations,
+      env_, read_options, *cfd->ioptions(), sv->mutable_cf_options,
+      sv->current, snapshot,
+      sv->mutable_cf_options.max_sequential_skip_in_iterations,
       sv->version_number, read_callback, this, cfd, expose_blob_index,
       read_options.snapshot != nullptr ? false : allow_refresh);
 

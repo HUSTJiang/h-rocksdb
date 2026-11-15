@@ -274,6 +274,13 @@ void MemTableListVersion::AppendDeltaLifecycleSegments(
   for (const auto* mem : memlist_) mem->AppendDeltaLifecycleSegments(output);
 }
 
+MemTableRep::DeltaCuIndexStats MemTableListVersion::GetDeltaCuIndexStats()
+    const {
+  MemTableRep::DeltaCuIndexStats total;
+  for (const auto* mem : memlist_) total += mem->GetDeltaCuIndexStats();
+  return total;
+}
+
 uint64_t MemTableListVersion::GetTotalNumDeletes() const {
   uint64_t total_num = 0;
   for (auto& m : memlist_) {

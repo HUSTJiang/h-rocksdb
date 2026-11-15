@@ -776,6 +776,8 @@ class InternalStats {
   bool HandleDBWriteStallStatsMap(std::map<std::string, std::string>* values,
                                   Slice suffix);
   bool HandleSsTables(std::string* value, Slice suffix);
+  bool HandleDeltaCuIndexStats(std::string* value, Slice suffix);
+  bool HandleL0IntervalRouteStats(std::string* value, Slice suffix);
   bool HandleAggregatedTableProperties(std::string* value, Slice suffix);
   bool HandleAggregatedTablePropertiesAtLevel(std::string* value, Slice suffix);
   bool HandleAggregatedTablePropertiesMap(

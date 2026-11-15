@@ -19,8 +19,8 @@
 #include <vector>
 
 #include "rocksdb/advanced_cache.h"
+#include "rocksdb/cache.h"
 #include "rocksdb/db.h"
-#include "rocksdb/filter_policy.h"
 #include "rocksdb/gaussdb/all_versions_iterator.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/statistics.h"
@@ -88,6 +88,8 @@ struct Config {
   unsigned delta_value_bytes = 128, cudesc_value_bytes = 256;
   unsigned seconds = 30, warmup = 100, sample = 64;
   uint64_t reads = 0, seed = 20261107, cache_bytes = UINT64_C(6) << 30;
+  std::string read_mode = "pure", cache_type = "lru";
+  bool cf_acceleration = true, metadata_in_cache = true;
   bool memtable_tail = false;
   bool verify = true, phase = false, stats = false;
   bool reference_values = false;
@@ -105,6 +107,13 @@ struct Config {
            std::to_string(delta_value_bytes) + ":" +
            std::to_string(cudesc_value_bytes);
     if (reference_values) base = "read-chain-v3:" + base.substr(13) + ":reference-values";
+    // Acceleration changes the SST/memtable format, so an accelerated and a
+    // baseline fixture must never be mixed. Cache type/placement do not.
+    if (!cf_acceleration) base += ":accel=0";
+    // Fixtures built with engine-default auto compaction, write buffers,
+    // compression, L0 triggers, and table format. Older fixtures disabled
+    // compaction and must not be accepted by this build.
+    base += ":auto-compaction-defaults";
     return base;
   }
 };
@@ -128,11 +137,16 @@ void Help() {
          "  --delta_percent=25 --events=3 --consume_percent=50\n"
          "  --delta_value_bytes=128 --cudesc_value_bytes=256\n"
          "  --value_profile=uniform|reference (reference: per-table widths)\n"
+         "  --read_mode=pure|checked (pure: no snapshot/value decode/checks; "
+         "checked: legacy validated path)\n"
+         "  --cf_acceleration=0|1 --cache_type=lru|hyperclock\n"
+         "  --metadata_in_cache=0|1 (0: filter/index resident in TableReader)\n"
          "  --verify=1 --phase=0 --stats=0 (phase/stats are diagnostics)\n"
          "  --memtable_tail=0 (1: prepare_read only; leave final event in "
          "memory)\n"
-         "All CFs share one HyperClock cache. prepare refuses an existing "
-         "path.\n";
+         "All CFs share one block cache; other CF/table options use engine "
+         "defaults with auto compaction enabled. prepare waits for a stable "
+         "LSM before exiting and refuses an existing path.\n";
 }
 Config Parse(int argc, char** argv) {
   Config c;
@@ -163,6 +177,25 @@ Config Parse(int argc, char** argv) {
       Require(v == "uniform" || v == "reference",
               "value_profile must be uniform or reference");
       c.reference_values = v == "reference";
+      continue;
+    }
+    if (name == "read_mode") {
+      Require(v == "pure" || v == "checked",
+              "read_mode must be pure or checked");
+      c.read_mode = v;
+      continue;
+    }
+    if (name == "cache_type") {
+      Require(v == "lru" || v == "hyperclock",
+              "cache_type must be lru or hyperclock");
+      c.cache_type = v;
+      continue;
+    }
+    if (name == "cf_acceleration" || name == "metadata_in_cache") {
+      Require(v == "0" || v == "1", "expected 0 or 1: " + arg);
+      bool enabled = v == "1";
+      if (name == "cf_acceleration") c.cf_acceleration = enabled;
+      if (name == "metadata_in_cache") c.metadata_in_cache = enabled;
       continue;
     }
     if (name == "verify" || name == "phase" || name == "stats") {
@@ -321,33 +354,43 @@ class Fixture {
     DBOptions options;
     options.create_if_missing = prepare;
     options.create_missing_column_families = prepare;
-    options.enable_delta_cf_acceleration = true;
-    options.delta_cf_use_cu_memtable = true;
+    options.enable_index_cf_acceleration = c.cf_acceleration;
+    options.enable_delta_cf_acceleration = c.cf_acceleration;
+    options.delta_cf_use_cu_memtable = c.cf_acceleration;
+    options.enable_cudesc_cf_acceleration = c.cf_acceleration;
+    options.index_cf_cache_index_and_filter_blocks = c.metadata_in_cache;
+    options.delta_cf_cache_index_and_filter_blocks = c.metadata_in_cache;
+    options.cudesc_cf_cache_index_and_filter_blocks = c.metadata_in_cache;
     if (c.stats) {
       stats_ = CreateDBStatistics();
       options.statistics = stats_;
     }
-    auto cache =
-        HyperClockCacheOptions(c.cache_bytes, 4096, 8).MakeSharedCache();
+    std::shared_ptr<Cache> cache;
+    if (c.cache_type == "hyperclock") {
+      cache = HyperClockCacheOptions(c.cache_bytes, 4096, 8).MakeSharedCache();
+    } else {
+      // Match GaussDB's KVConfManager::ConfigGlobalWriteBufferAndBlockCache:
+      // one NewLRUCache(totalBlockCacheMemory, 8) shared by every CF.
+      cache = NewLRUCache(c.cache_bytes, 8);
+    }
     std::vector<ColumnFamilyDescriptor> desc;
     for (unsigned i = 0; i < 4; ++i) {
+      // Defaults for everything except the shared cache, metadata placement,
+      // and the data-model comparator/prefix extractors. Auto compaction,
+      // write buffers, compression, L0 triggers, and table format stay at
+      // their engine defaults.
       ColumnFamilyOptions o;
-      o.write_buffer_size = size_t(i == DeltaCF ? 256 : 64) << 20;
-      o.disable_auto_compactions = true;
-      // Preserve the seeded multi-generation L0 layout without write stalls.
-      o.level0_slowdown_writes_trigger = -1;
-      o.level0_stop_writes_trigger = std::numeric_limits<int>::max();
-      o.compression = kLZ4HCCompression;
       BlockBasedTableOptions t;
       t.block_cache = cache;
-      t.cache_index_and_filter_blocks = false;
-      t.filter_policy.reset(NewBloomFilterPolicy(10));
-      t.whole_key_filtering = false;
+      // false keeps INDEX/FILTER resident in the table reader (the engine
+      // forces this per-CF placement from the DB options above).
+      t.cache_index_and_filter_blocks = c.metadata_in_cache;
+      t.cache_index_and_filter_blocks_with_high_priority =
+          c.metadata_in_cache;
+      t.pin_l0_filter_and_index_blocks_in_cache = c.metadata_in_cache;
       if (i == IndexCF) {
         o.comparator = &comparator;
         o.prefix_extractor.reset(NewNoopTransform());
-        t.data_block_index_type =
-            BlockBasedTableOptions::kDataBlockBinaryAndHash;
       }
       if (i == DeltaCF) o.prefix_extractor.reset(NewCappedPrefixTransform(16));
       o.table_factory.reset(NewBlockBasedTableFactory(t));
@@ -438,6 +481,18 @@ class Fixture {
     if (t == Stock) return Hash(t, row) % 100;
     return Hash(t, row);
   }
+  // Number of Delta events a row must return under the seeded fixture. The
+  // pure reader uses this instead of decoding values and asserting history.
+  uint64_t DeltaEntries(Table t, uint64_t row) const {
+    if (!HasDelta(t, row)) return 0;
+    return c.events - unsigned(Consumed(t, row));
+  }
+  uint64_t LineRow(uint64_t w, uint64_t d, uint64_t oid,
+                   uint64_t lineno) const {
+    uint64_t district = (w - 1) * c.districts + (d - 1);
+    uint64_t order = district * c.orders + (oid - 1);
+    return order * c.lines + (lineno - 1);
+  }
   std::vector<uint64_t> Fields(Table t, uint64_t row) const {
     if (t == Warehouse || t == Item) return {row + 1};
     if (t == Stock) return {row / c.items + 1, row % c.items + 1};
@@ -514,6 +569,72 @@ class Fixture {
     Check(db->Put(WriteOptions(), handles[DefaultCF], "read-chain-manifest",
                   c.Manifest()));
     flush(DefaultCF);
+    WaitForLSMStable();
+  }
+  void PrintLevels(const char* label) {
+    std::cout << label;
+    for (unsigned i = 1; i < 4; ++i) {
+      std::cout << " cf=" << kNames[i] << " files=";
+      for (int level = 0; level <= 6; ++level) {
+        std::string v;
+        if (!db->GetProperty(
+                handles[i],
+                DB::Properties::kNumFilesAtLevelPrefix + std::to_string(level),
+                &v))
+          v = "?";
+        std::cout << "L" << level << ":" << v;
+        if (level != 6) std::cout << ",";
+      }
+    }
+    std::cout << '\n';
+  }
+  void WaitForLSMStable() {
+    if (c.mode != "read") {
+      FlushOptions o;
+      o.wait = true;
+      Check(db->Flush(o, handles));
+    }
+    auto stable = [&] {
+      // mem-table-flush-pending and compaction-pending are per-CF, so a
+      // single default-CF check can miss index/delta/cudesc work.
+      for (auto* handle : handles) {
+        for (const auto& k :
+             {DB::Properties::kMemTableFlushPending,
+              DB::Properties::kCompactionPending}) {
+          uint64_t v = 0;
+          Require(db->GetIntProperty(handle, k, &v),
+                  "GetIntProperty failed: " + k);
+          if (v != 0) return false;
+        }
+      }
+      for (const auto& k : {DB::Properties::kNumRunningFlushes,
+                            DB::Properties::kNumRunningCompactions}) {
+        uint64_t v = 0;
+        Require(db->GetIntProperty(handles[DefaultCF], k, &v),
+                "GetIntProperty failed: " + k);
+        if (v != 0) return false;
+      }
+      return true;
+    };
+    auto begin = Clock::now();
+    std::cout << "waiting for LSM to stabilize with auto compaction..."
+              << std::endl;
+    PrintLevels("lsm-progress");
+    unsigned ticks = 0;
+    while (!stable()) {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+      if (++ticks % 30 == 0) PrintLevels("lsm-progress");
+    }
+    // The check races with background jobs scheduling follow-up work; require
+    // two consecutive quiet checks, like db_bench's waitforcompaction.
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    while (!stable()) {
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    std::cout << "lsm_stable_seconds="
+              << std::chrono::duration<double>(Clock::now() - begin).count()
+              << '\n';
+    PrintLevels("lsm-stable");
   }
   void Validate() {
     std::string manifest;
@@ -522,9 +643,15 @@ class Fixture {
     Require(manifest == c.Manifest(),
             "fixture options do not match stored manifest");
     std::cout << "fixture=" << manifest
-              << " threads=8 cache=HyperClock shared_bytes=" << c.cache_bytes
-              << " snapshot=per_query compactions="
-              << (c.mode == "read" ? "disabled" : "enabled") << "\n";
+              << " threads=8 cache="
+              << (c.cache_type == "hyperclock" ? "HyperClock" : "LRU")
+              << " shared_bytes=" << c.cache_bytes
+              << " cache_shard_bits=8 acceleration="
+              << (c.cf_acceleration ? "on" : "off") << " metadata="
+              << (c.metadata_in_cache ? "block_cache" : "table_reader")
+              << " read_mode=" << c.read_mode
+              << " compactions=default(auto)"
+              << "\n";
     for (unsigned i = 1; i < 4; ++i) {
       std::cout << "cf=" << kNames[i];
       for (const auto* property :
@@ -535,8 +662,23 @@ class Fixture {
         if (db->GetProperty(handles[i], property, &v))
           std::cout << " " << property << "=" << v;
       }
+      for (const auto& property :
+           {DB::Properties::kMemTableFlushPending,
+            DB::Properties::kCompactionPending}) {
+        uint64_t v = 0;
+        if (db->GetIntProperty(handles[i], property, &v))
+          std::cout << " " << property << "=" << v;
+      }
       std::cout << '\n';
     }
+    for (const auto& property : {DB::Properties::kNumRunningFlushes,
+                                 DB::Properties::kNumRunningCompactions}) {
+      uint64_t v = 0;
+      if (db->GetIntProperty(handles[DefaultCF], property, &v))
+        std::cout << property << "=" << v << " ";
+    }
+    std::cout << '\n';
+    PrintLevels("lsm-read-start");
   }
   void PrintStats(const std::string& label) {
     if (!stats_) return;
@@ -605,17 +747,46 @@ struct SnapshotGuard {
   }
   ~SnapshotGuard() { db->ReleaseSnapshot(snapshot); }
 };
+struct ReadSeen {
+  Table table;
+  uint64_t cu;
+  unsigned columns;
+};
 class Reader {
  public:
-  Reader(Fixture& fixture, unsigned id, bool check_history = true)
+  Reader(Fixture& fixture, unsigned id, bool check_history = true,
+         bool pure = false)
       : f(fixture),
         rng(Mix(f.c.seed + id + 1)),
-        check_history_(fixture.c.verify && check_history) {}
+        check_history_(fixture.c.verify && check_history),
+        pure_(pure) {
+    if (pure_) {
+      pure_ro_.auto_prefix_mode = true;
+      pure_delta_ro_ = pure_ro_;
+      pure_delta_ro_.prefix_same_as_start = true;
+      pure_delta_ro_.readahead_size = 0;
+      // One cursor per worker; Seek/Next still issue the same RocksDB calls.
+      pure_delta_it_.reset(
+          f.db->NewIterator(pure_delta_ro_, f.handles[DeltaCF]));
+      pure_index_it_.reset(
+          f.db->NewIterator(pure_ro_, f.handles[IndexCF]));
+    }
+    index_key_.reserve(64);
+    scan_start_.reserve(64);
+    scan_upper_.reserve(64);
+    delta_prefix_.reserve(32);
+    desc_key_.reserve(32);
+    pure_seen_.reserve(256);
+  }
   uint64_t Random(uint64_t n) {
     rng += UINT64_C(0x9e3779b97f4a7c15);
     return Mix(rng) % n;
   }
   void Query(unsigned profile) {
+    if (pure_) {
+      QueryPure(profile);
+      return;
+    }
     SnapshotGuard snapshot(f.db.get());
     ReadOptions ro;
     ro.snapshot = snapshot.snapshot;
@@ -636,7 +807,10 @@ class Reader {
     ++stats.queries;
     ++stats.classes[q - 1];
   }
-  void Begin() { seen.clear(); }
+  void Begin() {
+    seen.clear();
+    pure_seen_.clear();
+  }
   uint64_t Row(Table t, uint64_t row, unsigned columns, const ReadOptions& ro) {
     Require(row < f.counts[t], "index returned out-of-range TID");
     ++stats.rows;
@@ -771,6 +945,237 @@ class Reader {
     stats.checksum +=
         std::unique(distinct.begin(), distinct.end()) - distinct.begin();
   }
+
+  // Pure read path: no snapshot, no value copy/decode, no validation, no
+  // checksum, and no benchmark-side key/value allocation. It issues exactly
+  // the same native DB Get/Iterator calls as the checked path; row identities
+  // come from the deterministic fixture instead of decoding values.
+  static unsigned FieldCount(Table t) {
+    switch (t) {
+      case Warehouse:
+      case Item:
+        return 1;
+      case District:
+      case Stock:
+        return 2;
+      case Customer:
+      case History:
+        return 3;
+      case NewOrder:
+        return 4;
+      case Orders:
+      case Line:
+        return 5;
+      default:
+        return 0;
+    }
+  }
+  uint64_t Field(Table t, uint64_t row, unsigned i) const {
+    switch (t) {
+      case Warehouse:
+      case Item:
+        return row + 1;
+      case District:
+        return i == 0 ? row / f.c.districts + 1 : row % f.c.districts + 1;
+      case Customer:
+      case History: {
+        uint64_t d = row / f.c.customers;
+        if (i == 0) return d / f.c.districts + 1;
+        if (i == 1) return d % f.c.districts + 1;
+        return row % f.c.customers + 1;
+      }
+      case Stock:
+        return i == 0 ? row / f.c.items + 1 : row % f.c.items + 1;
+      case Orders: {
+        uint64_t d = row / f.c.orders, oid = row % f.c.orders + 1;
+        if (i == 0) return d / f.c.districts + 1;
+        if (i == 1) return d % f.c.districts + 1;
+        if (i == 2) return (oid - 1) % f.c.customers + 1;
+        if (i == 3) return oid;
+        return 1700000000 + oid;
+      }
+      case NewOrder: {
+        uint64_t d = row / f.c.orders, oid = row % f.c.orders + 1;
+        if (i == 0) return d / f.c.districts + 1;
+        if (i == 1) return d % f.c.districts + 1;
+        if (i == 2) return oid;
+        return 1700000000 + oid;
+      }
+      case Line: {
+        uint64_t order = row / f.c.lines, d = order / f.c.orders;
+        uint64_t oid = order % f.c.orders + 1;
+        if (i == 0) return d / f.c.districts + 1;
+        if (i == 1) return d % f.c.districts + 1;
+        if (i == 2) return oid;
+        if (i == 3) return row % f.c.lines + 1;
+        return 1700000000 + oid;
+      }
+      default:
+        return 0;
+    }
+  }
+  void BuildKey(Table t, uint64_t row, unsigned drop_last,
+                std::string* out) const {
+    out->clear();
+    Big(out, 1, 4);
+    Big(out, 100 + unsigned(t) + 1000, 4);
+    out->push_back(char(test::KVPackPointComparator::kNoTag));
+    out->append(2, '\0');
+    unsigned n = FieldCount(t);
+    Require(drop_last < n, "key drop exceeds field count");
+    for (unsigned i = 0; i + drop_last < n; ++i)
+      Big(out, Field(t, row, i));
+  }
+  void BuildLinePrefix(uint64_t w, uint64_t d, uint64_t oid,
+                       std::string* out) const {
+    out->clear();
+    Big(out, 1, 4);
+    Big(out, 100 + unsigned(Line) + 1000, 4);
+    out->push_back(char(test::KVPackPointComparator::kNoTag));
+    out->append(2, '\0');
+    Big(out, w);
+    Big(out, d);
+    Big(out, oid);
+  }
+  void BuildDeltaPrefix(Table t, uint64_t row, std::string* out) const {
+    out->clear();
+    Big(out, 1, 4);
+    Big(out, 100 + unsigned(t), 4);
+    Big(out, f.Cu(row));
+    Big(out, row % f.c.cu_rows, 4);
+  }
+  void BuildDescKey(Table t, uint64_t cu, unsigned col,
+                    std::string* out) const {
+    out->clear();
+    Big(out, 1, 4);
+    Big(out, 100 + unsigned(t), 4);
+    Big(out, col, 4);
+    Big(out, cu);
+  }
+  void GetPureKey(Table t, uint64_t row, unsigned columns) {
+    ++stats.index_get;
+    auto begin = f.c.phase ? Clock::now() : Clock::time_point{};
+    pure_value_.Reset();
+    f.db->Get(pure_ro_, f.handles[IndexCF], index_key_, &pure_value_);
+    if (f.c.phase) stats.index_get_ns += ElapsedNs(begin);
+    RowPure(t, row, columns);
+  }
+  void GetPure(Table t, uint64_t row, unsigned columns) {
+    BuildKey(t, row, 0, &index_key_);
+    GetPureKey(t, row, columns);
+  }
+  void RowPure(Table t, uint64_t row, unsigned columns) {
+    ++stats.rows;
+    BuildDeltaPrefix(t, row, &delta_prefix_);
+    ++stats.delta_seek;
+    auto delta_begin = f.c.phase ? Clock::now() : Clock::time_point{};
+    pure_delta_it_->Seek(delta_prefix_);
+    uint64_t entries = f.DeltaEntries(t, row);
+    for (uint64_t i = 0; i < entries; ++i) {
+      ++stats.delta_entries;
+      ++stats.delta_next;
+      pure_delta_it_->Next();
+    }
+    if (f.c.phase) stats.delta_ns += ElapsedNs(delta_begin);
+    uint64_t cu = f.Cu(row);
+    unsigned first = 0;
+    bool found = false;
+    for (size_t i = 0; i < pure_seen_.size(); ++i) {
+      if (pure_seen_[i].table == t && pure_seen_[i].cu == cu) {
+        first = pure_seen_[i].columns + 1;
+        if (columns > pure_seen_[i].columns)
+          pure_seen_[i].columns = columns;
+        found = true;
+        break;
+      }
+    }
+    if (!found) pure_seen_.push_back({t, cu, columns});
+    auto cudesc_begin = f.c.phase ? Clock::now() : Clock::time_point{};
+    for (unsigned col = first; col <= columns; ++col) {
+      ++stats.cudesc_get;
+      BuildDescKey(t, cu, col, &desc_key_);
+      pure_value_.Reset();
+      f.db->Get(pure_ro_, f.handles[CudescCF], desc_key_, &pure_value_);
+    }
+    if (f.c.phase) stats.cudesc_ns += ElapsedNs(cudesc_begin);
+  }
+  template <class Callback>
+  void ScanPure(const std::string& start, const std::string& upper,
+                uint64_t hits, Callback&& callback) {
+    Iterator* it = pure_index_it_.get();
+    std::unique_ptr<Iterator> bounded;
+    Slice upper_slice(upper);
+    if (!upper.empty()) {
+      ReadOptions options = pure_ro_;
+      options.iterate_upper_bound = &upper_slice;
+      bounded.reset(f.db->NewIterator(options, f.handles[IndexCF]));
+      it = bounded.get();
+    }
+    ++stats.index_seek;
+    it->Seek(start);
+    for (uint64_t i = 0; i < hits; ++i) {
+      ++stats.index_next;
+      callback(i);
+      it->Next();
+    }
+  }
+  void PointPure(unsigned q) {
+    static const Table tables[] = {Warehouse, District,  Customer, Item,
+                                   Stock,     Orders,    NewOrder, Line,
+                                   Line,      Customer,  Stock,    District,
+                                   Item,      Warehouse, Orders};
+    static const unsigned columns[] = {8, 9, 13, 4, 5, 5, 3, 6,
+                                       5, 4, 3,  3, 2, 2, 3};
+    Table t = tables[q - 1];
+    uint64_t row = Random(f.counts[t]);
+    if (q == 6 || q == 7 || q == 8 || q == 9 || q == 15) {
+      BuildKey(t, row, q == 9 ? 2 : 1, &scan_start_);
+      scan_upper_.clear();
+      uint64_t hits = q == 9 ? f.c.lines : 1;
+      uint64_t first = q == 9 ? (row / f.c.lines) * f.c.lines : row;
+      ScanPure(scan_start_, scan_upper_, hits, [&](uint64_t i) {
+        RowPure(t, first + i, columns[q - 1]);
+      });
+    } else {
+      GetPure(t, row, columns[q - 1]);
+    }
+  }
+  void StockLevelPure() {
+    uint64_t drow = Random(f.counts[District]);
+    uint64_t w = drow / f.c.districts + 1, d = drow % f.c.districts + 1;
+    BuildKey(District, drow, 0, &index_key_);
+    GetPureKey(District, drow, 1);
+    GetPureKey(District, drow, 1);
+    uint64_t lower = f.c.orders + 1 - 20, upper = f.c.orders + 1;
+    uint64_t first_line = f.LineRow(w, d, lower, 1);
+    BuildLinePrefix(w, d, lower, &scan_start_);
+    BuildLinePrefix(w, d, upper, &scan_upper_);
+    ScanPure(scan_start_, scan_upper_, uint64_t(20) * f.c.lines,
+             [&](uint64_t i) {
+               uint64_t line_row = first_line + i;
+               RowPure(Line, line_row, 1);
+               uint64_t item = f.Aux(Line, line_row);
+               uint64_t stock_row = (w - 1) * f.c.items + item - 1;
+               GetPure(Stock, stock_row, 1);
+             });
+  }
+  void QueryPure(unsigned profile) {
+    Begin();
+    unsigned q = profile == 0 ? unsigned(Random(15) + 1) : profile;
+    if (profile == 17) {
+      static const unsigned points[] = {1, 2, 3, 4, 5, 10, 11, 12, 13, 14};
+      q = points[Random(10)];
+    } else if (profile == 18) {
+      static const unsigned scans[] = {6, 7, 8, 9, 15};
+      q = scans[Random(5)];
+    }
+    if (q == 16)
+      StockLevelPure();
+    else
+      PointPure(q);
+    ++stats.queries;
+    ++stats.classes[q - 1];
+  }
   Counters stats;
 
  private:
@@ -782,8 +1187,14 @@ class Reader {
   Fixture& f;
   uint64_t rng;
   bool check_history_;
+  bool pure_;
   std::vector<Seen> seen;
   std::vector<uint64_t> distinct;
+  ReadOptions pure_ro_, pure_delta_ro_;
+  std::unique_ptr<Iterator> pure_delta_it_, pure_index_it_;
+  PinnableSlice pure_value_;
+  std::vector<ReadSeen> pure_seen_;
+  std::string index_key_, scan_start_, scan_upper_, delta_prefix_, desc_key_;
 };
 unsigned Profile(const std::string& s) {
   if (s == "ingest") return 20;
@@ -813,7 +1224,7 @@ void Run(Fixture& f, const std::string& name, unsigned profile) {
   auto worker = [&](unsigned id) {
     std::unique_ptr<Reader> reader;
     try {
-      reader.reset(new Reader(f, id));
+      reader.reset(new Reader(f, id, true, f.c.read_mode == "pure"));
       for (unsigned i = 0; i < f.c.warmup; ++i) reader->Query(profile);
       reader->stats = Counters{};
     } catch (const std::exception& e) {
@@ -1650,8 +2061,13 @@ void WriteMain(Fixture& f, unsigned profile) {
   if (profile != 20)
     Check(f.db->Put(WriteOptions(), f.handles[DefaultCF], "read-chain-manifest",
                     "write-fixture"));
-  std::cout << "write_fixture threads=8 cache=HyperClock shared_bytes="
-            << f.c.cache_bytes << " WAL=" << f.c.wal << " sync=" << f.c.sync
+  std::cout << "write_fixture threads=8 cache="
+            << (f.c.cache_type == "hyperclock" ? "HyperClock" : "LRU")
+            << " shared_bytes=" << f.c.cache_bytes
+            << " acceleration=" << (f.c.cf_acceleration ? "on" : "off")
+            << " metadata="
+            << (f.c.metadata_in_cache ? "block_cache" : "table_reader")
+            << " WAL=" << f.c.wal << " sync=" << f.c.sync
             << " order_batch=" << f.c.order_batch
             << " merge_every_rows=" << f.c.merge_every_rows
             << " merge_tail=" << f.c.merge_tail
@@ -1697,6 +2113,7 @@ int Main(int argc, char** argv) {
   }
   if (fixture.c.mode != "read") fixture.Prepare();
   fixture.Validate();
+  if (fixture.c.mode == "read") fixture.WaitForLSMStable();
   if (fixture.c.mode != "prepare")
     for (const auto& p : profiles) Run(fixture, p.first, p.second);
   return 0;

@@ -422,6 +422,48 @@ bool TableCache::GetFromRowCache(const Slice& user_key, IterKey& row_cache_key,
   return found;
 }
 
+Status TableCache::FilterKeyMayMatch(
+    const ReadOptions& options,
+    const InternalKeyComparator& internal_comparator,
+    const FileMetaData& file_meta, const Slice& internal_key,
+    const std::shared_ptr<const SliceTransform>& prefix_extractor,
+    HistogramImpl* file_read_hist, int level,
+    size_t max_file_size_for_l0_meta_pin, bool* checked, bool* may_match) {
+  if (checked != nullptr) {
+    *checked = false;
+  }
+  if (may_match != nullptr) {
+    *may_match = true;
+  }
+  TableReader* reader = file_meta.fd.table_reader;
+  TypedHandle* handle = nullptr;
+  if (reader == nullptr) {
+    const Status s = FindTable(
+        options, file_options_, internal_comparator, file_meta, &handle,
+        prefix_extractor, options.read_tier == kBlockCacheTier,
+        true /* record_read_stats */, file_read_hist,
+        false /* skip_filters */, level,
+        true /* prefetch_index_and_filter_in_cache */,
+        max_file_size_for_l0_meta_pin, file_meta.temperature);
+    if (!s.ok()) {
+      return s;
+    }
+    reader = cache_.Value(handle);
+  }
+  if (reader == nullptr) {
+    if (handle != nullptr) {
+      cache_.Release(handle);
+    }
+    return Status::OK();
+  }
+  *may_match = reader->FilterKeyMayMatch(options, internal_key,
+                                         prefix_extractor.get(), checked);
+  if (handle != nullptr) {
+    cache_.Release(handle);
+  }
+  return Status::OK();
+}
+
 Status TableCache::Get(
     const ReadOptions& options,
     const InternalKeyComparator& internal_comparator,

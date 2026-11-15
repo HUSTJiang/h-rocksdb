@@ -41,6 +41,7 @@ class Compaction;
 class InternalKey;
 class InternalStats;
 class ColumnFamilyData;
+class IndexCfLatestValueCache;
 class DBImpl;
 class LogBuffer;
 class InstrumentedMutex;
@@ -384,6 +385,11 @@ class ColumnFamilyData {
 
   TableCache* table_cache() const { return table_cache_.get(); }
   BlobSource* blob_source() const { return blob_source_.get(); }
+  // Non-null for the index CF when the index latest-value cache is enabled,
+  // or for cudesc when the cudesc latest-value cache is enabled.
+  IndexCfLatestValueCache* index_cf_latest_value_cache() const {
+    return index_cf_latest_value_cache_.get();
+  }
 
   // See documentation in compaction_picker.h
   // REQUIRES: DB mutex held
@@ -586,6 +592,7 @@ class ColumnFamilyData {
   std::unique_ptr<TableCache> table_cache_;
   std::unique_ptr<BlobFileCache> blob_file_cache_;
   std::unique_ptr<BlobSource> blob_source_;
+  std::unique_ptr<IndexCfLatestValueCache> index_cf_latest_value_cache_;
 
   std::unique_ptr<InternalStats> internal_stats_;
 

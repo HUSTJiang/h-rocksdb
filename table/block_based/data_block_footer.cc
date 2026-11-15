@@ -14,12 +14,13 @@
 namespace ROCKSDB_NAMESPACE {
 
 const int kDataBlockIndexTypeBitShift = 31;
+const int kDataBlockPointIndexBitShift = 30;
 
-// 0x7FFFFFFF
-const uint32_t kMaxNumRestarts = (1u << kDataBlockIndexTypeBitShift) - 1u;
+// 0x3FFFFFFF
+const uint32_t kMaxNumRestarts = (1u << kDataBlockPointIndexBitShift) - 1u;
 
-// 0x7FFFFFFF
-const uint32_t kNumRestartsMask = (1u << kDataBlockIndexTypeBitShift) - 1u;
+// 0x3FFFFFFF
+const uint32_t kNumRestartsMask = (1u << kDataBlockPointIndexBitShift) - 1u;
 
 uint32_t PackIndexTypeAndNumRestarts(
     BlockBasedTableOptions::DataBlockIndexType index_type,
@@ -31,6 +32,9 @@ uint32_t PackIndexTypeAndNumRestarts(
   uint32_t block_footer = num_restarts;
   if (index_type == BlockBasedTableOptions::kDataBlockBinaryAndHash) {
     block_footer |= 1u << kDataBlockIndexTypeBitShift;
+  } else if (index_type ==
+             BlockBasedTableOptions::kDataBlockBinaryAndPointHash) {
+    block_footer |= 1u << kDataBlockPointIndexBitShift;
   } else if (index_type != BlockBasedTableOptions::kDataBlockBinarySearch) {
     assert(0);
   }
@@ -43,8 +47,10 @@ void UnPackIndexTypeAndNumRestarts(
     BlockBasedTableOptions::DataBlockIndexType* index_type,
     uint32_t* num_restarts) {
   if (index_type) {
-    if (block_footer & 1u << kDataBlockIndexTypeBitShift) {
+    if (block_footer & (1u << kDataBlockIndexTypeBitShift)) {
       *index_type = BlockBasedTableOptions::kDataBlockBinaryAndHash;
+    } else if (block_footer & (1u << kDataBlockPointIndexBitShift)) {
+      *index_type = BlockBasedTableOptions::kDataBlockBinaryAndPointHash;
     } else {
       *index_type = BlockBasedTableOptions::kDataBlockBinarySearch;
     }

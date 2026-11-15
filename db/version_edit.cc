@@ -265,6 +265,13 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
       DBRelMetaEntry::EncodeList(&encoded, f.db_rel_metas);
       PutLengthPrefixedSlice(dst, Slice(encoded));
     }
+    if (!f.cudesc_column_fences.empty()) {
+      std::string encoded;
+      if (EncodeCudescColumnCuFences(f.cudesc_column_fences, &encoded)) {
+        PutVarint32(dst, NewFileCustomTag::kCudescColumnFences);
+        PutLengthPrefixedSlice(dst, Slice(encoded));
+      }
+    }
     TEST_SYNC_POINT_CALLBACK("VersionEdit::EncodeTo:NewFile4:CustomizeFields",
                              dst);
 
@@ -594,6 +601,11 @@ const char* VersionEdit::DecodeNewFile5From(Slice* input)
           if (!DBRelMetaEntry::DecodeList(
                   field, &f.db_rel_metas)) {
             return "invalid db_rel_metas";
+          }
+          break;
+        case kCudescColumnFences:
+          if (!DecodeCudescColumnCuFences(field, &f.cudesc_column_fences)) {
+            return "invalid cudesc column fences";
           }
           break;
         default:
@@ -1099,6 +1111,10 @@ std::string VersionEdit::DebugString(bool hex_key) const {
       }
       r.append("}");
     }
+    if (!f.cudesc_column_fences.empty()) {
+      r.append(" cudesc_column_fences:");
+      AppendNumberTo(&r, f.cudesc_column_fences.size());
+    }
   }
 
   for (const auto& blob_file_addition : blob_file_additions_) {
@@ -1232,6 +1248,9 @@ std::string VersionEdit::DebugJSON(int edit_num, bool hex_key) const {
           first_group = false;
         }
         jw << "DbRelMetas" << metas_str;
+      }
+      if (!f.cudesc_column_fences.empty()) {
+        jw << "CudescColumnFences" << f.cudesc_column_fences.size();
       }
       jw.EndArrayedObject();
     }

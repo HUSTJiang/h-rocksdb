@@ -133,6 +133,7 @@ class MemTableListVersion {
   uint64_t GetTotalNumDeletes() const;
   void AppendDeltaLifecycleSegments(
       std::vector<MemTableRep::DeltaLifecycleSegment>* output) const;
+  MemTableRep::DeltaCuIndexStats GetDeltaCuIndexStats() const;
 
   MemTable::MemTableStats ApproximateStats(const Slice& start_ikey,
                                            const Slice& end_ikey);

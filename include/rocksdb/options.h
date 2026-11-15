@@ -1513,6 +1513,11 @@ struct DBOptions {
   bool enable_delta_cf_acceleration = true;
   // Only used when Delta acceleration is enabled. False selects SkipList.
   bool delta_cf_use_cu_memtable = true;
+  // Enables the bounded sharded CU fast index inside the Delta CU memtable.
+  // Only used when Delta acceleration and the CU memtable are enabled. Default
+  // false; fixed for the lifetime of an open database. This is an advisory
+  // lookup layer only and never changes visibility or ownership.
+  bool delta_cf_cu_fast_index = false;
   // false keeps filter and index blocks resident in table readers.
   bool delta_cf_cache_index_and_filter_blocks = false;
 
@@ -1520,6 +1525,113 @@ struct DBOptions {
   bool enable_cudesc_cf_acceleration = true;
   // false keeps index and filter blocks in table readers.
   bool cudesc_cf_cache_index_and_filter_blocks = false;
+  // Builds the cudesc table filter over complete 24-byte keys and, if no
+  // prefix extractor is configured, over the 20-byte column prefix. Point
+  // reads use the exact key; column range scans can then use the prefix.
+  // Keys shorter than 20 bytes are outside the prefix domain and keep the
+  // unfiltered path. Only affects newly built SSTs. Default false; fixed for
+  // the lifetime of an open database.
+  bool enable_cudesc_cf_bloom_filter = false;
+  // Splits cudesc compaction output at 20-byte column-prefix boundaries once
+  // the current output has reached a bounded fraction of the target file
+  // size. This gives each column a compact set of files for point and column
+  // scans without creating tiny files. Only affects future compactions.
+  // Default false; fixed for the lifetime of an open database.
+  bool enable_cudesc_cf_column_partitioner = false;
+  // Records the minimum and maximum CU number present in each cudesc SST as
+  // table properties. Point Gets use the conservative [min_cu, max_cu] fence
+  // to skip files before their Bloom/index blocks are touched. Missing or
+  // malformed properties keep the original file loop. Only affects newly
+  // built SSTs. Default false; fixed for the lifetime of an open database.
+  bool enable_cudesc_cf_cu_fence = false;
+  // Persists exact per-(relation, column) CU fences with each cudesc file and
+  // builds an immutable Version-level CU file route. A point Get or column
+  // scan visits only files whose column exists and whose CU interval contains
+  // the query. Files without metadata, files with range deletions, non-24-byte
+  // keys and malformed properties remain on the original candidate path.
+  // Default false; fixed for the lifetime of an open database.
+  bool enable_cudesc_cf_cu_file_route = false;
+  // Builds a resident per-SST data-block CU directory from the INDEX block
+  // when cudesc index/filter metadata is cached. Point Gets then obtain the
+  // candidate data block directly instead of seeking the INDEX block; when the
+  // index is pinned in the reader, the ordinary path is already cheaper and
+  // the directory is not built. New cudesc SSTs use full index keys while this
+  // is enabled. Files with shortened/malformed index keys or range deletions
+  // fall back to the ordinary index path. Default false; fixed for the
+  // lifetime of an open database.
+  bool enable_cudesc_cf_cu_block_route = false;
+
+  // Builds an immutable L0 file-interval route for accelerated index/cudesc
+  // point lookups and bounded scans. Only used when the corresponding CF
+  // acceleration is enabled and the user comparator has no timestamp. Default
+  // false; fixed for the lifetime of an open database.
+  bool enable_index_cudesc_l0_interval_route = false;
+
+  // Builds immutable radix routes over complete file bounds for sorted L1+
+  // levels. A query first narrows to a small file interval using the packed
+  // key bytes, then the real comparator verifies the exact lower_bound. The
+  // route is advisory and always falls back to FileIndexer/binary search.
+  // Default false; fixed for the lifetime of an open database.
+  bool enable_index_cudesc_level_route = false;
+
+  // Writes an exact-entry point hash into each cudesc data block. A point
+  // lookup jumps from the full key hash directly to the candidate entry
+  // offset, then verifies the complete key. This only pays off when the entry
+  // is close to a restart point, so new cudesc SSTs are written with
+  // block_restart_interval capped at 2 while this switch is on (an explicit
+  // larger user value is ignored); the index CF keeps the configured interval
+  // and its ordinary block search. Default false; fixed for the lifetime of
+  // an open database.
+  bool enable_cudesc_cf_data_block_point_hash = false;
+
+  // Cudesc CF: bounded, sharded latest-value cache consulted only after the
+  // memtable misses. It uses the same Version-scoped, latest-only gates as the
+  // index cache: no snapshot, transaction callback, timestamp, merge, wide
+  // columns or special outputs. Deletes are cached as NotFound. Default false;
+  // fixed for the lifetime of an open database.
+  bool enable_cudesc_cf_latest_value_cache = false;
+  // Cudesc latest-value value budget. The admission tag table and value-slot
+  // pointer array are additional fixed overhead, not part of this budget.
+  size_t cudesc_cf_latest_value_cache_bytes = 256U << 20;
+
+  // Index CF: before opening an L0 file during a point lookup, consult only
+  // that file's existing Bloom/prefix filter. A negative answer skips the
+  // whole table Get; a positive answer lets the subsequent Get skip the
+  // duplicate filter probe. Only applies to latest-version point Gets, L0,
+  // files without range deletions, and when at least
+  // index_cf_l0_filter_first_min_files L0 files exist. Default false; fixed
+  // for the lifetime of an open database.
+  bool enable_index_cf_l0_filter_first = false;
+  size_t index_cf_l0_filter_first_min_files = 8;
+
+  // Index CF: bounded, sharded latest-value cache consulted only after the
+  // memtable misses. Entries are tied to the current Version and are only
+  // returned to latest-version point Gets without a snapshot, transaction
+  // callback, timestamp, merge operand, wide columns or special outputs.
+  // Deletes are cached as NotFound with the same Version gate. Default false;
+  // fixed for the lifetime of an open database.
+  bool enable_index_cf_latest_value_cache = false;
+  // Value budget. The admission tag table (8 MiB max) and the value-slot
+  // pointer array are additional fixed overhead, not part of this budget.
+  size_t index_cf_latest_value_cache_bytes = 256U << 20;
+  // Index CF: additionally consult the latest-value cache from the batched
+  // single-CF MultiGet path. The same latest-only gates as the point-Get path
+  // apply per key; cache misses and ineligible keys stay on the native batched
+  // lookup. Requires enable_index_cf_latest_value_cache. Default false; fixed
+  // for the lifetime of an open database.
+  bool enable_index_cf_latest_value_cache_multiget = false;
+
+  // Index CF: in cache-managed metadata mode, keep the INDEX and filter blocks
+  // of eligible L0 files resident for the lifetime of their table readers.
+  // Short scans seek every overlapping L0 file on each iterator, so avoiding
+  // the per-file block-cache lookup and release is the dominant scan lever.
+  // Eligibility and total pinned bytes stay bounded by the existing
+  // max_file_size_for_l0_meta_pin threshold and the L0 file count; larger
+  // files, non-cache metadata modes and unsupported table formats simply keep
+  // the ordinary cache path. The pinned metadata also removes the same lookup
+  // from point Gets on those files, but this switch's purpose and default are
+  // scan-driven. Default false; fixed for the lifetime of an open database.
+  bool enable_index_cf_scan_resident_l0_metadata = false;
 };
 
 // Options to control the behavior of a database (passed to DB::Open)

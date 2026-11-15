@@ -107,6 +107,34 @@ class TableReader {
 
   virtual std::shared_ptr<const TableProperties> GetTableProperties() const = 0;
 
+  // Conservative cudesc CU fence. Returns false only when this table proves
+  // that it contains no key with the requested CU number. Tables without the
+  // fence property, or other column families, always return true.
+  virtual bool CudescCuMayMatch(uint32_t /*cu*/) const { return true; }
+
+  // Conservative cudesc CU range fence for [lower_cu, upper_cu). Returns false
+  // only when the table proves that none of its keys fall in the range.
+  virtual bool CudescCuRangeMayMatch(uint32_t /*lower_cu*/,
+                                     uint32_t /*upper_cu*/) const {
+    return true;
+  }
+
+  // Check only this table's existing Bloom/prefix filter for an internal key.
+  // Returns false only when the filter proves the key absent, in which case
+  // the caller may skip the table entirely. `checked` is set when a filter was
+  // actually consulted (even if it answered "may match"); callers may then
+  // pass skip_filters=true to the subsequent Get to avoid a duplicate probe.
+  // The default is conservative: no filter support, always may match.
+  virtual bool FilterKeyMayMatch(const ReadOptions& /*read_options*/,
+                                 const Slice& /*internal_key*/,
+                                 const SliceTransform* /*prefix_extractor*/,
+                                 bool* checked) {
+    if (checked != nullptr) {
+      *checked = false;
+    }
+    return true;
+  }
+
   // Prepare work that can be done before the real Get()
   virtual void Prepare(const Slice& /*target*/) {}
 

@@ -21,12 +21,13 @@
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/comparator.h"
-#include "table/block_based/block_prefix_index.h"
 #include "table/block_based/block_cache.h"
+#include "table/block_based/block_prefix_index.h"
 #include "table/block_based/data_block_footer.h"
 #include "table/block_based/point_prefix_match.h"
 #include "table/format.h"
 #include "util/coding.h"
+#include "util/hash.h"
 #include "util/math.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -291,11 +292,66 @@ bool DataBlockIter::SeekForGetFromRestart(const Slice& target, uint32_t index,
   return true;
 }
 
+bool DataBlockIter::TryPointIndexSeek(const Slice& target, bool* user_key_match,
+                                      bool* handled) {
+  *handled = false;
+  if (data_block_point_index_ == nullptr || !data_block_point_index_->Valid() ||
+      icmp_.user_comparator()->timestamp_size() != 0) {
+    return false;
+  }
+  const Slice target_user = ExtractUserKey(target);
+  const uint32_t hash = GetSliceHash(target_user);
+  uint32_t cursor = 0;
+  uint32_t packed = 0;
+  while (data_block_point_index_->Lookup(hash, &cursor, &packed)) {
+    const uint32_t offset = (packed & 0xFFFFu) - 1;
+    const uint32_t restart = (packed >> 16) & 0xFFu;
+    if (offset >= restarts_ || restart >= num_restarts_ ||
+        GetRestartPoint(restart) > offset) {
+      return false;
+    }
+    SeekToRestartPoint(restart);
+    bool shared = false;
+    uint32_t guard = 0;
+    do {
+      if (!ParseNextDataKey<true>(&shared) || current_ > offset ||
+          ++guard > restarts_) {
+        return false;
+      }
+    } while (current_ != offset);
+    if (icmp_.user_comparator()->Compare(raw_key_.GetUserKey(), target_user) !=
+        0) {
+      continue;
+    }
+    while (Valid() && CompareCurrentKey(target) < 0) {
+      NextImpl();
+    }
+    *user_key_match = Valid() && icmp_.user_comparator()->Compare(
+                                     raw_key_.GetUserKey(), target_user) == 0;
+    if (*user_key_match) {
+      TEST_SYNC_POINT("DataBlockIter::PointIndexHit");
+    }
+    *handled = true;
+    return true;
+  }
+  // A miss is not a proof of cross-block absence: the block may sit before the
+  // target's block, and the native path knows how to position and report
+  // may-exist. Fall back so a miss cannot turn into a full-table scan.
+  return false;
+}
+
 void DataBlockIter::SeekImpl(const Slice& target) {
   Slice seek_key = target;
   PERF_TIMER_GUARD(block_seek_nanos);
   if (data_ == nullptr) {  // Not init yet
     return;
+  }
+  if (data_block_point_index_ != nullptr) {
+    bool match = false;
+    bool handled = false;
+    if (TryPointIndexSeek(seek_key, &match, &handled) && handled && Valid()) {
+      return;
+    }
   }
   uint32_t index = 0;
   bool skip_linear_scan = false;
@@ -308,7 +364,7 @@ void DataBlockIter::SeekImpl(const Slice& target) {
 }
 
 void DataBlockIter::SeekForGetWithMatch(const Slice& target,
-                                       bool* user_key_match) {
+                                        bool* user_key_match) {
   PERF_TIMER_GUARD(block_seek_nanos);
   if (data_ == nullptr) return;
   uint32_t index = 0;
@@ -318,7 +374,8 @@ void DataBlockIter::SeekForGetWithMatch(const Slice& target,
     *user_key_match = false;
     return;
   }
-  if (!skip_linear_scan && TryDeferredPointSeek(target, index, user_key_match)) {
+  if (!skip_linear_scan &&
+      TryDeferredPointSeek(target, index, user_key_match)) {
     return;
   }
   FindKeyAfterBinarySeekImpl<true>(
@@ -367,6 +424,22 @@ void MetaBlockIter::SeekImpl(const Slice& target) {
 //    with a smaller [ type | seqno ] (i.e. a larger seqno, or the same seqno
 //    but larger type).
 bool DataBlockIter::SeekForGetImpl(const Slice& target, bool* user_key_match) {
+  if (data_block_point_index_ != nullptr) {
+    bool local_match = false;
+    bool handled = false;
+    bool* match = user_key_match != nullptr ? user_key_match : &local_match;
+    if (TryPointIndexSeek(target, match, &handled) && handled) {
+      return true;
+    }
+  }
+  if (data_block_hash_index_ == nullptr) {
+    if (user_key_match != nullptr) {
+      SeekForGetWithMatch(target, user_key_match);
+    } else {
+      SeekImpl(target);
+    }
+    return true;
+  }
   Slice target_user_key = ExtractUserKey(target);
   uint32_t map_offset = restarts_ + num_restarts_ * sizeof(uint32_t);
   uint8_t entry =
@@ -727,8 +800,8 @@ size_t ComparatorPointIndex::DirectLowerBound(const Slice& user_key) const {
   size_t lo = segment.begin, hi = lo + segment.count;
   if (metadata != segment.metadata) return lo;
   if (segment.suffix_skip != 0) {
-    const size_t skip = std::min<size_t>(8ULL + segment.suffix_skip,
-                                       normalized.size());
+    const size_t skip =
+        std::min<size_t>(8ULL + segment.suffix_skip, normalized.size());
     Slice varying(normalized.data() + skip, normalized.size() - skip);
     char code[16] = {};
     memcpy(code, varying.data(), std::min(varying.size(), sizeof(code)));
@@ -1490,7 +1563,7 @@ Block::Block(BlockContents&& contents, size_t read_amp_bytes_per_bit,
           size_ = 0;
         }
         break;
-      case BlockBasedTableOptions::kDataBlockBinaryAndHash:
+      case BlockBasedTableOptions::kDataBlockBinaryAndHash: {
         if (size_ < sizeof(uint32_t) /* block footer */ +
                         sizeof(uint16_t) /* NUM_BUCK */) {
           size_ = 0;
@@ -1514,6 +1587,25 @@ Block::Block(BlockContents&& contents, size_t read_amp_bytes_per_bit,
           break;
         }
         break;
+      }
+      case BlockBasedTableOptions::kDataBlockBinaryAndPointHash: {
+        if (size_ < sizeof(uint32_t) /* block footer */ +
+                        sizeof(uint16_t) /* NUM_SLOTS */) {
+          size_ = 0;
+          break;
+        }
+        uint16_t map_offset;
+        data_block_point_index_.Initialize(
+            contents.data.data(),
+            static_cast<uint16_t>(contents.data.size() - sizeof(uint32_t)),
+            &map_offset);
+        if (!data_block_point_index_.Valid()) {
+          size_ = 0;
+          break;
+        }
+        restart_offset_ = map_offset - num_restarts_ * sizeof(uint32_t);
+        break;
+      }
       default:
         size_ = 0;  // Error marker
     }
@@ -1782,10 +1874,10 @@ void Block_kIndex::BuildComparatorPointIndex(const Comparator* comparator,
         for (uint32_t i = group.begin + 1; i < end; ++i) {
           uint64_t next[2];
           code(i, next);
-          const int direction = PointSuffixBefore<false>(previous_code, next)
-                                    ? 1
-                                    : (PointSuffixBefore<true>(previous_code,
-                                                               next) ? -1 : 0);
+          const int direction =
+              PointSuffixBefore<false>(previous_code, next)
+                  ? 1
+                  : (PointSuffixBefore<true>(previous_code, next) ? -1 : 0);
           if (direction != 0 && order != 0 && direction != order) {
             monotonic = false;
             break;
@@ -1848,7 +1940,8 @@ DataBlockIter* Block::NewDataIterator(const Comparator* raw_ucmp,
     ret_iter->Initialize(
         raw_ucmp, data_, restart_offset_, num_restarts_, global_seqno, bitmap,
         block_contents_pinned,
-        data_block_hash_index_.Valid() ? &data_block_hash_index_ : nullptr);
+        data_block_hash_index_.Valid() ? &data_block_hash_index_ : nullptr,
+        data_block_point_index_.Valid() ? &data_block_point_index_ : nullptr);
     if (bitmap) {
       if (bitmap->GetStatistics() != stats) {
         // DB changed the Statistics pointer, we need to notify read_amp_bitmap_

@@ -121,6 +121,16 @@ class TableCache {
       HistogramImpl* file_read_hist = nullptr, bool skip_filters = false,
       int level = -1, size_t max_file_size_for_l0_meta_pin = 0);
 
+  // Open or look up the table reader and consult only its existing filter.
+  // The handle is released before returning, so this never pins data blocks.
+  Status FilterKeyMayMatch(
+      const ReadOptions& options,
+      const InternalKeyComparator& internal_comparator,
+      const FileMetaData& file_meta, const Slice& internal_key,
+      const std::shared_ptr<const SliceTransform>& prefix_extractor,
+      HistogramImpl* file_read_hist, int level,
+      size_t max_file_size_for_l0_meta_pin, bool* checked, bool* may_match);
+
   // Return the range delete tombstone iterator of the file specified by
   // `file_meta`.
   Status GetRangeTombstoneIterator(

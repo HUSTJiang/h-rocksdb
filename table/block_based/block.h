@@ -26,6 +26,7 @@
 #include "rocksdb/table.h"
 #include "table/block_based/block_prefix_index.h"
 #include "table/block_based/data_block_hash_index.h"
+#include "table/block_based/data_block_point_index.h"
 #include "table/format.h"
 #include "table/internal_iterator.h"
 #include "test_util/sync_point.h"
@@ -355,6 +356,7 @@ class Block {
     ComparatorPointIndexState* point_index_state_;
   };
   DataBlockHashIndex data_block_hash_index_;
+  DataBlockPointIndex data_block_point_index_;
   bool index_aux_;
 };
 
@@ -627,23 +629,27 @@ class DataBlockIter final : public BlockIter<Slice> {
   DataBlockIter(const Comparator* raw_ucmp, const char* data, uint32_t restarts,
                 uint32_t num_restarts, SequenceNumber global_seqno,
                 BlockReadAmpBitmap* read_amp_bitmap, bool block_contents_pinned,
-                DataBlockHashIndex* data_block_hash_index)
+                DataBlockHashIndex* data_block_hash_index,
+                DataBlockPointIndex* data_block_point_index = nullptr)
       : DataBlockIter() {
     Initialize(raw_ucmp, data, restarts, num_restarts, global_seqno,
-               read_amp_bitmap, block_contents_pinned, data_block_hash_index);
+               read_amp_bitmap, block_contents_pinned, data_block_hash_index,
+               data_block_point_index);
   }
   void Initialize(const Comparator* raw_ucmp, const char* data,
                   uint32_t restarts, uint32_t num_restarts,
                   SequenceNumber global_seqno,
                   BlockReadAmpBitmap* read_amp_bitmap,
                   bool block_contents_pinned,
-                  DataBlockHashIndex* data_block_hash_index) {
+                  DataBlockHashIndex* data_block_hash_index,
+                  DataBlockPointIndex* data_block_point_index = nullptr) {
     InitializeBase(raw_ucmp, data, restarts, num_restarts, global_seqno,
                    block_contents_pinned);
     raw_key_.SetIsUserKey(false);
     read_amp_bitmap_ = read_amp_bitmap;
     last_bitmap_offset_ = current_ + 1;
     data_block_hash_index_ = data_block_hash_index;
+    data_block_point_index_ = data_block_point_index;
   }
 
   Slice value() const override {
@@ -663,14 +669,20 @@ class DataBlockIter final : public BlockIter<Slice> {
     if (user_key_match != nullptr) {
       *user_key_match = false;
       if (icmp_.user_comparator()->timestamp_size() == 0) {
-        bool res = data_block_hash_index_
-                       ? SeekForGetImpl(target, user_key_match)
-                       : (SeekForGetWithMatch(target, user_key_match), true);
+        bool res;
+        if (data_block_hash_index_ != nullptr ||
+            data_block_point_index_ != nullptr) {
+          res = SeekForGetImpl(target, user_key_match);
+        } else {
+          SeekForGetWithMatch(target, user_key_match);
+          res = true;
+        }
         UpdateKey();
         return res;
       }
     }
-    if (!data_block_hash_index_) {
+    if (data_block_hash_index_ == nullptr &&
+        data_block_point_index_ == nullptr) {
       SeekImpl(target);
       UpdateKey();
       return true;
@@ -734,11 +746,14 @@ class DataBlockIter final : public BlockIter<Slice> {
   std::vector<CachedPrevEntry> prev_entries_;
   int32_t prev_entries_idx_ = -1;
 
-  DataBlockHashIndex* data_block_hash_index_;
+  DataBlockHashIndex* data_block_hash_index_ = nullptr;
+  DataBlockPointIndex* data_block_point_index_ = nullptr;
 
   bool SeekForGetImpl(const Slice& target, bool* user_key_match = nullptr);
   bool TryDeferredPointSeek(const Slice& target, uint32_t restart,
                             bool* user_key_match);
+  bool TryPointIndexSeek(const Slice& target, bool* user_key_match,
+                         bool* handled);
 };
 
 // Iterator over MetaBlocks.  MetaBlocks are similar to Data Blocks and

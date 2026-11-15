@@ -11,6 +11,7 @@
 #include "db/compaction/compaction_outputs.h"
 
 #include "db/builder.h"
+#include "db/cudesc_fence.h"
 #include "utilities/transactions/gaussdb/gaussdb_db_rel_meta.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -45,6 +46,15 @@ Status CompactionOutputs::Finish(const Status& intput_status,
   if (s.ok()) {
     meta->fd.file_size = current_bytes;
     meta->marked_for_compaction = builder_->NeedCompact();
+    const TableProperties tp = builder_->GetTableProperties();
+    if (tp.num_range_deletions == 0) {
+      const auto fence_it =
+          tp.user_collected_properties.find("cudesc.column_cu_fences");
+      if (fence_it != tp.user_collected_properties.end()) {
+        DecodeCudescColumnCuFences(fence_it->second,
+                                   &meta->cudesc_column_fences);
+      }
+    }
   }
   current_output().finished = true;
   stats_.bytes_written += current_bytes;

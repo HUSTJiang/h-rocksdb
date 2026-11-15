@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstring>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -23,7 +24,9 @@
 #include "db/compaction/compaction_picker_fifo.h"
 #include "db/compaction/compaction_picker_level.h"
 #include "db/compaction/compaction_picker_universal.h"
+#include "db/cudesc_fence.h"
 #include "db/db_impl/db_impl.h"
+#include "db/index_cf_latest_value_cache.h"
 #include "db/internal_stats.h"
 #include "db/job_context.h"
 #include "db/range_del_aggregator.h"
@@ -36,12 +39,17 @@
 #include "options/options_helper.h"
 #include "port/port.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/filter_policy.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/sst_partitioner.h"
 #include "rocksdb/table.h"
-#include "rocksdb/utilities/table_properties_collectors.h"
+#include "rocksdb/table_properties.h"
 #include "rocksdb/utilities/delta_cu_memtable.h"
+#include "rocksdb/utilities/table_properties_collectors.h"
 #include "table/merging_iterator.h"
 #include "util/autovector.h"
 #include "util/cast_util.h"
+#include "util/coding.h"
 #include "util/compression.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -100,7 +108,7 @@ const Comparator* ColumnFamilyHandleImpl::GetComparator() const {
 }
 
 uint64_t ColumnFamilyHandleImpl::GetLogNumber() const {
-    return cfd()->GetLogNumber();
+  return cfd()->GetLogNumber();
 }
 
 void GetIntTblPropCollectorFactory(
@@ -214,17 +222,16 @@ ColumnFamilyOptions SanitizeOptions(const ImmutableDBOptions& db_options,
   // disables tiering (or uses a single local backend) would otherwise request
   // an impossible placement. Fall back to the original backend instead of
   // rejecting the otherwise-valid database configuration.
-  const bool routed =
-      db_options.env != nullptr &&
-      std::string(db_options.env->GetFileSystem()->Name()) ==
-          "TieredSstFileSystem";
+  const bool routed = db_options.env != nullptr &&
+                      std::string(db_options.env->GetFileSystem()->Name()) ==
+                          "TieredSstFileSystem";
   if (!routed) {
     result.sst_local_storage = false;
     result.sst_local_storage_budget = 0;
   }
-  size_t clamp_max = std::conditional<
-      sizeof(size_t) == 4, std::integral_constant<size_t, 0xffffffff>,
-      std::integral_constant<uint64_t, 64ull << 30>>::type::value;
+  size_t clamp_max = std::conditional < sizeof(size_t) == 4,
+         std::integral_constant<size_t, 0xffffffff>,
+         std::integral_constant < uint64_t, 64ull << 30 >> ::type::value;
   ClipToRange(&result.write_buffer_size, (static_cast<size_t>(64)) << 10,
               clamp_max);
   // if user sets arena_block_size, we trust user to use this value. Otherwise,
@@ -458,6 +465,181 @@ ColumnFamilyOptions SanitizeOptions(const ImmutableDBOptions& db_options,
 }
 
 namespace {
+// Cudesc keys encode relation information in the first 16 bytes and the column
+// identifier in the next 4 bytes. A 20-byte prefix therefore identifies one
+// column and is the natural compaction partition boundary.
+constexpr size_t kCudescColumnPrefixLength = 20;
+
+class CudescColumnPartitioner : public SstPartitioner {
+ public:
+  CudescColumnPartitioner(size_t prefix_len, uint64_t min_output_bytes)
+      : prefix_len_(prefix_len), min_output_bytes_(min_output_bytes) {}
+
+  const char* Name() const override { return "CudescColumnPartitioner"; }
+
+  PartitionerResult ShouldPartition(
+      const PartitionerRequest& request) override {
+    if (request.current_output_file_size < min_output_bytes_ ||
+        request.prev_user_key == nullptr ||
+        request.current_user_key == nullptr) {
+      return kNotRequired;
+    }
+    const Slice& previous = *request.prev_user_key;
+    const Slice& current = *request.current_user_key;
+    if (previous.size() < prefix_len_ || current.size() < prefix_len_) {
+      return kNotRequired;
+    }
+    return memcmp(previous.data(), current.data(), prefix_len_) == 0
+               ? kNotRequired
+               : kRequired;
+  }
+
+  bool CanDoTrivialMove(const Slice& smallest_user_key,
+                        const Slice& largest_user_key) override {
+    // Keep an already single-column file movable. Rewriting a file that spans
+    // several columns is what creates the aligned layout.
+    if (smallest_user_key.size() < prefix_len_ ||
+        largest_user_key.size() < prefix_len_) {
+      return true;
+    }
+    return memcmp(smallest_user_key.data(), largest_user_key.data(),
+                  prefix_len_) == 0;
+  }
+
+ private:
+  const size_t prefix_len_;
+  const uint64_t min_output_bytes_;
+};
+
+class CudescColumnPartitionerFactory : public SstPartitionerFactory {
+ public:
+  CudescColumnPartitionerFactory(size_t prefix_len, uint64_t min_output_bytes)
+      : prefix_len_(prefix_len), min_output_bytes_(min_output_bytes) {}
+
+  const char* Name() const override { return "CudescColumnPartitioner"; }
+
+  std::unique_ptr<SstPartitioner> CreatePartitioner(
+      const SstPartitioner::Context& /*context*/) const override {
+    return std::unique_ptr<SstPartitioner>(
+        new CudescColumnPartitioner(prefix_len_, min_output_bytes_));
+  }
+
+ private:
+  const size_t prefix_len_;
+  const uint64_t min_output_bytes_;
+};
+
+uint32_t CudescCuFromKey(const Slice& key) {
+  return (static_cast<uint32_t>(static_cast<unsigned char>(key[20])) << 24) |
+         (static_cast<uint32_t>(static_cast<unsigned char>(key[21])) << 16) |
+         (static_cast<uint32_t>(static_cast<unsigned char>(key[22])) << 8) |
+         static_cast<uint32_t>(static_cast<unsigned char>(key[23]));
+}
+
+// Records the conservative CU interval of one cudesc SST. Only fixed 24-byte
+// keys are interpreted; any other shape disables the property for that file.
+class CudescCuFenceCollector : public TablePropertiesCollector {
+ public:
+  Status AddUserKey(const Slice& key, const Slice& /*value*/,
+                    EntryType /*type*/, SequenceNumber /*seq*/,
+                    uint64_t /*file_size*/) override {
+    if (key.size() != 24) {
+      valid_ = false;
+      return Status::OK();
+    }
+    const uint32_t cu = CudescCuFromKey(key);
+    if (!has_key_) {
+      min_cu_ = max_cu_ = cu;
+      has_key_ = true;
+    } else {
+      min_cu_ = std::min(min_cu_, cu);
+      max_cu_ = std::max(max_cu_, cu);
+    }
+    if (!valid_) {
+      return Status::OK();
+    }
+    if (!has_column_) {
+      memcpy(column_.data(), key.data(), column_.size());
+      column_min_cu_ = column_max_cu_ = cu;
+      has_column_ = true;
+    } else if (memcmp(column_.data(), key.data(), column_.size()) == 0) {
+      column_min_cu_ = std::min(column_min_cu_, cu);
+      column_max_cu_ = std::max(column_max_cu_, cu);
+    } else {
+      if (!FlushColumn()) {
+        valid_ = false;
+        return Status::OK();
+      }
+      memcpy(column_.data(), key.data(), column_.size());
+      column_min_cu_ = column_max_cu_ = cu;
+    }
+    return Status::OK();
+  }
+
+  Status Finish(UserCollectedProperties* properties) override {
+    if (valid_ && has_column_ && !FlushColumn()) {
+      valid_ = false;
+    }
+    if (!valid_ || !has_key_) {
+      return Status::OK();
+    }
+    std::string min_value, max_value;
+    PutFixed32(&min_value, min_cu_);
+    PutFixed32(&max_value, max_cu_);
+    properties->insert({"cudesc.min_cu", std::move(min_value)});
+    properties->insert({"cudesc.max_cu", std::move(max_value)});
+    std::string encoded;
+    if (EncodeCudescColumnCuFences(fences_, &encoded)) {
+      properties->insert({"cudesc.column_cu_fences", std::move(encoded)});
+    }
+    return Status::OK();
+  }
+
+  UserCollectedProperties GetReadableProperties() const override {
+    if (!valid_ || !has_key_) {
+      return {};
+    }
+    return {{"cudesc.min_cu", std::to_string(min_cu_)},
+            {"cudesc.max_cu", std::to_string(max_cu_)},
+            {"cudesc.column_fence_count", std::to_string(fences_.size())}};
+  }
+
+  const char* Name() const override { return "CudescCuFenceCollector"; }
+
+ private:
+  bool FlushColumn() {
+    if (fences_.size() >= kMaxCudescColumnFences) {
+      return false;
+    }
+    CudescColumnCuFence fence;
+    fence.column = column_;
+    fence.min_cu = column_min_cu_;
+    fence.max_cu = column_max_cu_;
+    fences_.push_back(fence);
+    return true;
+  }
+
+  bool valid_ = true;
+  bool has_key_ = false;
+  uint32_t min_cu_ = 0;
+  uint32_t max_cu_ = 0;
+  bool has_column_ = false;
+  std::array<char, 20> column_{};
+  uint32_t column_min_cu_ = 0;
+  uint32_t column_max_cu_ = 0;
+  std::vector<CudescColumnCuFence> fences_;
+};
+
+class CudescCuFenceCollectorFactory : public TablePropertiesCollectorFactory {
+ public:
+  TablePropertiesCollector* CreateTablePropertiesCollector(
+      TablePropertiesCollectorFactory::Context /*context*/) override {
+    return new CudescCuFenceCollector();
+  }
+
+  const char* Name() const override { return "CudescCuFenceCollector"; }
+};
+
 ColumnFamilyOptions SanitizeOptionsForColumnFamily(
     const ImmutableDBOptions& db_options, const ColumnFamilyOptions& src,
     const std::string& name) {
@@ -467,7 +649,8 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
         db_options.enable_delta_cf_acceleration;
     if (db_options.enable_delta_cf_acceleration &&
         db_options.delta_cf_use_cu_memtable) {
-      selected.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+      selected.memtable_factory = std::make_shared<DeltaCuMemTableFactory>(
+          db_options.delta_cf_cu_fast_index);
     } else {
       selected.memtable_factory = std::make_shared<SkipListFactory>();
     }
@@ -526,6 +709,31 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
   if (!is_index && !is_cudesc && !bytewise_accelerated_delta &&
       !configured->enable_point_block_index)
     return result;
+  if (bytewise_cudesc && db_options.enable_cudesc_cf_bloom_filter) {
+    // Whole-key filtering is the exact point-read path (Get / unique check).
+    // A fixed 20-byte prefix extractor adds one filter entry per column and
+    // lets bounded column scans reject files without reading their index.
+    // Fixed-prefix keys shorter than 20 bytes are outside the prefix domain,
+    // so relation-wide and short bounds keep the unfiltered path.
+    if (!result.prefix_extractor) {
+      result.prefix_extractor.reset(
+          NewFixedPrefixTransform(kCudescColumnPrefixLength));
+    }
+  }
+  if (bytewise_cudesc && db_options.enable_cudesc_cf_column_partitioner) {
+    constexpr uint64_t kMinPartitionBytes = 64U << 10;
+    const uint64_t min_output_bytes = std::max<uint64_t>(
+        kMinPartitionBytes, result.target_file_size_base / 4);
+    result.sst_partitioner_factory =
+        std::make_shared<CudescColumnPartitionerFactory>(
+            kCudescColumnPrefixLength, min_output_bytes);
+  }
+  if (bytewise_cudesc && (db_options.enable_cudesc_cf_cu_fence ||
+                          db_options.enable_cudesc_cf_cu_file_route ||
+                          db_options.enable_cudesc_cf_cu_block_route)) {
+    result.table_properties_collector_factories.push_back(
+        std::make_shared<CudescCuFenceCollectorFactory>());
+  }
   BlockBasedTableOptions table_options = *configured;
   table_options.enable_point_block_index =
       (is_index && db_options.enable_index_cf_acceleration) ||
@@ -533,10 +741,50 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
       bytewise_accelerated_delta;
   if (is_index || is_cudesc || bytewise_accelerated_delta) {
     table_options.cache_index_and_filter_blocks =
-        is_index ? db_options.index_cf_cache_index_and_filter_blocks
-                 : (is_cudesc
-                        ? db_options.cudesc_cf_cache_index_and_filter_blocks
-                        : db_options.delta_cf_cache_index_and_filter_blocks);
+        is_index
+            ? db_options.index_cf_cache_index_and_filter_blocks
+            : (is_cudesc ? db_options.cudesc_cf_cache_index_and_filter_blocks
+                         : db_options.delta_cf_cache_index_and_filter_blocks);
+  }
+  table_options.enable_data_block_point_hash =
+      db_options.enable_cudesc_cf_data_block_point_hash && bytewise_cudesc &&
+      db_options.enable_cudesc_cf_acceleration;
+  if (bytewise_cudesc && table_options.enable_data_block_point_hash &&
+      table_options.block_restart_interval > 2) {
+    // The persisted point hash stores the exact entry offset. It pays off only
+    // when the entry can be decoded without scanning a long prefix-compressed
+    // restart interval: with interval 2 the candidate is at most one entry
+    // away, while interval 16 makes the hash probe pure overhead. Measured on
+    // cudesc: interval 2 + hash is +12% point Gets vs interval 16 without it,
+    // with bounded-scan throughput within noise. This only affects new SSTs
+    // written while the point-hash switch is enabled.
+    table_options.block_restart_interval = 2;
+  }
+  if (is_index && (db_options.enable_index_cf_l0_filter_first ||
+                   db_options.enable_index_cf_scan_resident_l0_metadata)) {
+    // The L0 filter-first point path probes the same per-file filter for every
+    // overlapping file, and a short scan seeks every overlapping L0 table on
+    // each iterator. Keep small L0 INDEX/filter metadata resident so both
+    // paths avoid a block-cache lookup and release per file. RocksDB's
+    // existing max_file_size_for_l0_meta_pin bounds this pinning; larger
+    // files keep the ordinary cache path.
+    table_options.pin_l0_filter_and_index_blocks_in_cache = true;
+    table_options.cache_index_and_filter_blocks_with_high_priority = true;
+  }
+  table_options.enable_cudesc_block_fence =
+      bytewise_cudesc && db_options.enable_cudesc_cf_cu_block_route;
+  if (table_options.enable_cudesc_block_fence) {
+    // The resident block fence decodes the complete 24-byte cudesc key from
+    // each INDEX entry. Shortened separators would make the CU unknown and
+    // force a file-wide fallback, so build new cudesc SSTs with full keys.
+    table_options.index_shortening =
+        BlockBasedTableOptions::IndexShorteningMode::kNoShortening;
+  }
+  if (bytewise_cudesc && db_options.enable_cudesc_cf_bloom_filter) {
+    table_options.whole_key_filtering = true;
+    if (!table_options.filter_policy) {
+      table_options.filter_policy.reset(NewBloomFilterPolicy(10, false));
+    }
   }
   result.table_factory.reset(NewBlockBasedTableFactory(table_options));
   return result;
@@ -690,18 +938,30 @@ ColumnFamilyData::ColumnFamilyData(
   if (_dummy_versions != nullptr) {
     internal_stats_.reset(
         new InternalStats(ioptions_.num_levels, ioptions_.clock, this));
-    table_cache_.reset(new TableCache(ioptions_, file_options, _table_cache,
-                                      block_cache_tracer, io_tracer,
-                                      db_session_id,
-                                      (db_options.db_paths.empty()
-                                           ? std::string("default")
-                                           : db_options.db_paths[0].path) +
-                                          ":" + std::to_string(id)));
+    table_cache_.reset(new TableCache(
+        ioptions_, file_options, _table_cache, block_cache_tracer, io_tracer,
+        db_session_id,
+        (db_options.db_paths.empty() ? std::string("default")
+                                     : db_options.db_paths[0].path) +
+            ":" + std::to_string(id)));
     blob_file_cache_.reset(
         new BlobFileCache(_table_cache, ioptions(), soptions(), id_,
                           internal_stats_->GetBlobFileReadHist(), io_tracer));
     blob_source_.reset(new BlobSource(ioptions(), db_id, db_session_id,
                                       blob_file_cache_.get()));
+    if ((name_ == "index" && ioptions_.enable_index_cf_latest_value_cache) ||
+        (name_ == "cudesc" &&
+         ioptions_.enable_cudesc_cf_latest_value_cache)) {
+      const size_t cache_bytes =
+          name_ == "cudesc" ? ioptions_.cudesc_cf_latest_value_cache_bytes
+                            : ioptions_.index_cf_latest_value_cache_bytes;
+      // Cudesc keys are 24 B and the target hot sets are 64K-256K. Use the
+      // same 8 MiB tag budget as the index CF: 512 tags/shard at the default
+      // 256 MiB value budget keeps the 262K hot set at a 0.25 load factor.
+      const size_t tag_bytes = IndexCfLatestValueCache::kMaxTagBytes;
+      index_cf_latest_value_cache_.reset(
+          new IndexCfLatestValueCache(cache_bytes, tag_bytes));
+    }
 
     if (ioptions_.compaction_style == kCompactionStyleLevel) {
       compaction_picker_.reset(
@@ -1210,19 +1470,15 @@ uint64_t ColumnFamilyData::GetLiveSstFilesSize() const {
 
 MemTable* ColumnFamilyData::ConstructNewMemtable(
     const MutableCFOptions& mutable_cf_options, SequenceNumber earliest_seq) {
-  return new MemTable(internal_comparator_, ioptions_, mutable_cf_options,
-                      write_buffer_manager_, earliest_seq, id_,
-                      (GetName() == "index" &&
-                       ioptions_.enable_index_cf_acceleration) ||
-                      (GetName() == "cudesc" &&
-                       ioptions_.enable_cudesc_cf_acceleration) ||
-                      (GetName() == "delta" &&
-                       ioptions_.enable_delta_cf_acceleration),
-                      internal_comparator_.user_comparator()->timestamp_size() == 0 &&
-                      ((GetName() == "index" &&
-                        ioptions_.enable_index_cf_acceleration) ||
-                       (GetName() == "cudesc" &&
-                        ioptions_.enable_cudesc_cf_acceleration)));
+  return new MemTable(
+      internal_comparator_, ioptions_, mutable_cf_options,
+      write_buffer_manager_, earliest_seq, id_,
+      (GetName() == "index" && ioptions_.enable_index_cf_acceleration) ||
+          (GetName() == "cudesc" && ioptions_.enable_cudesc_cf_acceleration) ||
+          (GetName() == "delta" && ioptions_.enable_delta_cf_acceleration),
+      internal_comparator_.user_comparator()->timestamp_size() == 0 &&
+          ((GetName() == "index" && ioptions_.enable_index_cf_acceleration) ||
+           (GetName() == "cudesc" && ioptions_.enable_cudesc_cf_acceleration)));
 }
 
 void ColumnFamilyData::CreateNewMemtable(
@@ -1435,10 +1691,12 @@ void ColumnFamilyData::InstallSuperVersion(
       old_superversion == nullptr || old_superversion->current != current() ||
       old_superversion->mem != mem_ || old_superversion->imm != imm_.current();
   if (sv_context->sst_placement_refresh && old_superversion != nullptr &&
-      old_superversion->mem == mem_ && old_superversion->imm == imm_.current()) {
+      old_superversion->mem == mem_ &&
+      old_superversion->imm == imm_.current()) {
     const auto& previous = old_superversion->mutable_cf_options;
     const auto stall_options = [](const MutableCFOptions& options) {
-      return std::tie(options.write_buffer_size, options.max_write_buffer_number,
+      return std::tie(options.write_buffer_size,
+                      options.max_write_buffer_number,
                       options.disable_auto_compactions,
                       options.level0_file_num_compaction_trigger,
                       options.level0_slowdown_writes_trigger,
@@ -1449,7 +1707,8 @@ void ColumnFamilyData::InstallSuperVersion(
     const auto* old_storage = old_superversion->current->storage_info();
     const auto* storage = current()->storage_info();
     if (stall_options(previous) == stall_options(mutable_cf_options) &&
-        old_storage->l0_delay_trigger_count() == storage->l0_delay_trigger_count() &&
+        old_storage->l0_delay_trigger_count() ==
+            storage->l0_delay_trigger_count() &&
         old_storage->estimated_compaction_needed_bytes() ==
             storage->estimated_compaction_needed_bytes()) {
       // A medium change is not another full memtable or worsening LSM debt.
@@ -1511,10 +1770,9 @@ void ColumnFamilyData::ResetThreadLocalSuperVersions() {
 
 Status ColumnFamilyData::ValidateOptions(
     const DBOptions& db_options, const ColumnFamilyOptions& cf_options) {
-  const bool routed =
-      db_options.env != nullptr &&
-      std::string(db_options.env->GetFileSystem()->Name()) ==
-          "TieredSstFileSystem";
+  const bool routed = db_options.env != nullptr &&
+                      std::string(db_options.env->GetFileSystem()->Name()) ==
+                          "TieredSstFileSystem";
   // sst_local_storage may be left at its default (true) by callers that do not
   // use tiering; SanitizeOptions() resolves that to the original backend. An
   // explicit nonzero budget with tiering disabled cannot be honored, so keep
@@ -1601,10 +1859,9 @@ Status ColumnFamilyData::SetOptions(
   Status s = GetColumnFamilyOptionsFromMap(config_opts, cf_opts, options_map,
                                            &cf_opts);
   if (s.ok()) {
-    const bool routed =
-        db_opts.env != nullptr &&
-        std::string(db_opts.env->GetFileSystem()->Name()) ==
-            "TieredSstFileSystem";
+    const bool routed = db_opts.env != nullptr &&
+                        std::string(db_opts.env->GetFileSystem()->Name()) ==
+                            "TieredSstFileSystem";
     if (!routed) {
       cf_opts.sst_local_storage = false;
     }

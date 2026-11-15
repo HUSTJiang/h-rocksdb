@@ -592,6 +592,13 @@ endif()
 include_directories(${PROJECT_SOURCE_DIR})
 include_directories(${PROJECT_SOURCE_DIR}/include)
 
+# Some benchmark/test targets include util/compression.h directly, so the
+# compression include directories must be visible to every target, not only
+# to the rocksdb library target.
+if(WITH_LZ4 AND lz4_INCLUDE_DIRS)
+  include_directories(SYSTEM ${lz4_INCLUDE_DIRS})
+endif()
+
 if(USE_COROUTINES)
   if(USE_FOLLY OR USE_FOLLY_LITE)
     message(FATAL_ERROR "Please specify exactly one of USE_COROUTINES,"
@@ -1618,6 +1625,8 @@ if(WITH_BENCHMARK_TOOLS)
   target_link_libraries(index_iterator_bench ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
   add_executable(sst_point_bench tools/sst_point_bench.cc)
   target_link_libraries(sst_point_bench ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+  add_executable(cudesc_bench tools/cudesc_bench.cc)
+  target_link_libraries(cudesc_bench ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
   add_executable(sst_candidate_options_bench
     tools/sst_candidate_options_bench.cc)
   target_link_libraries(sst_candidate_options_bench

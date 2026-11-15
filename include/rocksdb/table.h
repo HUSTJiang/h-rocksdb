@@ -148,6 +148,15 @@ struct BlockBasedTableOptions {
   // Set by index / bytewise cudesc policy. Comparator-certified block routing.
   bool enable_point_block_index = false;
 
+  // Builds a resident cudesc (20-byte column prefix, CU interval) directory
+  // that maps a point key directly to its data block. It is built and used
+  // only when cache_index_and_filter_blocks is true, because a pinned index is
+  // already cheaper than the directory; the directory replaces an index-block
+  // cache lookup. Requires complete user keys in the index
+  // (index_shortening == kNoShortening). Files with malformed/short index keys
+  // or range deletions fall back to the ordinary index lookup. Default false.
+  bool enable_cudesc_block_fence = false;
+
   // If cache_index_and_filter_blocks is enabled, cache index and filter
   // blocks with high priority. If set to true, depending on implementation of
   // block cache, index, filter, and other metadata blocks may be less likely
@@ -238,11 +247,18 @@ struct BlockBasedTableOptions {
 
   // The index type that will be used for the data block.
   enum DataBlockIndexType : char {
-    kDataBlockBinarySearch = 0,   // traditional block type
-    kDataBlockBinaryAndHash = 1,  // additional hash index
+    kDataBlockBinarySearch = 0,        // traditional block type
+    kDataBlockBinaryAndHash = 1,       // restart-granular hash index
+    kDataBlockBinaryAndPointHash = 2,  // exact entry offset hash index
   };
 
   DataBlockIndexType data_block_index_type = kDataBlockBinarySearch;
+
+  // Build and use the exact-entry data-block point hash for cudesc. Requires a
+  // comparator that does not allow different bytes to compare equal. This is an
+  // independent, default-off acceleration; the index CF keeps the configured
+  // restart interval and its ordinary block search.
+  bool enable_data_block_point_hash = false;
 
   // #entries/#buckets. It is valid only when data_block_hash_index_type is
   // kDataBlockBinaryAndHash.

@@ -372,6 +372,40 @@ class MemTableRep {
   };
   virtual void AppendDeltaLifecycleSegments(
       std::vector<DeltaLifecycleSegment>*) const {}
+  // Observational counters for the optional Delta CU fast index. They describe
+  // lookup outcomes and auxiliary memory only; they are not coverage or
+  // deletion proofs and never affect read results.
+  struct DeltaCuIndexStats {
+    uint64_t tls_hits = 0;
+    uint64_t hash_lookups = 0;
+    uint64_t hash_hits = 0;
+    uint64_t hash_misses = 0;
+    uint64_t hash_inserts = 0;
+    uint64_t hash_insert_rejected = 0;
+    uint64_t hash_grows = 0;
+    uint64_t hash_slots = 0;
+    uint64_t hash_bytes = 0;
+    uint64_t skiplist_lookups = 0;
+    uint64_t skiplist_hits = 0;
+    uint64_t cu_creates = 0;
+
+    DeltaCuIndexStats& operator+=(const DeltaCuIndexStats& other) {
+      tls_hits += other.tls_hits;
+      hash_lookups += other.hash_lookups;
+      hash_hits += other.hash_hits;
+      hash_misses += other.hash_misses;
+      hash_inserts += other.hash_inserts;
+      hash_insert_rejected += other.hash_insert_rejected;
+      hash_grows += other.hash_grows;
+      hash_slots += other.hash_slots;
+      hash_bytes += other.hash_bytes;
+      skiplist_lookups += other.skiplist_lookups;
+      skiplist_hits += other.skiplist_hits;
+      cu_creates += other.cu_creates;
+      return *this;
+    }
+  };
+  virtual DeltaCuIndexStats GetDeltaCuIndexStats() const { return {}; }
   virtual bool GetConsumeSpans(std::vector<ConsumeSpan>* spans) const {
     spans->clear();
     return false;

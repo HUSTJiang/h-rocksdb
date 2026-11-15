@@ -228,6 +228,9 @@ class MemTable {
   bool GetConsumeRuns(std::vector<MemTableRep::ConsumeRun>* runs) const {
     return table_->GetConsumeRuns(runs);
   }
+  MemTableRep::DeltaCuIndexStats GetDeltaCuIndexStats() const {
+    return table_->GetDeltaCuIndexStats();
+  }
   Status GetConsumeHistory(const Slice& key, SequenceNumber sequence,
                            std::vector<MemTableRep::ConsumeSpan>* spans,
                            bool* found) const {

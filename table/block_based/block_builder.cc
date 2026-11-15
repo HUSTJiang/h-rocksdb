@@ -62,6 +62,10 @@ BlockBuilder::BlockBuilder(
       data_block_hash_index_builder_.Initialize(
           data_block_hash_table_util_ratio);
       break;
+    case BlockBasedTableOptions::kDataBlockBinaryAndPointHash:
+      data_block_point_index_builder_.Initialize(
+          data_block_hash_table_util_ratio);
+      break;
     default:
       assert(0);
   }
@@ -77,8 +81,13 @@ void BlockBuilder::Reset() {
   counter_ = 0;
   finished_ = false;
   last_key_.clear();
+  point_index_last_user_key_.clear();
+  point_index_has_last_user_key_ = false;
   if (data_block_hash_index_builder_.Valid()) {
     data_block_hash_index_builder_.Reset();
+  }
+  if (data_block_point_index_builder_.Valid()) {
+    data_block_point_index_builder_.Reset();
   }
 #ifndef NDEBUG
   add_with_last_key_called_ = false;
@@ -107,6 +116,9 @@ size_t BlockBuilder::EstimateSizeAfterKV(const Slice& key,
     estimate += sizeof(uint32_t);  // a new restart entry.
   }
 
+  if (data_block_point_index_builder_.Valid()) {
+    estimate += sizeof(uint32_t);  // point directory slot budget
+  }
   estimate += sizeof(int32_t);  // varint for shared prefix length.
   // Note: this is an imprecise estimate as we will have to encoded size, one
   // for shared key and one for non-shared key.
@@ -127,8 +139,14 @@ Slice BlockBuilder::Finish() {
   uint32_t num_restarts = static_cast<uint32_t>(restarts_.size());
   BlockBasedTableOptions::DataBlockIndexType index_type =
       BlockBasedTableOptions::kDataBlockBinarySearch;
-  if (data_block_hash_index_builder_.Valid() &&
-      CurrentSizeEstimate() <= kMaxBlockSizeSupportedByHashIndex) {
+  if (data_block_point_index_builder_.Valid() &&
+      buffer_.size() + data_block_point_index_builder_.EstimateSize() +
+              sizeof(uint32_t) <=
+          kMaxBlockSizeSupportedByHashIndex) {
+    data_block_point_index_builder_.Finish(buffer_);
+    index_type = BlockBasedTableOptions::kDataBlockBinaryAndPointHash;
+  } else if (data_block_hash_index_builder_.Valid() &&
+             CurrentSizeEstimate() <= kMaxBlockSizeSupportedByHashIndex) {
     data_block_hash_index_builder_.Finish(buffer_);
     index_type = BlockBasedTableOptions::kDataBlockBinaryAndHash;
   }
@@ -225,6 +243,19 @@ inline void BlockBuilder::AddWithLastKeyImpl(const Slice& key,
   if (data_block_hash_index_builder_.Valid()) {
     data_block_hash_index_builder_.Add(ExtractUserKey(key),
                                        restarts_.size() - 1);
+  }
+  if (data_block_point_index_builder_.Valid()) {
+    const Slice user_key = ExtractUserKey(key);
+    const bool first_version =
+        !point_index_has_last_user_key_ ||
+        Slice(point_index_last_user_key_).compare(user_key) != 0;
+    if (first_version) {
+      data_block_point_index_builder_.Add(
+          user_key, static_cast<uint32_t>(buffer_size),
+          static_cast<uint32_t>(restarts_.size() - 1));
+      point_index_last_user_key_.assign(user_key.data(), user_key.size());
+      point_index_has_last_user_key_ = true;
+    }
   }
 
   counter_++;

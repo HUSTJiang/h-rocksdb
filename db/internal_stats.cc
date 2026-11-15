@@ -256,6 +256,8 @@ static const std::string block_cache_entry_stats = "block-cache-entry-stats";
 static const std::string fast_block_cache_entry_stats =
     "fast-block-cache-entry-stats";
 static const std::string num_immutable_mem_table = "num-immutable-mem-table";
+static const std::string delta_cu_index_stats = "delta-cu-index-stats";
+static const std::string l0_interval_route_stats = "l0-interval-route-stats";
 static const std::string num_immutable_mem_table_flushed =
     "num-immutable-mem-table-flushed";
 static const std::string mem_table_flush_pending = "mem-table-flush-pending";
@@ -342,6 +344,10 @@ const std::string DB::Properties::kFastBlockCacheEntryStats =
     rocksdb_prefix + fast_block_cache_entry_stats;
 const std::string DB::Properties::kNumImmutableMemTable =
     rocksdb_prefix + num_immutable_mem_table;
+const std::string DB::Properties::kDeltaCuIndexStats =
+    rocksdb_prefix + delta_cu_index_stats;
+const std::string DB::Properties::kL0IntervalRouteStats =
+    rocksdb_prefix + l0_interval_route_stats;
 const std::string DB::Properties::kNumImmutableMemTableFlushed =
     rocksdb_prefix + num_immutable_mem_table_flushed;
 const std::string DB::Properties::kMemTableFlushPending =
@@ -487,6 +493,12 @@ const UnorderedMap<std::string, DBPropertyInfo>
           nullptr}},
         {DB::Properties::kNumImmutableMemTable,
          {false, nullptr, &InternalStats::HandleNumImmutableMemTable, nullptr,
+          nullptr}},
+        {DB::Properties::kDeltaCuIndexStats,
+         {false, &InternalStats::HandleDeltaCuIndexStats, nullptr, nullptr,
+          nullptr}},
+        {DB::Properties::kL0IntervalRouteStats,
+         {false, &InternalStats::HandleL0IntervalRouteStats, nullptr, nullptr,
           nullptr}},
         {DB::Properties::kNumImmutableMemTableFlushed,
          {false, nullptr, &InternalStats::HandleNumImmutableMemTableFlushed,
@@ -1142,6 +1154,50 @@ bool InternalStats::HandleDBWriteStallStatsMap(
 bool InternalStats::HandleSsTables(std::string* value, Slice /*suffix*/) {
   auto* current = cfd_->current();
   *value = current->DebugString(true, true);
+  return true;
+}
+
+bool InternalStats::HandleDeltaCuIndexStats(std::string* value,
+                                            Slice /*suffix*/) {
+  if (cfd_->GetName() != "delta" || cfd_->mem() == nullptr) {
+    return false;
+  }
+  MemTableRep::DeltaCuIndexStats stats = cfd_->mem()->GetDeltaCuIndexStats();
+  stats += cfd_->imm()->current()->GetDeltaCuIndexStats();
+  std::ostringstream out;
+  out << "{\"tls_hits\":" << stats.tls_hits
+      << ",\"hash_lookups\":" << stats.hash_lookups
+      << ",\"hash_hits\":" << stats.hash_hits
+      << ",\"hash_misses\":" << stats.hash_misses
+      << ",\"hash_inserts\":" << stats.hash_inserts
+      << ",\"hash_insert_rejected\":" << stats.hash_insert_rejected
+      << ",\"hash_grows\":" << stats.hash_grows
+      << ",\"hash_slots\":" << stats.hash_slots
+      << ",\"hash_bytes\":" << stats.hash_bytes
+      << ",\"skiplist_lookups\":" << stats.skiplist_lookups
+      << ",\"skiplist_hits\":" << stats.skiplist_hits
+      << ",\"cu_creates\":" << stats.cu_creates << "}";
+  *value = out.str();
+  return true;
+}
+
+bool InternalStats::HandleL0IntervalRouteStats(std::string* value,
+                                               Slice /*suffix*/) {
+  const std::string& name = cfd_->GetName();
+  if (name != "index" && name != "cudesc") {
+    return false;
+  }
+  const auto* storage = cfd_->current()->storage_info();
+  const L0IntervalRoute& route = storage->L0Route();
+  std::ostringstream out;
+  out << "{\"enabled\":"
+      << static_cast<int>(cfd_->ioptions()->enable_index_cudesc_l0_interval_route)
+      << ",\"source_files\":" << route.num_files
+      << ",\"built\":" << static_cast<int>(route.built)
+      << ",\"order_bytes\":" << (route.built ? route.num_files * 4 : 0)
+      << ",\"tree_bytes\":" << (route.built ? route.num_files * 8 : 0)
+      << "}";
+  *value = out.str();
   return true;
 }
 

@@ -122,17 +122,21 @@ TEST_F(OptionsSettableTest, IndexCFIndependentOptionsRoundTrip) {
       "enable_index_cf_acceleration=false;"
       "index_cf_cache_index_and_filter_blocks="
       "true;enable_delta_cf_acceleration=false;delta_cf_use_cu_memtable=false;"
+      "delta_cf_cu_fast_index=true;"
       "delta_cf_cache_index_and_filter_blocks=true;"
       "enable_cudesc_cf_acceleration=false;"
-      "cudesc_cf_cache_index_and_filter_blocks=true",
+      "cudesc_cf_cache_index_and_filter_blocks=true;"
+      "enable_index_cf_scan_resident_l0_metadata=true",
       &parsed));
   ASSERT_FALSE(parsed.enable_index_cf_acceleration);
   ASSERT_TRUE(parsed.index_cf_cache_index_and_filter_blocks);
   ASSERT_FALSE(parsed.enable_delta_cf_acceleration);
   ASSERT_FALSE(parsed.delta_cf_use_cu_memtable);
+  ASSERT_TRUE(parsed.delta_cf_cu_fast_index);
   ASSERT_TRUE(parsed.delta_cf_cache_index_and_filter_blocks);
   ASSERT_FALSE(parsed.enable_cudesc_cf_acceleration);
   ASSERT_TRUE(parsed.cudesc_cf_cache_index_and_filter_blocks);
+  ASSERT_TRUE(parsed.enable_index_cf_scan_resident_l0_metadata);
   std::string serialized;
   ASSERT_OK(GetStringFromDBOptions(config, parsed, &serialized));
   DBOptions roundtrip;
@@ -141,9 +145,11 @@ TEST_F(OptionsSettableTest, IndexCFIndependentOptionsRoundTrip) {
   ASSERT_TRUE(roundtrip.index_cf_cache_index_and_filter_blocks);
   ASSERT_FALSE(roundtrip.enable_delta_cf_acceleration);
   ASSERT_FALSE(roundtrip.delta_cf_use_cu_memtable);
+  ASSERT_TRUE(roundtrip.delta_cf_cu_fast_index);
   ASSERT_TRUE(roundtrip.delta_cf_cache_index_and_filter_blocks);
   ASSERT_FALSE(roundtrip.enable_cudesc_cf_acceleration);
   ASSERT_TRUE(roundtrip.cudesc_cf_cache_index_and_filter_blocks);
+  ASSERT_TRUE(roundtrip.enable_index_cf_scan_resident_l0_metadata);
 }
 
 TEST_F(OptionsSettableTest, BlockBasedTableOptionsAllFieldsSettable) {
@@ -207,6 +213,8 @@ TEST_F(OptionsSettableTest, BlockBasedTableOptionsAllFieldsSettable) {
   ASSERT_OK(GetBlockBasedTableOptionsFromString(
       config_options, *bbto,
       "enable_point_block_index=true;"
+      "enable_cudesc_block_fence=true;"
+      "enable_data_block_point_hash=true;"
       "cache_index_and_filter_blocks=1;"
       "cache_index_and_filter_blocks_with_high_priority=true;"
       "metadata_cache_options={top_level_index_pinning=kFallback;"
@@ -421,9 +429,25 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
       "index_cf_cache_index_and_filter_blocks=false;"
       "enable_delta_cf_acceleration=false;"
       "delta_cf_use_cu_memtable=false;"
+      "delta_cf_cu_fast_index=true;"
       "delta_cf_cache_index_and_filter_blocks=true;"
       "enable_cudesc_cf_acceleration=false;"
-      "cudesc_cf_cache_index_and_filter_blocks=true;",
+      "cudesc_cf_cache_index_and_filter_blocks=true;"
+      "enable_cudesc_cf_bloom_filter=true;"
+      "enable_cudesc_cf_column_partitioner=true;"
+      "enable_cudesc_cf_cu_fence=true;"
+      "enable_cudesc_cf_cu_file_route=true;"
+      "enable_cudesc_cf_cu_block_route=true;"
+      "enable_index_cudesc_l0_interval_route=true;enable_index_cudesc_level_"
+      "route=true;enable_cudesc_cf_data_block_point_hash=true;"
+      "enable_cudesc_cf_latest_value_cache=true;"
+      "cudesc_cf_latest_value_cache_bytes=8192;"
+      "enable_index_cf_l0_filter_first=true;"
+      "index_cf_l0_filter_first_min_files=4;"
+      "enable_index_cf_latest_value_cache=true;"
+      "index_cf_latest_value_cache_bytes=4096;"
+      "enable_index_cf_latest_value_cache_multiget=true;"
+      "enable_index_cf_scan_resident_l0_metadata=true;",
       new_options));
 
   ASSERT_EQ(unset_bytes_base, NumUnsetBytes(new_options_ptr, sizeof(DBOptions),

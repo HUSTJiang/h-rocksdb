@@ -191,7 +191,10 @@ static std::unordered_map<std::string,
         {"kDataBlockBinarySearch",
          BlockBasedTableOptions::DataBlockIndexType::kDataBlockBinarySearch},
         {"kDataBlockBinaryAndHash",
-         BlockBasedTableOptions::DataBlockIndexType::kDataBlockBinaryAndHash}};
+         BlockBasedTableOptions::DataBlockIndexType::kDataBlockBinaryAndHash},
+        {"kDataBlockBinaryAndPointHash",
+         BlockBasedTableOptions::DataBlockIndexType::
+             kDataBlockBinaryAndPointHash}};
 
 static std::unordered_map<std::string,
                           BlockBasedTableOptions::IndexShorteningMode>
@@ -239,6 +242,14 @@ static std::unordered_map<std::string, OptionTypeInfo>
              OptionVerificationType::kByName, OptionTypeFlags::kCompareNever)},
         {"enable_point_block_index",
          {offsetof(struct BlockBasedTableOptions, enable_point_block_index),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"enable_cudesc_block_fence",
+         {offsetof(struct BlockBasedTableOptions, enable_cudesc_block_fence),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"enable_data_block_point_hash",
+         {offsetof(struct BlockBasedTableOptions, enable_data_block_point_hash),
           OptionType::kBoolean, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
         {"cache_index_and_filter_blocks",

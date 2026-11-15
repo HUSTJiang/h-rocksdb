@@ -257,6 +257,11 @@ DEFINE_int64(merge_keys, -1,
              "ReadRandomMergeRandom. "
              "If negative, there will be FLAGS_num keys.");
 DEFINE_int32(num_column_families, 1, "Number of Column Families to use.");
+DEFINE_bool(index_cf_benchmark, false,
+            "Use CF1 as the GaussDB index CF: name it index, read only CF1, "
+            "and allow selecting the index acceleration path.");
+DEFINE_bool(enable_index_cf_acceleration, true,
+            "Set DBOptions::enable_index_cf_acceleration for the index CF.");
 
 DEFINE_int32(
     num_hot_column_families, 0,
@@ -1266,6 +1271,7 @@ static std::string ColumnFamilyName(size_t i) {
   if (i == 0) {
     return ROCKSDB_NAMESPACE::kDefaultColumnFamilyName;
   } else {
+    if (FLAGS_index_cf_benchmark && i == 1) return "index";
     char name[100];
     snprintf(name, sizeof(name), "column_family_name_%06zu", i);
     return std::string(name);
@@ -1952,6 +1958,7 @@ struct DBWithColumnFamilies {
 
   ColumnFamilyHandle* GetCfh(int64_t rand_num) {
     assert(num_hot > 0);
+    if (FLAGS_index_cf_benchmark && cfh.size() > 1) return cfh[1];
     size_t rand_offset = 0;
     if (!cfh_idx_to_prob.empty()) {
       assert(cfh_idx_to_prob.size() == num_hot);
@@ -4050,6 +4057,10 @@ class Benchmark {
 
     options.env = FLAGS_env;
     options.wal_dir = FLAGS_wal_dir;
+    options.enable_index_cf_acceleration =
+        FLAGS_enable_index_cf_acceleration;
+    options.index_cf_cache_index_and_filter_blocks =
+        FLAGS_cache_index_and_filter_blocks;
     options.dump_malloc_stats = FLAGS_dump_malloc_stats;
     options.stats_dump_period_sec =
         static_cast<unsigned int>(FLAGS_stats_dump_period_sec);
@@ -8044,7 +8055,11 @@ class Benchmark {
     cro.bottommost_level_compaction =
         BottommostLevelCompaction::kForceOptimized;
     cro.max_subcompactions = static_cast<uint32_t>(FLAGS_subcompactions);
-    db->CompactRange(cro, nullptr, nullptr);
+    if (FLAGS_index_cf_benchmark && db == db_.db && db_.cfh.size() > 1) {
+      db->CompactRange(cro, db_.cfh[1], nullptr, nullptr);
+    } else {
+      db->CompactRange(cro, nullptr, nullptr);
+    }
   }
 
   void CompactAll() {
