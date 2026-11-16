@@ -2420,6 +2420,17 @@ class DeltaCuRep final : public MemTableRep {
     stats.skiplist_hits = skiplist_hits_.load(std::memory_order_relaxed);
     stats.cu_creates = cu_creates_.load(std::memory_order_relaxed);
     cu_fast_index_.FillStats(&stats);
+    CuList::Iterator cu(&cus_);
+    for (cu.SeekToFirst(); cu.Valid(); cu.Next()) {
+      const auto* state = reinterpret_cast<const Cu*>(cu.key());
+      auto* root = state->consume.load(std::memory_order_acquire);
+      if (root == nullptr) continue;
+      const auto consume = root->GetStats();
+      stats.consume_groups += consume.groups;
+      stats.consume_stored_entries += consume.entries;
+      stats.consume_runs += consume.runs;
+      stats.consume_bitmap_groups += consume.bitmap_groups;
+    }
     return stats;
   }
 

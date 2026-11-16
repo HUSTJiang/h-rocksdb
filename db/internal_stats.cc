@@ -1176,7 +1176,12 @@ bool InternalStats::HandleDeltaCuIndexStats(std::string* value,
       << ",\"hash_bytes\":" << stats.hash_bytes
       << ",\"skiplist_lookups\":" << stats.skiplist_lookups
       << ",\"skiplist_hits\":" << stats.skiplist_hits
-      << ",\"cu_creates\":" << stats.cu_creates << "}";
+      << ",\"cu_creates\":" << stats.cu_creates
+      << ",\"consume_groups\":" << stats.consume_groups
+      << ",\"consume_stored_entries\":" << stats.consume_stored_entries
+      << ",\"consume_runs\":" << stats.consume_runs
+      << ",\"consume_bitmap_groups\":" << stats.consume_bitmap_groups
+      << "}";
   *value = out.str();
   return true;
 }

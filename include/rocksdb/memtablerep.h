@@ -388,6 +388,12 @@ class MemTableRep {
     uint64_t skiplist_lookups = 0;
     uint64_t skiplist_hits = 0;
     uint64_t cu_creates = 0;
+    // Consume storage shape: covered offsets vs stored runs. Observational
+    // only; these are not coverage proofs and never affect visibility.
+    uint64_t consume_groups = 0;
+    uint64_t consume_stored_entries = 0;
+    uint64_t consume_runs = 0;
+    uint64_t consume_bitmap_groups = 0;
 
     DeltaCuIndexStats& operator+=(const DeltaCuIndexStats& other) {
       tls_hits += other.tls_hits;
@@ -402,6 +408,10 @@ class MemTableRep {
       skiplist_lookups += other.skiplist_lookups;
       skiplist_hits += other.skiplist_hits;
       cu_creates += other.cu_creates;
+      consume_groups += other.consume_groups;
+      consume_stored_entries += other.consume_stored_entries;
+      consume_runs += other.consume_runs;
+      consume_bitmap_groups += other.consume_bitmap_groups;
       return *this;
     }
   };

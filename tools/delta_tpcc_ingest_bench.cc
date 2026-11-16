@@ -39,8 +39,29 @@
 #include "rocksdb/utilities/tiered_sst_file_system.h"
 #include "rocksdb/utilities/delta_cu_memtable.h"
 #endif
+
+#ifndef DELTA_TPCC_VARIANT
+#define DELTA_TPCC_VARIANT "current"
+#endif
 namespace ROCKSDB_NAMESPACE {
 namespace {
+
+enum class DeltaMode { kAccel, kAccelSkiplist, kPlain, kPlainAll };
+
+const char* DeltaModeName(DeltaMode mode) {
+  switch (mode) {
+    case DeltaMode::kAccel:
+      return "accel";
+    case DeltaMode::kAccelSkiplist:
+      return "accel-skiplist";
+    case DeltaMode::kPlain:
+      return "plain";
+    case DeltaMode::kPlainAll:
+      return "plain-all";
+  }
+  return "unknown";
+}
+
 void Check(const Status& status) {
   if (!status.ok()) {
     fprintf(stderr, "simulation failed: %s\n", status.ToString().c_str());
@@ -204,7 +225,7 @@ class Simulation {
  public:
   Simulation(bool profile, uint64_t budget, size_t protection, bool indexed,
              bool command_snapshot, bool scale = false, bool trace_jobs = false,
-             unsigned cu_index = 0) {
+             unsigned cu_index = 0, DeltaMode delta_mode = DeltaMode::kAccel) {
     char temporary[] = "/tmp/rocksdb_delta_lifecycle.XXXXXX";
     const char* made = mkdtemp(temporary);
     Require(made != nullptr, "private simulation directory");
@@ -233,6 +254,14 @@ class Simulation {
     options.listeners.push_back(job_stats_);
     options.env = env_.get();
     options.write_buffer_manager = memory_;
+    const bool plain_all = delta_mode == DeltaMode::kPlainAll;
+    const bool accel = delta_mode == DeltaMode::kAccel ||
+                       delta_mode == DeltaMode::kAccelSkiplist;
+    const bool cu_memtable = delta_mode == DeltaMode::kAccel;
+    options.enable_delta_cf_acceleration = accel;
+    options.enable_index_cf_acceleration = !plain_all;
+    options.enable_cudesc_cf_acceleration = !plain_all;
+    options.delta_cf_use_cu_memtable = cu_memtable;
 #if defined(DELTA_TPCC_STAGE4)
     options.enable_sst_tiering = true;
     options.sst_local_file_system = local_;
@@ -247,12 +276,16 @@ class Simulation {
     if (scale) options.max_background_jobs = 8;
     ColumnFamilyOptions ordinary(options), delta(options);
 #if defined(DELTA_TPCC_STAGE4)
-    delta.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
-    delta.enable_delta_local_lifecycle = true;
+    if (cu_memtable) {
+      delta.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+    }
+    delta.enable_delta_local_lifecycle = accel;
     delta.sst_local_storage = true;
     delta.sst_local_storage_budget = budget;
 #endif
-    printf("delta_engine memtable=%s variant=%s\n", delta.memtable_factory->Name(), DELTA_TPCC_VARIANT);
+    printf("delta_engine memtable=%s variant=%s delta_mode=%s lifecycle=%u\n",
+           delta.memtable_factory ? delta.memtable_factory->Name() : "default",
+           DELTA_TPCC_VARIANT, DeltaModeName(delta_mode), unsigned(accel));
     delta.cf_paths = {{path_ + "/delta", 0}};
     TransactionDBOptions txn;
     txn.write_policy = GAUSSDB;
@@ -394,8 +427,50 @@ class Simulation {
 }  // namespace
 }  // namespace ROCKSDB_NAMESPACE
 int main(int argc, char** argv) {
-  if (argc != 2) return 2;
-  ROCKSDB_NAMESPACE::Simulation simulation(true, uint64_t{64} << 20, 8, false, true);
-  simulation.RunTpccIngest(argv[1]);
+  const char* trace = nullptr;
+  ROCKSDB_NAMESPACE::DeltaMode mode = ROCKSDB_NAMESPACE::DeltaMode::kAccel;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg.find("--delta-mode=") == 0) {
+      const std::string value = arg.substr(13);
+      if (value == "accel" || value == "cu") {
+        mode = ROCKSDB_NAMESPACE::DeltaMode::kAccel;
+      } else if (value == "accel-skiplist" || value == "skiplist") {
+        mode = ROCKSDB_NAMESPACE::DeltaMode::kAccelSkiplist;
+      } else if (value == "plain" || value == "off") {
+        mode = ROCKSDB_NAMESPACE::DeltaMode::kPlain;
+      } else if (value == "plain-all" || value == "off-all") {
+        mode = ROCKSDB_NAMESPACE::DeltaMode::kPlainAll;
+      } else {
+        fprintf(stderr, "unknown delta mode: %s\n", value.c_str());
+        return 2;
+      }
+    } else if (arg == "--no-acceleration") {
+      mode = ROCKSDB_NAMESPACE::DeltaMode::kPlain;
+    } else if (!arg.empty() && arg[0] == '-') {
+      fprintf(stderr,
+              "usage: %s TRACE_DIR "
+              "[--delta-mode=accel|accel-skiplist|plain|plain-all] "
+              "[--no-acceleration]\n",
+              argv[0]);
+      return 2;
+    } else if (trace == nullptr) {
+      trace = argv[i];
+    } else {
+      fprintf(stderr, "multiple trace directories\n");
+      return 2;
+    }
+  }
+  if (trace == nullptr) {
+    fprintf(stderr,
+            "usage: %s TRACE_DIR "
+            "[--delta-mode=accel|accel-skiplist|plain|plain-all] "
+            "[--no-acceleration]\n",
+            argv[0]);
+    return 2;
+  }
+  ROCKSDB_NAMESPACE::Simulation simulation(true, uint64_t{64} << 20, 8, false,
+                                           true, false, false, 0, mode);
+  simulation.RunTpccIngest(trace);
   return 0;
 }

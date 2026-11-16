@@ -795,6 +795,23 @@ uint64_t DeltaCuConsumeIndex::NumEntries() const {
   return count_;
 }
 
+DeltaCuConsumeIndex::Stats DeltaCuConsumeIndex::GetStats() const {
+  std::lock_guard<SpinMutex> lock(*writer_);
+  Stats stats;
+  stats.groups = group_count_;
+  stats.entries = count_;
+  Runs::Iterator iter(&runs_);
+  for (iter.SeekToFirst(); iter.Valid(); iter.Next()) {
+    const auto* group = reinterpret_cast<const Group*>(iter.key());
+    if (group->mode == Group::Mode::kSpans) {
+      stats.runs += group->span_count;
+    } else {
+      ++stats.bitmap_groups;
+    }
+  }
+  return stats;
+}
+
 bool DeltaCuConsumeIndex::CoverageProof::Matches(
     const Slice& cu_key, const Slice& event_key, SequenceNumber seq) const {
   return valid_ && cu_key.size() == cu_.size() &&

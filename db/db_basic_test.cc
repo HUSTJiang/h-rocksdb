@@ -8,7 +8,11 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #include "db/db_test_util.h"
@@ -113,6 +117,27 @@ std::string CudescWireTestKey(uint32_t column, uint32_t cu,
       key.push_back(static_cast<char>(field >> shift));
     }
   }
+  return key;
+}
+// Access-call-shaped Delta key: 16-byte CU prefix, 4-byte offset, 8-byte event.
+std::string DeltaCuTestKey(uint64_t cu, uint32_t offset, uint64_t event) {
+  std::string key(28, '\0');
+  key[3] = 1;
+  key[7] = 101;  // fixed relation namespace for this model
+  for (unsigned i = 0; i < 8; ++i)
+    key[8 + i] = static_cast<char>(cu >> (56 - 8 * i));
+  for (unsigned i = 0; i < 4; ++i)
+    key[16 + i] = static_cast<char>(offset >> (24 - 8 * i));
+  for (unsigned i = 0; i < 8; ++i)
+    key[20 + i] = static_cast<char>(event >> (56 - 8 * i));
+  return key;
+}
+std::string DeltaCuCudescTestKey(uint64_t cu, unsigned column) {
+  std::string key;
+  PutFixed32(&key, 1);
+  PutFixed32(&key, 101);
+  PutFixed32(&key, column);
+  PutFixed64(&key, cu);
   return key;
 }
 }  // namespace
@@ -294,6 +319,420 @@ TEST_F(DBBasicTest, DeltaAccelerationAndMemtableSelection) {
       Destroy(options);
     }
   }
+}
+
+TEST_F(DBBasicTest, DeltaCuConcurrentLifecycleStress) {
+  auto options = NativePointOptions();
+  options.create_missing_column_families = true;
+  options.write_wal_to_xlog = false;
+  options.write_manifest_to_xlog = false;
+  options.enable_delta_cf_acceleration = true;
+  options.delta_cf_use_cu_memtable = true;
+  TransactionDBOptions txoptions;
+  txoptions.write_policy = GAUSSDB;
+  txoptions.default_write_batch_flush_threshold = 0;
+  txoptions.get_oldest_xid_callback = [] { return Xid{3}; };
+  txoptions.get_dws_csn_callback = [](uint64_t) {
+    return uint64_t{COMMITSEQNO_INPROGRESS};
+  };
+  const auto path = dbname_ + "-delta-cu-concurrent";
+  std::vector<ColumnFamilyDescriptor> descriptors{
+      {"default", ColumnFamilyOptions(options)},
+      {"index", ColumnFamilyOptions(options)},
+      {"delta", ColumnFamilyOptions(options)},
+      {"cudesc", ColumnFamilyOptions(options)}};
+  std::vector<ColumnFamilyHandle*> cf;
+  TransactionDB* db = nullptr;
+  ASSERT_OK(TransactionDB::Open(options, txoptions, path, descriptors, &cf,
+                                &db));
+  auto cleanup = MakeScopeGuard([&] {
+    for (auto* h : cf) delete h;
+    delete db;
+    EXPECT_OK(DestroyDB(path, options));
+  });
+  ASSERT_TRUE(db->GetOptions(cf[2])
+                  .memtable_factory->IsInstanceOf(
+                      DeltaCuMemTableFactory::kClassName()));
+
+  constexpr unsigned kCus = 8;
+  constexpr unsigned kTxPerCu = 8;
+  constexpr unsigned kRowsPerTx = 100;
+  constexpr unsigned kExpected = kRowsPerTx * kTxPerCu;
+  constexpr unsigned kColumns = 2;
+  constexpr unsigned kWriters = 4;
+  constexpr unsigned kMergers = 2;
+
+  auto delta_key = DeltaCuTestKey;
+  auto cudesc_key = DeltaCuCudescTestKey;
+  auto check = [](const Status& status) {
+    if (!status.ok()) {
+      fprintf(stderr, "delta CU lifecycle: %s\n", status.ToString().c_str());
+      std::abort();
+    }
+  };
+
+  std::atomic<uint64_t> csn{100};
+  std::atomic<uint64_t> next_xid{1000};
+  std::atomic<unsigned> next_slot{0};
+  std::array<std::atomic<unsigned>, kCus> completed{};
+  std::array<std::atomic<bool>, kCus> closed{};
+  std::array<std::atomic<bool>, kCus> claimed{};
+  std::array<std::atomic<bool>, kCus> merged{};
+  std::mutex mutex;
+  std::condition_variable state_changed;
+  std::atomic<bool> writers_done{false};
+
+  auto begin = [&] {
+    WriteOptions write;
+    write.protection_bytes_per_key = 8;
+    std::unique_ptr<Transaction> tx(db->BeginTransaction(write));
+    check(tx == nullptr ? Status::Aborted("begin") : Status::OK());
+    check(tx->SetName(std::to_string(next_xid.fetch_add(1))));
+    tx->DisableIndexing();
+    tx->SetSnapshot();
+    return tx;
+  };
+  auto commit = [&](Transaction* tx) {
+    check(tx->FlushWriteBufferToDB());
+    check(tx->Prepare());
+    check(tx->CommitWithCsn(csn.fetch_add(1)));
+  };
+
+  auto writer = [&] {
+    constexpr unsigned kTotalSlots = kCus * kTxPerCu;
+    while (true) {
+      const unsigned slot = next_slot.fetch_add(1);
+      if (slot >= kTotalSlots) return;
+      const unsigned cu = slot / kTxPerCu;
+      const unsigned tx_slot = slot % kTxPerCu;
+      auto tx = begin();
+      for (unsigned row = 0; row < kRowsPerTx; ++row) {
+        const uint32_t offset = tx_slot * kRowsPerTx + row;
+        check(tx->PutUnlock(cf[2], delta_key(1000 + cu, offset, 1),
+                            std::string(64, 'd')));
+        if ((row + 1) % 32 == 0) {
+          check(tx->FlushWriteBufferToDB());
+        }
+      }
+      commit(tx.get());
+      if (completed[cu].fetch_add(1) + 1 == kTxPerCu) {
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          closed[cu].store(true, std::memory_order_release);
+        }
+        state_changed.notify_all();
+      }
+    }
+  };
+
+  auto merger = [&] {
+    while (true) {
+      unsigned cu = kCus;
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        state_changed.wait(lock, [&] {
+          for (unsigned i = 0; i < kCus; ++i) {
+            if (closed[i].load(std::memory_order_acquire) &&
+                !claimed[i].load() && !merged[i].load()) {
+              return true;
+            }
+          }
+          return writers_done.load();
+        });
+        for (unsigned i = 0; i < kCus; ++i) {
+          if (closed[i].load(std::memory_order_acquire) &&
+              !claimed[i].load() && !merged[i].load()) {
+            cu = i;
+            claimed[i].store(true, std::memory_order_release);
+            break;
+          }
+        }
+        if (cu == kCus) {
+          bool all_merged = true;
+          for (unsigned i = 0; i < kCus; ++i) {
+            if (!merged[i].load(std::memory_order_acquire)) {
+              all_merged = false;
+              break;
+            }
+          }
+          if (all_merged) return;
+          state_changed.wait_for(lock, std::chrono::milliseconds(1));
+          continue;
+        }
+      }
+
+      bool success = false;
+      for (unsigned attempt = 0; attempt < 200 && !success; ++attempt) {
+        auto tx = begin();
+        const auto low = delta_key(1000 + cu, 0, 0).substr(0, 16);
+        const auto high = delta_key(1000 + cu + 1, 0, 0).substr(0, 16);
+        Slice lower(low), upper(high);
+        ReadOptions read;
+        read.xmin = 3;
+        read.snapshot_csn = csn.load();
+        read.iterate_lower_bound = &lower;
+        read.iterate_upper_bound = &upper;
+        std::unique_ptr<AllVersionsIterator> iterator(
+            db->GetAllVersionsForDelta(read, cf[2]));
+        check(iterator == nullptr ? Status::Aborted("iterator") : Status::OK());
+        tx->RegisterAllversionIterator(iterator.get());
+        std::vector<std::string> keys;
+        bool unresolved = false;
+        for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+          const auto entry = iterator->Entry();
+          check(entry.key.starts_with(lower) ? Status::OK()
+                                             : Status::Corruption("bound"));
+          if (entry.xmin_type != SequenceType::CSN) {
+            unresolved = true;
+            continue;
+          }
+          if (entry.xmin > read.snapshot_csn) continue;
+          if (entry.xmax_type == SequenceType::CSN &&
+              entry.xmax <= read.snapshot_csn) {
+            continue;
+          }
+          if (entry.xmax_type == SequenceType::XID) {
+            unresolved = true;
+            continue;
+          }
+          keys.push_back(entry.key.ToString());
+        }
+        check(iterator->status());
+        iterator.reset();
+        if (unresolved || keys.size() != kExpected) {
+          check(tx->Rollback());
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          continue;
+        }
+        for (unsigned column = 0; column < kColumns; ++column) {
+          check(tx->PutUnlock(cf[3], cudesc_key(1000 + cu, column),
+                              "model-cu"));
+        }
+        for (size_t i = 0; i < keys.size(); ++i) {
+          check(tx->Delete(cf[2], keys[i]));
+          if ((i + 1) % 128 == 0) check(tx->FlushWriteBufferToDB());
+        }
+        commit(tx.get());
+        success = true;
+      }
+      check(success ? Status::OK() : Status::Aborted("merge retries"));
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        merged[cu].store(true, std::memory_order_release);
+      }
+      state_changed.notify_all();
+    }
+  };
+
+  std::vector<std::thread> writers;
+  std::vector<std::thread> mergers;
+  for (unsigned i = 0; i < kWriters; ++i) writers.emplace_back(writer);
+  for (unsigned i = 0; i < kMergers; ++i) mergers.emplace_back(merger);
+  for (auto& thread : writers) thread.join();
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    writers_done.store(true, std::memory_order_release);
+  }
+  state_changed.notify_all();
+  for (auto& thread : mergers) thread.join();
+  for (unsigned i = 0; i < kCus; ++i) {
+    ASSERT_TRUE(merged[i].load());
+  }
+
+  auto verify = [&](const char* phase) {
+    for (unsigned cu = 0; cu < kCus; ++cu) {
+      auto tx = begin();
+      const auto low = delta_key(1000 + cu, 0, 0).substr(0, 16);
+      const auto high = delta_key(1000 + cu + 1, 0, 0).substr(0, 16);
+      Slice lower(low), upper(high);
+      ReadOptions read;
+      read.xmin = 3;
+      read.snapshot_csn = csn.load();
+      read.iterate_lower_bound = &lower;
+      read.iterate_upper_bound = &upper;
+      std::unique_ptr<AllVersionsIterator> iterator(
+          db->GetAllVersionsForDelta(read, cf[2]));
+      ASSERT_NE(iterator, nullptr);
+      tx->RegisterAllversionIterator(iterator.get());
+      unsigned live = 0;
+      for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+        const auto entry = iterator->Entry();
+        ASSERT_TRUE(entry.key.starts_with(lower));
+        if (entry.xmin_type == SequenceType::CSN &&
+            entry.xmin <= read.snapshot_csn &&
+            !(entry.xmax_type == SequenceType::CSN &&
+              entry.xmax <= read.snapshot_csn)) {
+          ++live;
+        }
+      }
+      ASSERT_OK(iterator->status());
+      iterator.reset();
+      ASSERT_OK(tx->Rollback());
+      EXPECT_EQ(0U, live) << phase << " cu " << cu;
+      for (unsigned column = 0; column < kColumns; ++column) {
+        std::string value;
+        ASSERT_OK(db->Get(ReadOptions(), cf[3],
+                          cudesc_key(1000 + cu, column), &value));
+        EXPECT_EQ("model-cu", value);
+      }
+    }
+  };
+
+  for (auto* handle : cf) {
+    ASSERT_OK(db->Flush(FlushOptions(), handle));
+  }
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db->CompactRange(compact, cf[2], nullptr, nullptr));
+  verify("after-drain");
+
+  for (auto* handle : cf) delete handle;
+  cf.clear();
+  delete db;
+  db = nullptr;
+  ASSERT_OK(TransactionDB::Open(options, txoptions, path, descriptors, &cf,
+                                &db));
+  verify("after-reopen");
+}
+
+TEST_F(DBBasicTest, DeltaCuSstDataMemtableConsumePointGet) {
+  auto options = NativePointOptions();
+  options.create_missing_column_families = true;
+  options.write_wal_to_xlog = false;
+  options.write_manifest_to_xlog = false;
+  TransactionDBOptions txoptions;
+  txoptions.write_policy = GAUSSDB;
+  txoptions.default_write_batch_flush_threshold = 0;
+  txoptions.get_oldest_xid_callback = [] { return Xid{3}; };
+  txoptions.get_dws_csn_callback = [](uint64_t) {
+    return uint64_t{COMMITSEQNO_INPROGRESS};
+  };
+  const auto path = dbname_ + "-delta-cu-point-get";
+  std::vector<ColumnFamilyDescriptor> descriptors{
+      {"default", ColumnFamilyOptions(options)},
+      {"index", ColumnFamilyOptions(options)},
+      {"delta", ColumnFamilyOptions(options)},
+      {"cudesc", ColumnFamilyOptions(options)}};
+  std::vector<ColumnFamilyHandle*> cf;
+  TransactionDB* db = nullptr;
+  ASSERT_OK(TransactionDB::Open(options, txoptions, path, descriptors, &cf,
+                                &db));
+  auto cleanup = MakeScopeGuard([&] {
+    for (auto* h : cf) delete h;
+    delete db;
+    EXPECT_OK(DestroyDB(path, options));
+  });
+
+  constexpr uint64_t kCu = 1000;
+  constexpr unsigned kRows = 256;
+  constexpr unsigned kDeleteBatch = 64;
+  std::atomic<uint64_t> csn{100};
+  std::atomic<uint64_t> next_xid{1000};
+  auto begin = [&] {
+    WriteOptions write;
+    write.protection_bytes_per_key = 8;
+    std::unique_ptr<Transaction> tx(db->BeginTransaction(write));
+    EXPECT_NE(tx, nullptr);
+    EXPECT_OK(tx->SetName(std::to_string(next_xid.fetch_add(1))));
+    tx->DisableIndexing();
+    tx->SetSnapshot();
+    return tx;
+  };
+  auto commit = [&](Transaction* tx) {
+    ASSERT_OK(tx->FlushWriteBufferToDB());
+    ASSERT_OK(tx->Prepare());
+    ASSERT_OK(tx->CommitWithCsn(csn.fetch_add(1)));
+  };
+
+  {
+    auto tx = begin();
+    for (unsigned row = 0; row < kRows; ++row) {
+      ASSERT_OK(tx->PutUnlock(cf[2], DeltaCuTestKey(kCu, row, 1),
+                              std::string(64, 'd')));
+    }
+    commit(tx.get());
+  }
+  // Data is now in an SST, but nothing has been consumed.
+  ASSERT_OK(db->Flush(FlushOptions(), cf[2]));
+
+  // Consume in multiple small transactions so each commit stays below the
+  // eager-reclaim threshold; the proofs remain in the mutable memtable.
+  for (unsigned first = 0; first < kRows; first += kDeleteBatch) {
+    auto tx = begin();
+    for (unsigned row = first; row < first + kDeleteBatch; ++row) {
+      ASSERT_OK(tx->Delete(cf[2], DeltaCuTestKey(kCu, row, 1)));
+    }
+    commit(tx.get());
+  }
+
+  auto live_versions = [&]() {
+    auto tx = begin();
+    const auto low = DeltaCuTestKey(kCu, 0, 0).substr(0, 16);
+    const auto high = DeltaCuTestKey(kCu + 1, 0, 0).substr(0, 16);
+    Slice lower(low), upper(high);
+    ReadOptions read;
+    read.xmin = 3;
+    read.snapshot_csn = csn.load();
+    read.iterate_lower_bound = &lower;
+    read.iterate_upper_bound = &upper;
+    std::unique_ptr<AllVersionsIterator> iterator(
+        db->GetAllVersionsForDelta(read, cf[2]));
+    EXPECT_NE(iterator, nullptr);
+    if (iterator == nullptr) return 0U;
+    tx->RegisterAllversionIterator(iterator.get());
+    unsigned live = 0;
+    for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+      const auto entry = iterator->Entry();
+      EXPECT_TRUE(entry.key.starts_with(lower));
+      if (entry.xmin_type == SequenceType::CSN &&
+          entry.xmin <= read.snapshot_csn &&
+          !(entry.xmax_type == SequenceType::CSN &&
+            entry.xmax <= read.snapshot_csn)) {
+        ++live;
+      }
+    }
+    EXPECT_OK(iterator->status());
+    iterator.reset();
+    EXPECT_OK(tx->Rollback());
+    return live;
+  };
+  auto expect_gone = [&](const char* phase) {
+    for (unsigned row = 0; row < kRows; ++row) {
+      std::string value;
+      const Status status = db->Get(ReadOptions(), cf[2],
+                                    DeltaCuTestKey(kCu, row, 1), &value);
+      EXPECT_TRUE(status.IsNotFound())
+          << phase << " row " << row << ": " << status.ToString();
+    }
+    EXPECT_EQ(0U, live_versions()) << phase;
+  };
+
+  // Prove the consume proofs are still in the mutable/immutable memtables at
+  // the first checkpoint; otherwise this test would silently degrade into the
+  // consume-in-SST case.
+  std::string consume_stats;
+  ASSERT_TRUE(db->GetProperty(cf[2], DB::Properties::kDeltaCuIndexStats,
+                              &consume_stats));
+  EXPECT_NE(std::string::npos,
+            consume_stats.find("\"consume_stored_entries\":256"))
+      << consume_stats;
+
+  expect_gone("data-sst-consume-memtable");
+  // Flush the consume proofs; the older DATA SST must still be shadowed.
+  ASSERT_OK(db->Flush(FlushOptions(), cf[2]));
+  expect_gone("data-sst-consume-sst");
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db->CompactRange(compact, cf[2], nullptr, nullptr));
+  expect_gone("after-compaction");
+
+  for (auto* handle : cf) delete handle;
+  cf.clear();
+  delete db;
+  db = nullptr;
+  ASSERT_OK(TransactionDB::Open(options, txoptions, path, descriptors, &cf,
+                                &db));
+  expect_gone("after-reopen");
 }
 
 TEST_F(DBBasicTest, IndexCudescAllVersionsDifferential) {

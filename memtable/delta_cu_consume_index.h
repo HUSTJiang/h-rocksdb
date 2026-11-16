@@ -53,6 +53,15 @@ class DeltaCuConsumeIndex {
     span->last = last;
     span->last_checksum = Checksum(checksum);
   }
+  // Observational size split for P0/S1 attribution. Entries count covered
+  // offsets; runs count stored RunSpan units; bitmap groups store no runs.
+  struct Stats {
+    uint64_t groups = 0;
+    uint64_t entries = 0;
+    uint64_t runs = 0;
+    uint64_t bitmap_groups = 0;
+  };
+  Stats GetStats() const;
   Status Snapshot(std::vector<Span>* spans) const;
   // Copy only runs covering one exact event/offset, in original descending
   // sequence order. Unrelated events and runs within each sequence are skipped.

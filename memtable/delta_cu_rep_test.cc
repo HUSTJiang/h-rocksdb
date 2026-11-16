@@ -1327,6 +1327,47 @@ TEST_F(DeltaCuRepTest, ConsumeBitmapChecksAndSetsLongSpansByWord) {
   EXPECT_EQ(65U, spans.size());
 }
 
+TEST_F(DeltaCuRepTest, ConsumeStatsSeparateStoredEntriesFromRuns) {
+  const auto cu = CuKey(14, 0);
+  constexpr uint64_t kEvent = 0x6565656565656565;
+  constexpr SequenceNumber kSequence = 66;
+  DeltaCuConsumeIndex index(&arena_, cu.data(), 0);
+  DeltaCuConsumeIndex::Span run{};
+  memcpy(run.event.data(), CuKey(14, 0, kEvent).data() + 20, 8);
+  run.sequence = kSequence;
+  run.first = 10;
+  run.last = 19;
+  ASSERT_TRUE(index.AddSpanLocked(run));
+  run.first = 1000;
+  run.last = 1009;
+  ASSERT_TRUE(index.AddSpanLocked(run));
+
+  auto stats = index.GetStats();
+  EXPECT_EQ(1U, stats.groups);
+  EXPECT_EQ(20U, stats.entries);
+  EXPECT_EQ(2U, stats.runs);
+  EXPECT_EQ(0U, stats.bitmap_groups);
+
+  // A second event/sequence group: one contiguous run plus a dense holey
+  // suffix that promotes to a bitmap. Bitmap groups store no RunSpan units.
+  DeltaCuConsumeIndex::Span second = run;
+  second.sequence = kSequence + 1;
+  second.first = 400;
+  second.last = 409;
+  ASSERT_TRUE(index.AddSpanLocked(second));
+  for (uint32_t offset = 410; offset <= 472; offset += 2) {
+    DeltaCuConsumeIndex::Span point = second;
+    point.first = point.last = offset;
+    ASSERT_TRUE(index.AddSpanLocked(point));
+  }
+
+  stats = index.GetStats();
+  EXPECT_EQ(2U, stats.groups);
+  EXPECT_EQ(62U, stats.entries);
+  EXPECT_EQ(2U, stats.runs);
+  EXPECT_EQ(1U, stats.bitmap_groups);
+}
+
 TEST_F(DeltaCuRepTest, ConsumeSparseRunsSeekOutOfOrderInsertions) {
   const auto cu = CuKey(13, 0);
   constexpr uint64_t kEvent = 0x6565656565656565;
@@ -5133,6 +5174,8 @@ TEST_F(DeltaCuRepTest, DBOptionEnablesDeltaCuFastIndex) {
                               &property));
   EXPECT_NE(std::string::npos, property.find("\"hash_inserts\":256"));
   EXPECT_NE(std::string::npos, property.find("\"cu_creates\":256"));
+  EXPECT_NE(std::string::npos,
+            property.find("\"consume_stored_entries\":0"));
   std::string ignored;
   ASSERT_FALSE(db->GetProperty(handles[0],
                                DB::Properties::kDeltaCuIndexStats, &ignored));
