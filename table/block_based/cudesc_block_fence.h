@@ -98,7 +98,15 @@ class CudescBlockFence {
     if (single_relation_) {
       if (memcmp(column.data(), relation_.data(), relation_.size()) == 0) {
         const uint32_t column_id = DecodeCudescColumnId(column.data() + 16);
-        auto found =
+        // Reuse the sorted directory as a checked dense-ID lookup. No new
+        // metadata or mutable cross-view cache is required.
+        if (!columns_.empty()) {
+          const uint32_t slot = column_id - columns_.front().column_id;
+          if (slot < columns_.size() && columns_[slot].column_id == column_id) {
+            it = &columns_[slot];
+          }
+        }
+        auto found = it ? columns_.end() :
             std::lower_bound(columns_.begin(), columns_.end(), column_id,
                              [](const ColumnEntry& entry, uint32_t key) {
                                return entry.column_id < key;

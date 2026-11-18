@@ -16,7 +16,7 @@ namespace ROCKSDB_NAMESPACE {
 
 inline bool DeltaConsumeVisibleInSnapshots(
     SequenceNumber sequence, const std::vector<SequenceNumber>& snapshots,
-    SnapshotChecker* checker) {
+    const SnapshotChecker* checker) {
   return checker == nullptr ||
          std::all_of(snapshots.begin(), snapshots.end(), [&](SequenceNumber s) {
            return checker->CheckInSnapshot(sequence, s) ==
@@ -28,7 +28,7 @@ inline bool DeltaConsumeVisibleInSnapshots(
 // seeing its delete. Prove the complete immutable input terminal before
 // granting deletion elision; pin the same frontier as the actual job.
 inline bool DeltaJobAllStatesTerminal(InternalIterator* iter,
-                                      SnapshotChecker* checker,
+                                      const SnapshotChecker* checker,
                                       SequenceNumber frontier, Status* status) {
   if (!checker) return true;
   if (!checker->UseCustomJobSnapshot() ||
@@ -85,7 +85,7 @@ inline bool SameDeltaConsumeIdentity(const Span& a, const Span& b) {
 template <class Span>
 inline uint64_t FoldEquivalentCommittedConsumeSpans(
     std::vector<Span>* spans,
-    const std::vector<SequenceNumber>& snapshots, SnapshotChecker* checker) {
+    const std::vector<SequenceNumber>& snapshots, const SnapshotChecker* checker) {
   if (!checker) return 0;
   size_t write = 0;
   uint64_t removed = 0, previous_token = 0;
@@ -130,7 +130,7 @@ inline uint64_t FoldEquivalentCommittedConsumeSpans(
 template <class Span>
 inline uint64_t FoldDeltaConsumeHistory(
     std::vector<Span>* spans,
-    const std::vector<SequenceNumber>& snapshots, SnapshotChecker* checker,
+    const std::vector<SequenceNumber>& snapshots, const SnapshotChecker* checker,
     SequenceNumber frontier) {
   if (spans->size() < 2 ||
       (checker && (!checker->HasStableTerminalKeyStates() ||

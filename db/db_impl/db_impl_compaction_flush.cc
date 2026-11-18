@@ -7,10 +7,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include <cinttypes>
+#include <array>
 #include <deque>
 
 #include "db/builder.h"
 #include "db/db_impl/db_impl.h"
+#include "db/delta_memtable_reclaim.h"
+#include "db/delta_persistent_reclaim.h"
+#include "db/delta_read_lease.h"
 #include "db/error_handler.h"
 #include "db/event_helpers.h"
 #include "file/sst_file_manager_impl.h"
@@ -345,13 +349,10 @@ Status DBImpl::FlushMemTableToOutputFile(
     auto sfm = static_cast<SstFileManagerImpl*>(
         immutable_db_options_.sst_file_manager.get());
     if (sfm) {
-      // Notify sst_file_manager that a new file was added
-      std::string file_path = MakeTableFileName(
-          cfd->ioptions()->cf_paths[0].path, file_meta.fd.GetNumber());
-      // TODO (PR7798).  We should only add the file to the FileManager if it
-      // exists. Otherwise, some tests may fail.  Ignore the error in the
-      // interim.
-      sfm->OnAddFile(file_path).PermitUncheckedError();
+      for (uint64_t number : flush_job.GetOutputFileNumbers()) {
+        const auto file_path = MakeTableFileName(cfd->ioptions()->cf_paths[0].path, number);
+        sfm->OnAddFile(file_path).PermitUncheckedError();
+      }
       if (sfm->IsMaxAllowedSpaceReached()) {
         Status new_bg_error =
             Status::SpaceLimit("Max allowed space was reached");
@@ -762,12 +763,10 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
       NotifyOnFlushCompleted(cfds[i], all_mutable_cf_options[i],
                              jobs[i]->GetCommittedFlushJobsInfo());
       if (sfm) {
-        std::string file_path = MakeTableFileName(
-            cfds[i]->ioptions()->cf_paths[0].path, file_meta[i].fd.GetNumber());
-        // TODO (PR7798).  We should only add the file to the FileManager if it
-        // exists. Otherwise, some tests may fail.  Ignore the error in the
-        // interim.
-        sfm->OnAddFile(file_path).PermitUncheckedError();
+        for (uint64_t number : jobs[i]->GetOutputFileNumbers()) {
+          const auto file_path = MakeTableFileName(cfds[i]->ioptions()->cf_paths[0].path, number);
+          sfm->OnAddFile(file_path).PermitUncheckedError();
+        }
         if (sfm->IsMaxAllowedSpaceReached() &&
             error_handler_.GetBGError().ok()) {
           Status new_bg_error =
@@ -1374,6 +1373,27 @@ Status DBImpl::CompactFilesImpl(
     return s;
   }
 
+  if (output_level == 0 && version->storage_info()->HasDeltaConsumeFiles()) {
+    bool has_consume = false, has_data = false;
+    for (const auto& input : input_files)
+      for (const auto* file : input.files) {
+        has_consume |= file->delta_role == DeltaFileRole::kConsume;
+        has_data |= file->delta_role != DeltaFileRole::kConsume;
+      }
+    if (has_consume && has_data) {
+      // Explicit mixed L0 compaction removes an overlay's independent role.
+      // Close its DATA dependency range before returning to native file-order
+      // reads. Pure consume maintenance deliberately keeps its small inputs.
+      assert(input_files.size() == 1 && input_files.front().level == 0);
+      InternalKey smallest, largest;
+      cfd->compaction_picker()->GetRange(input_files.front(), &smallest, &largest);
+      std::vector<FileMetaData*> expanded_inputs;
+      version->storage_info()->GetOverlappingInputs(
+          0, &smallest, &largest, &expanded_inputs);
+      input_files.front().files = std::move(expanded_inputs);
+    }
+  }
+
   for (const auto& inputs : input_files) {
     if (cfd->compaction_picker()->AreFilesInCompaction(inputs.files)) {
       return Status::Aborted(
@@ -1735,15 +1755,7 @@ Status DBImpl::ReFitLevel(ColumnFamilyData* cfd, int level, int target_level) {
 
     for (const auto& f : vstorage->LevelFiles(level)) {
       edit.DeleteFile(level, f->fd.GetNumber());
-      edit.AddFile(
-          to_level, f->fd.GetNumber(), f->fd.GetPathId(), f->fd.GetFileSize(),
-          f->smallest, f->largest, f->fd.smallest_seqno, f->fd.largest_seqno,
-          f->fd.non_zero_smallest_seqno, f->marked_for_compaction,
-          f->temperature, f->oldest_blob_file_number, f->oldest_ancester_time,
-          f->file_creation_time, f->epoch_number, f->file_checksum,
-          f->file_checksum_func_name, f->unique_id,
-          f->compensated_range_deletion_size, f->sst_file_placement);
-      edit.SetLastNewFileDbRelMetas(f->db_rel_metas);
+      edit.AddFile(to_level, *f);
     }
     ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                     "[%s] Apply version edit:\n%s", cfd->GetName().c_str(),
@@ -1751,7 +1763,6 @@ Status DBImpl::ReFitLevel(ColumnFamilyData* cfd, int level, int target_level) {
 
     Status status = versions_->LogAndApply(cfd, mutable_cf_options, &edit,
                                            &mutex_, directories_.GetDbDir());
-
     cfd->compaction_picker()->UnregisterCompaction(c.get());
     c.reset();
 
@@ -2087,6 +2098,7 @@ void DBImpl::StopDeltaReclamation() {
 
 void DBImpl::SweepDeltaReclamation() {
   std::vector<std::pair<uint32_t, SequenceNumber>> candidates;
+  std::vector<uint32_t> disk_candidates;
   {
     InstrumentedMutexLock lock(&mutex_);
     if (shutting_down_.load() || !snapshot_checker_) return;
@@ -2097,6 +2109,8 @@ void DBImpl::SweepDeltaReclamation() {
       if (cfd->IsDropped() || cfd->GetName() != "delta" ||
           !cfd->ioptions()->enable_delta_local_lifecycle)
         continue;
+      if (cfd->current()->storage_info()->HasDeltaConsumeFiles())
+        disk_candidates.push_back(cfd->GetID());
       if (frontier > cfd->delta_last_disk_snapshot) {
         cfd->delta_last_disk_snapshot = frontier;
         cfd->current()->storage_info()->UpdateOldestSnapshot(frontier);
@@ -2122,13 +2136,362 @@ void DBImpl::SweepDeltaReclamation() {
     }
     MaybeScheduleFlushOrCompaction();
   }
-  for (const auto& candidate : candidates)
+  for (const auto& candidate : candidates) {
+    ReclaimDeltaPayload(candidate.first);
     MaybeReclaimDeltaMemory(candidate.first, candidate.second, true);
+  }
+  for (uint32_t id : disk_candidates) ReclaimDeltaFiles(id).PermitUncheckedError();
+}
+
+void DBImpl::ReclaimDeltaPayload(uint32_t column_family_id) {
+  SuperVersion* view;
+  std::vector<SequenceNumber> snapshots;
+  SnapshotChecker* checker = nullptr;
+  SequenceNumber conflict;
+  SequenceNumber frontier;
+  JobContext job(next_job_id_.fetch_add(1));
+  {
+    InstrumentedMutexLock lock(&mutex_);
+    auto* cfd = versions_->GetColumnFamilySet()->GetColumnFamily(column_family_id);
+    if (!cfd || cfd->IsDropped() || shutting_down_.load() ||
+        !cfd->ioptions()->enable_delta_local_lifecycle ||
+        !cfd->mem()->SupportsDirectConsume() || cfd->mem()->HasRangeDeletions() ||
+        cfd->ioptions()->allow_ingest_behind ||
+        cfd->ioptions()->merge_operator ||
+        cfd->ioptions()->compaction_filter_factory) return;
+    view = cfd->GetSuperVersion()->Ref();
+    GetSnapshotContext(&job, &snapshots, &conflict, &checker);
+    frontier = checker ? job.GetJobSnapshotSequence() : GetLastPublishedSequence();
+  }
+  struct Context {
+    const std::vector<SequenceNumber>* snapshots;
+    SnapshotChecker* checker;
+    SequenceNumber frontier;
+    std::atomic<bool>* gate;
+  } context{&snapshots, checker, frontier, &delta_payload_publish_};
+  const auto result = view->mem->ReclaimDeltaPayload(&context,
+      [](void* opaque, uint64_t consume, uint64_t data) {
+        const auto& input = *static_cast<Context*>(opaque);
+        return DeltaCanReclaimSequence(consume, data, *input.snapshots,
+                                       input.checker, input.frontier);
+      },
+      [](void* opaque) {
+        return DeltaReadLease::TryClose(static_cast<Context*>(opaque)->gate);
+      },
+      [](void* opaque) {
+        static_cast<Context*>(opaque)->gate->store(false,
+                                                  std::memory_order_seq_cst);
+      });
+  if (result.entries) {
+    ROCKS_LOG_INFO(immutable_db_options_.info_log,
+        "Delta payload retired entries=%" PRIu64 " bytes=%" PRIu64
+        " reusable=%" PRIu64, result.entries, result.bytes,
+        result.reusable_bytes);
+  }
+  CleanupSuperVersion(view);
+  job.Clean();
+}
+
+// Whole-file retirement changes only the Version. Old readers continue to
+// own their old Version/files; physical unlink uses the ordinary obsolete-file
+// path after the last reference exits. The scan never holds the DB mutex.
+Status DBImpl::ReclaimDeltaFiles(uint32_t column_family_id, bool drain) {
+  using File = DeltaPersistentReclaim::SourceFile;
+  std::vector<File> data, consumes, examined, retired, empty_consumes;
+  struct PartialExtentPlan {
+    File file;
+    uint64_t reclaimable_bytes;
+    std::shared_ptr<DeltaRetiredExtents> extents;
+  };
+  std::vector<PartialExtentPlan> partial;
+  std::vector<SequenceNumber> snapshots;
+  SnapshotChecker* checker = nullptr;
+  SequenceNumber earliest_conflict = kMaxSequenceNumber;
+  SuperVersion* view;
+  ColumnFamilyData* cfd;
+  JobContext job(next_job_id_.fetch_add(1), true);
+  uint64_t watermark = 0;
+  SequenceNumber native_boundary = kMaxSequenceNumber;
+  SequenceNumber first_mem_sequence = kMaxSequenceNumber;
+  {
+    InstrumentedMutexLock lock(&mutex_);
+    cfd = versions_->GetColumnFamilySet()->GetColumnFamily(column_family_id);
+    if (!cfd || cfd->IsDropped() || shutting_down_.load() ||
+        cfd->delta_file_reclaim_running ||
+        !cfd->ioptions()->enable_delta_local_lifecycle ||
+        cfd->ioptions()->allow_ingest_behind ||
+        cfd->ioptions()->compaction_style != kCompactionStyleLevel ||
+        cfd->user_comparator() != BytewiseComparator() ||
+        !cfd->current()->storage_info()->HasDeltaConsumeFiles()) return Status::OK();
+    cfd->delta_file_reclaim_running = true;
+    view = cfd->GetSuperVersion()->Ref();
+    cfd->Ref();
+    const auto first = view->mem->GetFirstSequenceNumber();
+    first_mem_sequence = std::min(first == 0 ? kMaxSequenceNumber : first,
+                                  view->imm->GetFirstSequenceNumber());
+    auto* storage = view->current->storage_info();
+    for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
+      for (auto* file : storage->LevelFiles(level)) {
+        if (file->delta_role == DeltaFileRole::kConsume) {
+          if (file->being_compacted) continue;
+          // Reserve the exact facts until the edit is durable. LogAndApply
+          // releases the mutex; a Version reference alone would not stop a
+          // concurrent consumption GC from invalidating this proof.
+          file->being_compacted = true;
+          consumes.push_back({level, file});
+          watermark = std::max(watermark, file->fd.GetNumber());
+        } else if (!file->being_compacted &&
+                   file->delta_role == DeltaFileRole::kData &&
+                   file->oldest_blob_file_number == kInvalidBlobFileNumber) {
+          data.push_back({level, file});
+        }
+      }
+    }
+    storage->ComputeCompactionScore(*cfd->ioptions(), *cfd->GetLatestMutableCFOptions());
+    GetSnapshotContext(&job, &snapshots, &earliest_conflict, &checker);
+    if (!snapshots.empty()) native_boundary = snapshots.front();
+  }
+  const SequenceNumber frontier = job.GetJobSnapshotSequence();
+  auto projection = std::make_unique<DeltaPersistentReclaim>(view->current,
+      file_options_, view->mutable_cf_options, snapshots, checker, frontier, &consumes);
+  ReadOptions read;
+  read.total_order_seek = true;
+  read.fill_cache = false;
+  read.verify_checksums = true;
+  read.rate_limiter_priority = Env::IO_LOW;
+  std::vector<std::unique_ptr<InternalIterator>> overlays;
+  overlays.resize(consumes.size());
+  std::sort(data.begin(), data.end(), [](const File& a, const File& b) {
+    return a.meta->fd.GetFileSize() < b.meta->fd.GetFileSize();
+  });
+  uint64_t scanned = 0;
+  const uint64_t budget = drain ? UINT64_MAX : view->mutable_cf_options.max_compaction_bytes;
+  Status status;
+  for (const auto& target : data) {
+    const auto* file = target.meta;
+    if (file->delta_reclaim_probe_number == watermark &&
+        file->delta_reclaim_probe_frontier >= frontier &&
+        file->delta_reclaim_probe_snapshot >= native_boundary) continue;
+    bool overlaps = false;
+    for (const auto& source : consumes)
+      overlaps |= file->smallest.user_key().compare(source.meta->largest.user_key()) <= 0 &&
+                  file->largest.user_key().compare(source.meta->smallest.user_key()) >= 0;
+    if (!overlaps) continue;
+    if (scanned != 0 && scanned + file->fd.GetFileSize() > budget) break;
+    scanned += file->fd.GetFileSize();
+    examined.push_back(target);
+    std::unique_ptr<InternalIterator> rows(cfd->table_cache()->NewIterator(
+        read, file_options_, cfd->internal_comparator(), *file, nullptr,
+        view->mutable_cf_options.prefix_extractor, nullptr, nullptr,
+        TableReaderCaller::kCompaction, nullptr, false, target.level,
+        MaxFileSizeForL0MetaPin(view->mutable_cf_options), nullptr, nullptr,
+        false));
+    bool all_dead = true;
+    uint64_t dead_bytes = 0, total_bytes = 0;
+    auto extents = std::make_shared<DeltaRetiredExtents>();
+    std::array<char, DeltaRetiredExtents::kPrefix> page_prefix{};
+    bool have_page = false;
+    bool page_dead = true;
+    auto finish_page = [&] {
+      if (!have_page) return;
+      if (page_dead)
+        extents->AddPage(Slice(page_prefix.data(), page_prefix.size()),
+                         extents->count() != 0);
+      have_page = false;
+      page_dead = true;
+    };
+    for (rows->SeekToFirst(); rows->Valid(); rows->Next()) {
+      ParsedInternalKey row;
+      status = ParseInternalKey(rows->key(), &row, false);
+      const uint64_t bytes = rows->key().size() + rows->value().size();
+      total_bytes += bytes;
+      if (!status.ok()) { all_dead = false; break; }
+      const Slice user = row.user_key;
+      if (user.size() != 28) {
+        finish_page();
+        all_dead = false;
+        continue;
+      }
+      std::array<char, DeltaRetiredExtents::kPrefix> current_prefix{};
+      memcpy(current_prefix.data(), user.data(), current_prefix.size());
+      if (!have_page || memcmp(page_prefix.data(), current_prefix.data(),
+                               current_prefix.size()) != 0) {
+        finish_page();
+        page_prefix = current_prefix;
+        have_page = true;
+      }
+      const bool covered = row.type == kTypeValue && row.user_key.size() == 28 &&
+                           projection->Drop(row.user_key, row.sequence);
+      if (!projection->status().ok()) { status = projection->status(); break; }
+      if (covered) {
+        dead_bytes += bytes;
+      } else {
+        all_dead = false;
+        page_dead = false;
+      }
+    }
+    finish_page();
+    if (status.ok()) status = rows->status();
+    if (!status.ok()) break;
+    if (all_dead) retired.push_back(target);
+    else if (total_bytes && dead_bytes > total_bytes - total_bytes / 4) {
+      // This is only a scheduling estimate. The compaction performs the same
+      // exact coverage checks again under its own pinned retention context.
+      const uint64_t estimate = std::min<uint64_t>(
+          file->fd.GetFileSize(), std::max<uint64_t>(
+              1, static_cast<uint64_t>(
+                     (static_cast<long double>(file->fd.GetFileSize()) *
+                      dead_bytes) /
+                     total_bytes)));
+      // Raw row bytes can exceed compressed SST bytes. Persist a bounded
+      // physical debt estimate, never a logical byte count that would make a
+      // recovered VersionEdit invalid.
+      extents->retired_bytes = estimate;
+      if (!extents->empty()) partial.push_back({target, estimate, std::move(extents)});
+      else partial.push_back({target, estimate, nullptr});
+    }
+  }
+  if (status.ok()) {
+    for (size_t n = 0; n < consumes.size(); ++n) {
+      const auto& source = consumes[n];
+      if (source.meta->fd.largest_seqno >= first_mem_sequence) continue;
+      bool absent = true;
+      auto* storage = view->current->storage_info();
+      for (int level = 0; level < storage->num_non_empty_levels() && absent; ++level) {
+        for (const auto* file : storage->LevelFiles(level)) {
+          if (file->delta_role == DeltaFileRole::kConsume) continue;
+          if (file->largest.user_key().compare(source.meta->smallest.user_key()) < 0 ||
+              file->smallest.user_key().compare(source.meta->largest.user_key()) > 0)
+            continue;
+          const bool removed = std::any_of(retired.begin(), retired.end(),
+              [&](const File& target) { return target.meta == file; });
+          if (!removed) { absent = false; break; }
+        }
+      }
+      if (!absent) continue;
+      overlays[n].reset(cfd->table_cache()->NewIterator(
+          read, file_options_, cfd->internal_comparator(), *source.meta, nullptr,
+          view->mutable_cf_options.prefix_extractor, nullptr, nullptr,
+          TableReaderCaller::kCompaction, nullptr, false, source.level,
+          MaxFileSizeForL0MetaPin(view->mutable_cf_options), nullptr, nullptr, false));
+      auto* history = overlays[n].get();
+      for (history->SeekToFirst(); history->Valid(); history->Next()) {
+        ParsedInternalKey entry;
+        status = ParseInternalKey(history->key(), &entry, false);
+        if (!status.ok() || entry.type != kTypeDeletion ||
+            !DeltaConsumeSafeForReclaim(entry.sequence, snapshots, checker,
+                                        frontier)) {
+          absent = false;
+          break;
+        }
+      }
+      if (status.ok()) status = history->status();
+      if (!status.ok()) break;
+      if (absent) empty_consumes.push_back(source);
+    }
+  }
+  overlays.clear();
+  projection.reset();  // Close file cursors before releasing the pinned view.
+  {
+    InstrumentedMutexLock lock(&mutex_);
+    auto* current = cfd->current()->storage_info();
+    auto present = [&](const File& file) {
+      const auto location = current->GetFileLocation(file.meta->fd.GetNumber());
+      return location.IsValid() && location.GetLevel() == file.level &&
+             current->LevelFiles(file.level)[location.GetPosition()] == file.meta;
+    };
+    bool sources_current = !cfd->IsDropped() && !shutting_down_.load();
+    for (const auto& source : consumes) sources_current &= present(source);
+    if (status.ok() && sources_current) {
+      VersionEdit edit;
+      edit.SetColumnFamily(cfd->GetID());
+      for (const auto& file : examined) {
+        if (!present(file)) continue;
+        file.meta->delta_reclaim_probe_number = watermark;
+        file.meta->delta_reclaim_probe_frontier = frontier;
+        file.meta->delta_reclaim_probe_snapshot = native_boundary;
+      }
+      std::vector<FileMetaData*> marked;
+      for (const auto& file : retired) {
+        if (!present(file) || file.meta->being_compacted) continue;
+        file.meta->being_compacted = true;
+        marked.push_back(file.meta);
+        edit.DeleteFile(file.level, file.meta->fd.GetNumber());
+      }
+      for (const auto& source : empty_consumes) {
+        if (!present(source)) continue;
+        bool absent = true;
+        for (int level = 0; level < current->num_non_empty_levels() && absent; ++level) {
+          for (auto* file : current->LevelFiles(level)) {
+            if (file->delta_role == DeltaFileRole::kConsume ||
+                std::find(marked.begin(), marked.end(), file) != marked.end()) continue;
+            if (file->largest.user_key().compare(source.meta->smallest.user_key()) >= 0 &&
+                file->smallest.user_key().compare(source.meta->largest.user_key()) <= 0) {
+              absent = false;
+              break;
+            }
+          }
+        }
+        if (absent) {
+          edit.DeleteFile(source.level, source.meta->fd.GetNumber());
+        }
+      }
+      for (const auto& candidate : partial) {
+        if (!present(candidate.file) || candidate.file.meta->being_compacted) continue;
+        candidate.file.meta->delta_reclaimable_bytes = candidate.reclaimable_bytes;
+        if (candidate.extents == nullptr) continue;
+        // Install a new logical view for the same immutable pack. Older
+        // Versions retain the old metadata, while the normal obsolete-file
+        // path keeps the physical file until all such views are gone.
+        FileMetaData updated = *candidate.file.meta;
+        updated.delta_retired_extents = candidate.extents;
+        updated.delta_reclaimable_bytes = candidate.extents->retired_bytes;
+        // The physical reader handle is owned by the old metadata object;
+        // copying it would make the two Version views release one cache ref
+        // twice. Reopen lazily for the replacement metadata.
+        updated.table_reader_handle = nullptr;
+        updated.fd.table_reader = nullptr;
+        updated.lazy_reader_pin = true;
+        updated.release_reader_on_obsolete = false;
+        edit.DeleteFile(candidate.file.level, candidate.file.meta->fd.GetNumber());
+        edit.AddFile(candidate.file.level, updated);
+      }
+      if (edit.NumEntries() != 0) {
+        current->ComputeCompactionScore(*cfd->ioptions(), *cfd->GetLatestMutableCFOptions());
+        status = versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(),
+            &edit, &mutex_, directories_.GetDbDir());
+        if (status.ok()) InstallSuperVersionAndScheduleWork(cfd,
+            &job.superversion_contexts[0], *cfd->GetLatestMutableCFOptions());
+      }
+      for (auto* file : marked) file->being_compacted = false;
+    }
+    for (const auto& source : consumes) source.meta->being_compacted = false;
+    cfd->delta_file_reclaim_running = false;
+    bg_cv_.SignalAll();
+    if (!cfd->IsDropped()) {
+      cfd->current()->storage_info()->ComputeCompactionScore(
+          *cfd->ioptions(), *cfd->GetLatestMutableCFOptions());
+      if (cfd->NeedsCompaction()) SchedulePendingCompaction(cfd);
+      MaybeScheduleFlushOrCompaction();
+    }
+    cfd->UnrefAndTryDelete();
+  }
+  CleanupSuperVersion(view);
+  {
+    InstrumentedMutexLock lock(&mutex_);
+    FindObsoleteFiles(&job, false);
+  }
+  if (job.HaveSomethingToDelete()) PurgeObsoleteFiles(job);
+  job.Clean();
+  if (!status.ok()) ROCKS_LOG_WARN(immutable_db_options_.info_log,
+      "Delta file retirement: %s", status.ToString().c_str());
+  return status;
 }
 
 void DBImpl::MaybeReclaimDeltaMemory(uint32_t column_family_id,
                                      SequenceNumber cleanup_sequence,
                                      bool periodic_tail) {
+  std::vector<MemTableRep::DeltaLifecycleSegment> segments;
   ColumnFamilyData* cfd;
   {
     InstrumentedMutexLock lock(&mutex_);
@@ -2177,13 +2540,18 @@ void DBImpl::MaybeReclaimDeltaMemory(uint32_t column_family_id,
     // DATA and consume hints across generations without a persistent copy of
     // all records. Repeated events can overestimate benefit; only the existing
     // exact consume/snapshot proof in flush is allowed to discard payload.
-    std::vector<MemTableRep::DeltaLifecycleSegment> segments;
-    cfd->mem()->AppendDeltaLifecycleSegments(&segments);
-    cfd->imm()->current()->AppendDeltaLifecycleSegments(&segments);
+    SuperVersion* sampled_sv = cfd->GetSuperVersion()->Ref();
+    const uint64_t sampled_sv_number = sampled_sv->version_number;
+    const uint64_t sampled_mem_id = sampled_sv->mem->GetID();
+    mutex_.Unlock();
+    sampled_sv->mem->AppendDeltaLifecycleSegments(&segments);
+    sampled_sv->imm->AppendDeltaLifecycleSegments(&segments);
     auto identity_less = [](const auto& a, const auto& b) {
       const int order = memcmp(a.cu.data(), b.cu.data(), a.cu.size());
       return order ? order < 0 : a.segment < b.segment;
     };
+    // The referenced SuperVersion keeps both summary sources alive while the
+    // copy and aggregation run outside the DB mutex.
     std::sort(segments.begin(), segments.end(), identity_less);
     uint64_t candidate_bytes = 0, payload_bytes = 0;
     for (size_t i = 0; i < segments.size();) {
@@ -2201,6 +2569,20 @@ void DBImpl::MaybeReclaimDeltaMemory(uint32_t column_family_id,
                          ((bytes % 4096) * weight) / 4096;
       i = j;
     }
+    mutex_.Lock();
+    cfd = versions_->GetColumnFamilySet()->GetColumnFamily(column_family_id);
+    if (!cfd || cfd->IsDropped() ||
+        cfd->GetSuperVersionNumber() != sampled_sv_number ||
+        cfd->mem()->GetID() != sampled_mem_id || shutting_down_.load() ||
+        write_controller_.IsStopped()) {
+      mutex_.Unlock();
+      CleanupSuperVersion(sampled_sv);
+      mutex_.Lock();
+      return;
+    }
+    // The current SuperVersion still owns a reference, so releasing this
+    // sampling reference cannot run cleanup while the DB mutex is held.
+    CleanupSuperVersion(sampled_sv);
     const uint64_t entries = cfd->mem()->num_entries() +
                              cfd->imm()->current()->GetTotalNumEntries();
     const uint64_t mem_id = cfd->mem()->GetID();
@@ -2208,6 +2590,11 @@ void DBImpl::MaybeReclaimDeltaMemory(uint32_t column_family_id,
                        mem_id == cfd->delta_reclaim_input_mem_id;
     cfd->delta_reclaim_input_entries = entries;
     cfd->delta_reclaim_input_mem_id = mem_id;
+    // Reusable payload already remains charged to the original arena/WBM.
+    // Let foreground writes reuse it instead of cutting the whole generation
+    // and spilling unrelated survivors. A quiet tail still persists normally.
+    if (!quiet && cfd->mem()->ReusableDeltaPayloadBytes() >= (64U << 10))
+      return;
     // A useful byte yield permits maintenance during ingestion. A quiet tail
     // must also advance small/consume-only generations, including legacy reps
     // without summaries. Neither condition weakens the retention proof below.
@@ -2544,8 +2931,8 @@ Status DBImpl::WaitUntilFlushWouldNotStallWrites(ColumnFamilyData* cfd,
           return error_handler_.GetBGError();
         }
 
-        // Silent MemPurge outputs can occupy the last slot needed by this
-        // explicit flush without any job being queued. Persist existing inputs
+        // Residual immutable generations can occupy the last slot needed by
+        // this explicit flush without a queued job. Persist existing inputs
         // before waiting for room; waiting alone cannot create that progress.
         if (cfd->ioptions()->enable_delta_local_lifecycle &&
             cfd->imm()->IsFlushPending()) {
@@ -2917,24 +3304,10 @@ void DBImpl::SchedulePendingFlush(const FlushRequest& flush_req) {
         flush_req.cfd_to_max_mem_id_to_persist.begin()->first;
     assert(cfd);
 
-    if (cfd->ioptions()->enable_delta_local_lifecycle &&
-        flush_req.flush_reason != FlushReason::kDeltaReclaim &&
-        flush_req.flush_reason != FlushReason::kWriteBufferFull) {
-      const auto requested =
-          flush_req.cfd_to_max_mem_id_to_persist.begin()->second;
-      const auto bound = requested == UINT64_MAX
-                             ? cfd->imm()->GetLatestMemTableID()
-                             : requested;
-      auto& watermark = cfd->delta_persist_through_mem_id;
-      watermark = watermark == UINT64_MAX ? bound : std::max(watermark, bound);
-    }
-
     if (cfd->queued_for_flush() &&
         cfd->ioptions()->enable_delta_local_lifecycle) {
-      // A queued opportunistic MemPurge cannot satisfy a later checkpoint or
-      // manual flush: its surviving immutable retains the very ID the caller
-      // waits to persist. Coalesce the bound and persistence requirement into
-      // the existing request rather than discarding the stronger request.
+      // A later request may cover newer immutable generations. Coalesce its
+      // bound and explicit flush reason into the existing request.
       for (auto& pending : flush_queue_) {
         auto found = pending.cfd_to_max_mem_id_to_persist.find(cfd);
         if (found == pending.cfd_to_max_mem_id_to_persist.end()) continue;
@@ -3624,15 +3997,7 @@ Status DBImpl::BackgroundCompaction(bool* made_progress,
       for (size_t i = 0; i < c->num_input_files(l); i++) {
         FileMetaData* f = c->input(l, i);
         c->edit()->DeleteFile(c->level(l), f->fd.GetNumber());
-        c->edit()->AddFile(c->output_level(), f->fd.GetNumber(),
-                           f->fd.GetPathId(), f->fd.GetFileSize(), f->smallest,
-                           f->largest, f->fd.smallest_seqno,
-                           f->fd.largest_seqno, f->fd.non_zero_smallest_seqno,
-                           f->marked_for_compaction, f->temperature,
-                           f->oldest_blob_file_number, f->oldest_ancester_time,
-                           f->file_creation_time, f->epoch_number,
-                           f->file_checksum, f->file_checksum_func_name,
-                           f->unique_id, f->compensated_range_deletion_size, f->sst_file_placement);
+        c->edit()->AddFile(c->output_level(), *f);
 
         ROCKS_LOG_BUFFER(
             log_buffer,
@@ -4053,9 +4418,8 @@ void DBImpl::InstallSuperVersionAndScheduleWork(
   }
   cfd->InstallSuperVersion(sv_context, mutable_cf_options);
 
-  // Concurrent MemPurge jobs can leave several silent surviving generations.
-  // At the write-stop boundary they must coalesce (or take the native SST
-  // fallback) without waiting for a future writer to request another flush.
+  // At the write-stop boundary, schedule any residual immutable work
+  // without waiting for a future writer to request another flush.
   if (cfd->ioptions()->enable_delta_local_lifecycle &&
       cfd->imm()->NumNotFlushed() >=
           mutable_cf_options.max_write_buffer_number &&
@@ -4150,15 +4514,38 @@ void DBImpl::GetSnapshotContext(
 }
 
 Status DBImpl::WaitForCompact(bool wait_unscheduled) {
-  // Wait until the compaction completes
-  InstrumentedMutexLock l(&mutex_);
-  while ((bg_bottom_compaction_scheduled_ || bg_compaction_scheduled_ ||
-          bg_flush_scheduled_ ||
-          (wait_unscheduled && unscheduled_compactions_)) &&
-         (error_handler_.GetBGError().ok())) {
-    bg_cv_.Wait();
+  for (;;) {
+    std::vector<std::pair<uint32_t, uint64_t>> delta;
+    {
+      InstrumentedMutexLock lock(&mutex_);
+      auto retiring = [&] {
+        for (auto* cfd : *versions_->GetColumnFamilySet())
+          if (cfd->delta_file_reclaim_running) return true;
+        return false;
+      };
+      while ((bg_bottom_compaction_scheduled_ || bg_compaction_scheduled_ || retiring() ||
+              bg_flush_scheduled_ || (wait_unscheduled && unscheduled_compactions_)) &&
+             error_handler_.GetBGError().ok()) bg_cv_.Wait();
+      if (!error_handler_.GetBGError().ok()) return error_handler_.GetBGError();
+      for (auto* cfd : *versions_->GetColumnFamilySet())
+        if (!cfd->IsDropped() && cfd->ioptions()->enable_delta_local_lifecycle &&
+            cfd->current()->storage_info()->HasDeltaConsumeFiles())
+          delta.emplace_back(cfd->GetID(), cfd->current()->GetVersionNumber());
+    }
+    if (delta.empty()) return Status::OK();
+    // Explicit draining includes the consumption layer and physical retirement,
+    // rather than leaving their work to the next periodic timer tick.
+    bool made_progress = false;
+    for (const auto& candidate : delta) {
+      auto status = ReclaimDeltaFiles(candidate.first, true);
+      if (!status.ok()) return status;
+      InstrumentedMutexLock lock(&mutex_);
+      auto* cfd = versions_->GetColumnFamilySet()->GetColumnFamily(candidate.first);
+      made_progress |= cfd && !cfd->IsDropped() &&
+                       cfd->current()->GetVersionNumber() != candidate.second;
+    }
+    if (!made_progress) return Status::OK();
   }
-  return error_handler_.GetBGError();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

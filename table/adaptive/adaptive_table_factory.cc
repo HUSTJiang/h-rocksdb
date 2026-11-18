@@ -61,6 +61,7 @@ Status AdaptiveTableFactory::NewTableReader(
         table_reader_options, std::move(file), file_size, table);
   } else if (footer.table_magic_number() == kBlockBasedTableMagicNumber ||
              footer.table_magic_number() == kDeltaCuConsumeTableMagicNumber ||
+             footer.table_magic_number() == kDeltaCuFactTableMagicNumber ||
              footer.table_magic_number() == kLegacyBlockBasedTableMagicNumber) {
     return block_based_table_factory_->NewTableReader(
         ro, table_reader_options, std::move(file), file_size, table,

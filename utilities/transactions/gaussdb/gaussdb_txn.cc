@@ -5,6 +5,7 @@
 
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
 
+#include "db/delta_read_lease.h"
 #include "db/db_impl/db_impl.h"
 #include "logging/logging.h"
 #include "rocksdb/status.h"
@@ -1006,6 +1007,8 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
     return;
   }
 
+  // Pin before capturing the callback sequence, including batch-only reads.
+  DeltaReadLease delta_read(db_impl_->DeltaPayloadReadGate(column_family));
   SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
   SequenceNumber command_seq = snap_seq;
@@ -1052,6 +1055,8 @@ Status GaussdbTxn::Get(const ReadOptions& options,
                                      std::to_string(oldest_xid) + "]");
   }
 
+  // Pin before capturing the callback sequence, including batch-only reads.
+  DeltaReadLease delta_read(db_impl_->DeltaPayloadReadGate(column_family));
   SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
   SequenceNumber command_seq = snap_seq;

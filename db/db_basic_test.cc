@@ -47,6 +47,7 @@
 #include "utilities/merge_operators.h"
 #include "utilities/merge_operators/string_append/stringappend.h"
 #include "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.h"
+#include "utilities/transactions/gaussdb/callback.h"
 #include "utilities/transactions/write_prepared_txn_db.h"
 #include "utilities/write_batch_with_index/write_batch_with_index_internal.h"
 
@@ -1029,8 +1030,33 @@ TEST_F(DBBasicTest, IndexCudescBoundedReadViewAndReseek) {
         ASSERT_EQ(fresh->Entry().key, Slice("zzz"));
         ASSERT_OK(fresh->status());
       }
+      // Cover both inline LookupKey storage and its heap fallback. A bound
+      // Slice may change length after the iterator has been materialized.
+      for (size_t length : {size_t{27}, size_t{72}, size_t{512}}) {
+        const std::string long_key = "l" + std::string(length - 1, 'k');
+        put(long_key);
+        low_string = long_key;
+        high_string = long_key + "z";
+        low = Slice(low_string);
+        high = Slice(high_string);
+        auto actual = probe();
+        AllVersionsIteratorForDelta reference(
+            static_cast<GaussdbTxnDB*>(db), cf[which], &ro);
+        compare(actual.get(), &reference);
+        ASSERT_TRUE(actual->Valid());
+        ASSERT_EQ(actual->Entry().key, Slice(long_key));
+        low_string = "a";
+        high_string = "b";
+        low = Slice(low_string);
+        high = Slice(high_string);
+        compare(actual.get(), &reference);
+        ASSERT_TRUE(actual->Valid());
+        ASSERT_EQ(actual->Entry().key, Slice("a"));
+      }
       low_string = "zzzz";
+      high_string = "zzzzz";
       low = Slice(low_string);
+      high = Slice(high_string);
       auto dropped_view = probe();
       ASSERT_OK(db->DropColumnFamily(cf[which]));
       dropped_view->SeekToFirst();
@@ -9710,6 +9736,97 @@ TEST_F(DBBasicTest, CudescBlockFenceSplitVersions) {
   ASSERT_GT(block_built, 0U);
 }
 
+TEST(CudescBlockFenceTest, ColumnDirectoryDenseSparseAndUint32Edges) {
+  const auto key = [](uint32_t column, uint32_t cu) {
+    std::string k(24, '\0');
+    for (unsigned i = 0; i < 4; ++i) {
+      k[16 + i] = static_cast<char>(column >> (24 - i * 8));
+      k[20 + i] = static_cast<char>(cu >> (24 - i * 8));
+    }
+    return k;
+  };
+  for (const std::vector<uint32_t>& columns :
+       {std::vector<uint32_t>{0, 1, 2, 3, 4},
+        std::vector<uint32_t>{1, 3, 5, 100},
+        std::vector<uint32_t>{UINT32_MAX - 2, UINT32_MAX - 1, UINT32_MAX}}) {
+    CudescBlockFenceBuilder builder;
+    builder.Reset();
+    CudescCuFileRoute route;
+    route.built = true;
+    route.levels.resize(1);
+    auto& level = route.levels[0];
+    level.single_relation = true;
+    std::vector<InternalKey> smallest, largest;
+    std::vector<FdWithKeyRange> files(columns.size());
+    smallest.reserve(columns.size());
+    largest.reserve(columns.size());
+    for (size_t i = 0; i < columns.size(); ++i) {
+      const auto column = columns[i];
+      ASSERT_TRUE(builder.AddBlock(key(column, 9), BlockHandle(2 * i + 1, 1)));
+      ASSERT_TRUE(builder.AddBlock(key(column, 19), BlockHandle(2 * i + 2, 1)));
+      CudescCuLevelRoute::ColumnRange range;
+      const auto prefix = key(column, 0);
+      std::copy_n(prefix.data(), 20, range.column.begin());
+      range.column_id = column;
+      range.first_entry = static_cast<uint32_t>(i);
+      range.entry_count = 1;
+      range.disjoint = true;
+      level.columns.push_back(range);
+      CudescCuRouteEntry entry;
+      entry.column = range.column;
+      entry.max_cu = 19;
+      entry.file_index = static_cast<uint32_t>(i);
+      level.entries.push_back(entry);
+      level.min_cus.push_back(0);
+      level.max_cus.push_back(19);
+      smallest.emplace_back(key(column, 0), kMaxSequenceNumber, kTypeValue);
+      largest.emplace_back(key(column, 19), 0, kTypeValue);
+      files[i].smallest_key = smallest.back().Encode();
+      files[i].largest_key = largest.back().Encode();
+    }
+    level.files = files.data();
+    level.num_files = files.size();
+    auto fence = builder.Finish();
+    ASSERT_NE(fence, nullptr);
+    std::vector<uint32_t> queries{0, 1, 2, 3, 4, 5, 6, 99, 100, 101,
+                                  UINT32_MAX - 3, UINT32_MAX};
+    queries.insert(queries.end(), columns.begin(), columns.end());
+    for (uint32_t column : queries) {
+      const auto found = std::find(columns.begin(), columns.end(), column);
+      const bool present = found != columns.end();
+      const auto index = static_cast<uint32_t>(found - columns.begin());
+      autovector<uint32_t, 8> point, scan;
+      ASSERT_TRUE(route.PointFiles(0, key(column, 15), &point));
+      ASSERT_TRUE(route.RangeFiles(0, key(column, 10), key(column, 18), 10, 18,
+                                   &scan));
+      ASSERT_EQ(point.size(), present ? 1U : 0U) << column;
+      ASSERT_EQ(scan.size(), point.size()) << column;
+      if (present) {
+        EXPECT_EQ(point[0], index);
+        EXPECT_EQ(scan[0], index);
+      }
+      // Force the generic 20-byte comparator as an independent directory
+      // oracle, keeping the exact same file metadata and candidate bounds.
+      level.single_relation = false;
+      autovector<uint32_t, 8> generic;
+      ASSERT_TRUE(route.PointFiles(0, key(column, 15), &generic));
+      ASSERT_EQ(std::vector<uint32_t>(point.begin(), point.end()),
+                std::vector<uint32_t>(generic.begin(), generic.end()));
+      level.single_relation = true;
+      BlockHandle handles[8];
+      uint32_t count = 0;
+      const auto result = fence->Lookup(key(column, 15), handles, 8, &count);
+      if (present) {
+        ASSERT_EQ(result, CudescBlockFence::Result::kMatch) << column;
+        ASSERT_EQ(count, 1U);
+        EXPECT_EQ(handles[0].offset(), 2 * index + 2);
+      } else {
+        EXPECT_NE(result, CudescBlockFence::Result::kMatch) << column;
+      }
+    }
+  }
+}
+
 TEST(CudescBlockFenceTest, BoundaryModel) {
   const auto key = [](uint32_t column, uint32_t cu) {
     std::string k(24, '\0');
@@ -10715,6 +10832,141 @@ TEST_F(DBBasicTest, IndexCfLatestValueCacheVisibility) {
     ASSERT_OK(get(key, &value));
     ASSERT_EQ(value, std::string(96, 'x'));
   }
+}
+
+TEST_F(DBBasicTest, PublishedSpanCacheBusyFallsBackToCsnlog) {
+  auto options = CurrentOptions();
+  options.create_if_missing = true;
+  options.env = env_;
+  options.write_wal_to_xlog = false;
+  options.write_manifest_to_xlog = false;
+  TransactionDBOptions tx;
+  tx.write_policy = GAUSSDB;
+  tx.get_oldest_xid_callback = [] { return uint64_t{3}; };
+  const auto path = dbname_ + "-published-cache-busy";
+  TransactionDB* db = nullptr;
+  ASSERT_OK(TransactionDB::Open(options, tx, path, &db));
+  auto cleanup = MakeScopeGuard([&] {
+    delete db;
+    EXPECT_OK(DestroyDB(path, options));
+  });
+  auto* engine = static_cast<GaussdbTxnDB*>(db);
+  ASSERT_NE(nullptr, engine);
+  const std::map<SequenceNumber, size_t> empty;
+  ASSERT_OK(engine->SetSequenceSpanStatus(empty, 100, 10, 1));
+  CommitSequenceNumber csn = 0;
+  uint64_t publish_id = 0;
+  ASSERT_TRUE(engine->LookupPublishedVersionSpan(10, &csn, &publish_id));
+  ASSERT_EQ(100U, csn);
+  std::mutex completion_mutex;
+  std::condition_variable completion;
+  bool done = false, hit = true;
+  Status published, authoritative;
+  CommitSequenceNumber queried = 0;
+  // Force contention independently of scheduler luck. The other thread must
+  // neither wait for lookup nor for optional cache admission after CSNLOG.
+  std::unique_lock<std::mutex> cache_lock(engine->published_spans_mutex_);
+  std::thread worker([&] {
+    hit = engine->LookupPublishedVersionSpan(10, &csn, &publish_id);
+    published = engine->SetSequenceSpanStatus(empty, 200, 20, 1);
+    authoritative = engine->GetCommitSeqeunceNumber(20, queried);
+    std::lock_guard<std::mutex> l(completion_mutex);
+    done = true;
+    completion.notify_all();
+  });
+  bool finished;
+  {
+    std::unique_lock<std::mutex> l(completion_mutex);
+    finished = completion.wait_for(l, std::chrono::seconds(5), [&] { return done; });
+  }
+  cache_lock.unlock();
+  worker.join();
+  ASSERT_TRUE(finished);
+  ASSERT_FALSE(hit);
+  ASSERT_OK(published);
+  ASSERT_OK(authoritative);
+  ASSERT_EQ(200U, queried);
+  ASSERT_FALSE(engine->LookupPublishedVersionSpan(20, &csn, &publish_id));
+  ASSERT_TRUE(engine->LookupPublishedVersionSpan(10, &csn, &publish_id));
+  ASSERT_EQ(100U, csn);
+}
+
+TEST_F(DBBasicTest, ReadCallbackReusesOnlyAuthoritativeTerminalOutcomes) {
+  auto options = CurrentOptions();
+  options.create_if_missing = true;
+  options.write_wal_to_xlog = options.write_manifest_to_xlog = false;
+  TransactionDBOptions tx;
+  tx.write_policy = GAUSSDB;
+  tx.get_oldest_xid_callback = [] { return uint64_t{3}; };
+  CommitSequenceNumber resolved = COMMITSEQNO_INPROGRESS;
+  tx.get_dws_csn_callback = [&](uint64_t) { return resolved; };
+  const auto path = dbname_ + "-read-terminal-outcomes";
+  TransactionDB* db = nullptr;
+  ASSERT_OK(TransactionDB::Open(options, tx, path, &db));
+  auto cleanup = MakeScopeGuard([&] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    delete db;
+    EXPECT_OK(DestroyDB(path, options));
+  });
+  auto* engine = static_cast<GaussdbTxnDB*>(db);
+  const std::map<SequenceNumber, size_t> empty;
+  auto state = [&](SequenceNumber seq, CommitSequenceNumber csn) {
+    return engine->SetSequenceSpanStatus(empty, csn, seq, 1);
+  };
+  unsigned lookups = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "GaussdbTxnReadCallback::CsnlogLookup", [&](void*) { ++lookups; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::map<SequenceNumber, size_t> own;
+  GaussdbTxnReadCallback read(engine, 1000, 14, 200, 0, own);
+  ASSERT_OK(state(10, PackXidInProgress(100)));
+  ASSERT_FALSE(read.IsVisibleFullCheck(10));
+  ASSERT_FALSE(read.IsVisibleFullCheck(10));
+  ASSERT_EQ(2U, lookups);  // In-progress outcomes must not stick.
+  ASSERT_OK(state(10, 100));
+  ASSERT_TRUE(read.IsVisibleFullCheck(10));
+  ASSERT_TRUE(read.IsVisibleFullCheck(10));
+  ASSERT_EQ(3U, lookups);
+  ASSERT_OK(state(11, COMMITSEQNO_ABORTED));
+  ASSERT_FALSE(read.IsVisibleFullCheck(11));
+  ASSERT_FALSE(read.IsVisibleFullCheck(11));
+  ASSERT_EQ(4U, lookups);
+  ASSERT_OK(state(12, 200));
+  ASSERT_FALSE(read.IsVisibleFullCheck(12));
+  ASSERT_FALSE(read.IsVisibleFullCheck(12));  // Strict CSN < snapshot.
+  ASSERT_EQ(5U, lookups);
+  own.emplace(12, 1);
+  ASSERT_TRUE(read.IsVisibleFullCheck(12));  // Own write precedes cache.
+  ASSERT_EQ(5U, lookups);
+  ASSERT_OK(state(13, COMMITSEQNO_FROZEN));
+  ASSERT_TRUE(read.IsVisibleFullCheck(13));
+  ASSERT_TRUE(read.IsVisibleFullCheck(13));
+  ASSERT_EQ(6U, lookups);
+  ASSERT_OK(state(15, PackXidAndCommitInProgress(101)));
+  ASSERT_FALSE(read.IsVisibleFullCheck(15));
+  resolved = 150;
+  ASSERT_TRUE(read.IsVisibleFullCheck(15));
+  resolved = COMMITSEQNO_ABORTED;
+  ASSERT_FALSE(read.IsVisibleFullCheck(15));
+  ASSERT_EQ(9U, lookups);  // GTM-derived terminal result is not admitted.
+  ASSERT_OK(state(14, 199));
+  ASSERT_TRUE(read.IsVisibleFullCheck(14));
+  ASSERT_OK(state(30, 201));  // Collides with slot 14, must compare identity.
+  ASSERT_FALSE(read.IsVisibleFullCheck(30));
+  ASSERT_TRUE(read.IsVisibleFullCheck(14));
+  ASSERT_EQ(12U, lookups);
+  read.Refresh(2000);
+  ASSERT_TRUE(read.IsVisibleFullCheck(14));
+  ASSERT_EQ(12U, lookups);
+  own.emplace(30, 1);
+  ASSERT_FALSE(read.IsVisibleFullCheck(30));  // command_seq excludes own future.
+  GaussdbTxnReadCallback other_view(engine, 1000, 1000, 100, 0, empty);
+  ASSERT_FALSE(other_view.IsVisibleFullCheck(10));  // No cross-view bool cache.
+  GaussdbTxnReadCallback secondary(engine, 1000, 1000, 200, 0, empty, true);
+  ASSERT_TRUE(secondary.IsVisibleFullCheck(10));
+  ASSERT_TRUE(secondary.IsVisibleFullCheck(10));
+  ASSERT_EQ(15U, lookups);  // Secondary reads never reuse primary hints.
 }
 
 // Param 0: If true, set read_options.deadline

@@ -363,6 +363,15 @@ const CudescCuLevelRoute::ColumnRange* FindCudescColumn(
       return nullptr;
     }
     const uint32_t column_id = DecodeCudescColumnId(column + 16);
+    // SQL attribute IDs are often dense. Verify the computed slot before
+    // using it; sparse IDs, gaps and unsigned wrap keep the binary search.
+    if (!route.columns.empty()) {
+      const uint32_t slot = column_id - route.columns.front().column_id;
+      if (slot < route.columns.size() &&
+          route.columns[slot].column_id == column_id) {
+        return &route.columns[slot];
+      }
+    }
     auto it = std::lower_bound(
         route.columns.begin(), route.columns.end(), column_id,
         [](const CudescCuLevelRoute::ColumnRange& candidate, uint32_t key) {
@@ -2393,6 +2402,8 @@ void Version::GetColumnFamilyMetaData(ColumnFamilyMetaData* cf_meta) {
           file->oldest_blob_file_number, file->TryGetOldestAncesterTime(),
           file->TryGetFileCreationTime(), file->epoch_number,
           file->file_checksum, file->file_checksum_func_name);
+      if (file->delta_retired_extents)
+        files.back().delta_retired_extents = file->delta_retired_extents->Encode();
       files.back().num_entries = file->num_entries;
       files.back().num_deletions = file->num_deletions;
       files.back().smallest = file->smallest.Encode().ToString();
@@ -2973,6 +2984,102 @@ void Version::MultiGetBlob(
   }
 }
 
+// Batch-owned cursor cache. Each immutable file is opened at most once per
+// batch; same-CU requests reuse its consume directory and loaded pages. Point
+// Gets use the identical path with a local cache. No cache survives a Version.
+class DeltaGetReadState {
+ public:
+  explicit DeltaGetReadState(const ReadOptions& options) : read(options) {
+    read.snapshot = &snapshot;
+    read.total_order_seek = true;
+    read.async_io = false;  // Point Get completes synchronously, as before.
+    read.iterate_lower_bound = read.iterate_upper_bound = nullptr;
+  }
+  struct Source {
+    std::unique_ptr<InternalIterator> cursor;
+    TableReader* reader = nullptr;
+  };
+  SnapshotImpl snapshot;
+  ReadOptions read;
+  std::unordered_map<uint64_t, Source> sources;
+};
+
+// Sibling DATA/consume files have overlapping sequence ranges. File-order
+// precedence is insufficient: merge candidate records in internal-key order.
+Status Version::GetDeltaUnified(const ReadOptions& options, const LookupKey& key,
+                                GetContext* context, DeltaGetReadState* state) {
+  std::optional<DeltaGetReadState> local;
+  if (!state) { local.emplace(options); state = &*local; }
+  state->snapshot.number_ = GetInternalKeySeqno(key.internal_key());
+  std::vector<InternalIterator*> inputs;
+  FilePicker files(key.user_key(), key.internal_key(),
+                   &storage_info_.level_files_brief_,
+                   storage_info_.num_non_empty_levels_,
+                   &storage_info_.file_indexer_, user_comparator(),
+                   internal_comparator(), &storage_info_.L0Route(),
+                   &storage_info_.level_key_routes_);
+  auto accept_error = [&](const Status& status) {
+    if (status.IsIncomplete() && options.read_tier == kBlockCacheTier) {
+      context->MarkKeyMayExist();
+      return Status::OK();
+    }
+    return status;
+  };
+  for (auto* file = files.GetNextFile(); file; file = files.GetNextFile()) {
+    auto& source = state->sources[file->fd.GetNumber()];
+    if (!source.cursor) {
+      source.cursor.reset(table_cache_->NewIterator(
+          state->read, file_options_, *internal_comparator(), *file->file_metadata,
+          nullptr, mutable_cf_options_.prefix_extractor, &source.reader,
+          cfd_->internal_stats()->GetFileReadHist(files.GetHitFileLevel()),
+          TableReaderCaller::kUserGet, nullptr, false, files.GetHitFileLevel(),
+          max_file_size_for_l0_meta_pin_, nullptr, nullptr, false));
+    }
+    if (source.reader && file->file_metadata->num_range_deletions != 0 &&
+        !options.ignore_range_deletions) {
+      std::unique_ptr<FragmentedRangeTombstoneIterator> ranges(
+          source.reader->NewRangeTombstoneIterator(state->read));
+      if (ranges) {
+        auto* covering = context->max_covering_tombstone_seq();
+        *covering = std::max(*covering,
+            ranges->MaxCoveringTombstoneSeqnum(key.user_key()));
+        const auto status = ranges->status();
+        if (!status.ok()) return accept_error(status);
+      }
+    }
+    auto* input = source.cursor.get();
+    input->Seek(key.internal_key());
+    const auto status = input->status();
+    if (!status.ok()) return accept_error(status);
+    if (input->Valid() && user_comparator()->CompareWithoutTimestamp(
+            ExtractUserKey(input->key()), key.user_key()) == 0)
+      inputs.push_back(input);
+  }
+  const auto later = [&](InternalIterator* a, InternalIterator* b) {
+    return internal_comparator()->Compare(a->key(), b->key()) > 0;
+  };
+  std::make_heap(inputs.begin(), inputs.end(), later);
+  while (!inputs.empty()) {
+    auto* input = inputs.front();
+    ParsedInternalKey parsed;
+    auto status = ParseInternalKey(input->key(), &parsed, false);
+    if (!status.ok()) return status;
+    bool matched = false;
+    if (!context->SaveValue(parsed, input->value(), &matched)) break;
+    std::pop_heap(inputs.begin(), inputs.end(), later);
+    inputs.pop_back();
+    input->Next();
+    status = input->status();
+    if (!status.ok()) return accept_error(status);
+    if (input->Valid() && user_comparator()->CompareWithoutTimestamp(
+            ExtractUserKey(input->key()), key.user_key()) == 0) {
+      inputs.push_back(input);
+      std::push_heap(inputs.begin(), inputs.end(), later);
+    }
+  }
+  return Status::OK();
+}
+
 void Version::Get(const ReadOptions& read_options, const LookupKey& k,
                   PinnableSlice* value, PinnableWideColumns* columns,
                   std::string* timestamp, Status* status,
@@ -2980,7 +3087,7 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
                   SequenceNumber* max_covering_tombstone_seq,
                   PinnedIteratorsManager* pinned_iters_mgr, bool* value_found,
                   bool* key_exists, SequenceNumber* seq, ReadCallback* callback,
-                  bool* is_blob, bool do_merge) {
+                  bool* is_blob, bool do_merge, DeltaGetReadState* delta_read_state) {
   Slice ikey = k.internal_key();
   Slice user_key = k.user_key();
 
@@ -3101,13 +3208,15 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
     uint64_t filter_reused = 0;
   } l0_filter_stats;
 
-  while (f != nullptr) {
+  const bool unified_delta = storage_info_.HasDeltaConsumeFiles();
+  bool unified_pending = unified_delta;
+  while (f != nullptr || unified_pending) {
     if (*max_covering_tombstone_seq > 0) {
       // The remaining files we look at will only contain covered keys, so we
       // stop here.
       break;
     }
-    if (cudesc_cu_fence) {
+    if (!unified_delta && cudesc_cu_fence) {
       TableReader* reader = f->file_metadata->fd.table_reader;
       if (reader != nullptr && !reader->CudescCuMayMatch(cudesc_query_cu)) {
         f = fp.GetNextFile();
@@ -3115,7 +3224,7 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
       }
     }
     bool filter_prechecked = false;
-    if (index_l0_filter_first && fp.GetHitFileLevel() == 0 &&
+    if (!unified_delta && index_l0_filter_first && fp.GetHitFileLevel() == 0 &&
         f->file_metadata->num_range_deletions == 0) {
       ++l0_filter_stats.candidates;
       bool checked = false;
@@ -3157,14 +3266,19 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
       }
       TEST_SYNC_POINT_CALLBACK("IndexCfL0FilterFirst::Probe", &l0_filter_stats);
     }
-    if (get_context.sample()) {
+    if (!unified_delta && get_context.sample()) {
       sample_file_read_inc(f->file_metadata);
     }
 
+    const int hit_level = unified_delta ? 0 : fp.GetHitFileLevel();
     bool timer_enabled =
         GetPerfLevel() >= PerfLevel::kEnableTimeExceptForMutex &&
         get_perf_context()->per_level_perf_context_enabled;
     StopWatchNano timer(clock_, timer_enabled /* auto_start */);
+    if (unified_pending) {
+      unified_pending = false;
+      *status = GetDeltaUnified(read_options, k, &get_context, delta_read_state);
+    } else {
     *status = table_cache_->Get(
         read_options, *internal_comparator(), *f->file_metadata, ikey,
         &get_context, mutable_cf_options_.prefix_extractor,
@@ -3173,10 +3287,11 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
             IsFilterSkipped(static_cast<int>(fp.GetHitFileLevel()),
                             fp.IsHitFileLastInLevel()),
         fp.GetHitFileLevel(), max_file_size_for_l0_meta_pin_);
+    }
     // TODO: examine the behavior for corrupted key
     if (timer_enabled) {
       PERF_COUNTER_BY_LEVEL_ADD(get_from_table_nanos, timer.ElapsedNanos(),
-                                fp.GetHitFileLevel());
+                                hit_level);
     }
     if (!status->ok()) {
       if (db_statistics_ != nullptr) {
@@ -3199,16 +3314,16 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
         // TODO: update per-level perfcontext user_key_return_count for kMerge
         break;
       case GetContext::kFound:
-        if (fp.GetHitFileLevel() == 0) {
+        if (hit_level == 0) {
           RecordTick(db_statistics_, GET_HIT_L0);
-        } else if (fp.GetHitFileLevel() == 1) {
+        } else if (hit_level == 1) {
           RecordTick(db_statistics_, GET_HIT_L1);
-        } else if (fp.GetHitFileLevel() >= 2) {
+        } else if (hit_level >= 2) {
           RecordTick(db_statistics_, GET_HIT_L2_AND_UP);
         }
 
         PERF_COUNTER_BY_LEVEL_ADD(user_key_return_count, 1,
-                                  fp.GetHitFileLevel());
+                                  hit_level);
 
         if (is_blob_index && do_merge && (value || columns)) {
           assert(!columns ||
@@ -3274,7 +3389,7 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
         *status = Status::Corruption(Status::SubCode::kMergeOperatorFailed);
         return;
     }
-    f = fp.GetNextFile();
+    f = unified_delta ? nullptr : fp.GetNextFile();
   }
   if (db_statistics_ != nullptr) {
     get_context.ReportCounters();
@@ -3326,6 +3441,33 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
 void Version::MultiGet(const ReadOptions& read_options, MultiGetRange* range,
                        ReadCallback* callback) {
   PinnedIteratorsManager pinned_iters_mgr;
+  if (storage_info_.HasDeltaConsumeFiles()) {
+    DeltaGetReadState delta_read_state(read_options);
+    bool size_limit_exceeded = false;
+    for (auto iter = range->begin(); iter != range->end(); ++iter) {
+      if (size_limit_exceeded) {
+        *iter->s = Status::Aborted();
+        range->MarkKeyDone(iter);
+        continue;
+      }
+      Get(read_options, *iter->lkey, iter->value, iter->columns,
+          iter->timestamp, iter->s, &iter->merge_context,
+          &iter->max_covering_tombstone_seq, &pinned_iters_mgr, nullptr,
+          &iter->key_exists, nullptr, callback, &iter->is_blob_index, true,
+          &delta_read_state);
+      if (iter->s->ok()) {
+        range->AddValueSize(iter->value ? iter->value->size()
+                                      : iter->columns->serialized_size());
+        if (range->GetValueSize() > read_options.value_size_soft_limit) {
+          size_limit_exceeded = true;
+          *iter->s = Status::Aborted();
+        }
+      }
+      range->MarkKeyDone(iter);
+    }
+    return;
+  }
+
 
   // The same bounded latest-value cache used by point Gets can answer
   // individual keys of a batched MultiGet. Do this before constructing
@@ -3946,8 +4088,12 @@ bool Version::IsFilterSkipped(int level, bool is_file_last_in_level) {
 }
 
 void VersionStorageInfo::GenerateLevelFilesBrief() {
+  has_delta_consume_files_ = false;
   level_files_brief_.resize(num_non_empty_levels_);
   for (int level = 0; level < num_non_empty_levels_; level++) {
+    for (const auto* file : files_[level]) {
+      has_delta_consume_files_ |= file->delta_role == DeltaFileRole::kConsume;
+    }
     DoGenerateLevelFilesBrief(&level_files_brief_[level], files_[level],
                               &arena_);
   }
@@ -3965,7 +4111,8 @@ void VersionStorageInfo::PrepareForVersionAppend(
   GenerateFileIndexer();
   GenerateLevelFilesBrief();
   GenerateLevel0NonOverlapping(prepare_index_l0_run);
-  GenerateL0IntervalRoute(prepare_l0_interval_route);
+  GenerateL0IntervalRoute(prepare_l0_interval_route ||
+                          immutable_options.enable_delta_local_lifecycle);
   GenerateLevelKeyRoutes(prepare_level_key_routes);
   GenerateCudescCuFileRoute(prepare_cudesc_cu_file_route);
   if (!immutable_options.allow_ingest_behind) {
@@ -4245,6 +4392,79 @@ void VersionStorageInfo::EstimateCompactionBytesNeeded(
 }
 
 namespace {
+// CU-aligned DATA siblings are one disjoint sorted run from the same flush.
+// Their physical file count is not lookup fan-out. Unknown/MIXED inputs keep
+// native file-based pressure; consume overlays have their own maintenance.
+class DeltaDataRunCounter {
+ public:
+  bool Add(const FileMetaData& file) {
+    if (file.delta_role != DeltaFileRole::kData ||
+        file.epoch_number == kUnknownEpochNumber) return true;
+    if (std::find(epochs_.begin(), epochs_.end(), file.epoch_number) != epochs_.end())
+      return false;
+    epochs_.push_back(file.epoch_number);
+    return true;
+  }
+ private:
+  autovector<uint64_t, 8> epochs_;
+};
+
+// Merge comparable consumption generations first. Pulling a large overlay
+// into every few tiny flushes rewrites its entire history repeatedly. Bound
+// directory/file pressure with a smallest-first fallback instead of making
+// either the large generation or the maintenance debt grow without a limit.
+void SelectDeltaConsumeInputs(std::vector<FileMetaData*>* files,
+                              const MutableCFOptions& options) {
+  const size_t trigger =
+      std::max(2, options.level0_file_num_compaction_trigger);
+  if (files->size() < trigger) {
+    files->clear();
+    return;
+  }
+  std::sort(files->begin(), files->end(), [](const auto* a, const auto* b) {
+    if (a->fd.GetFileSize() != b->fd.GetFileSize())
+      return a->fd.GetFileSize() < b->fd.GetFileSize();
+    return a->fd.GetNumber() < b->fd.GetNumber();
+  });
+  size_t first = 0;
+  for (; first + trigger <= files->size(); ++first) {
+    const auto smallest =
+        std::max(uint64_t{1}, (*files)[first]->fd.GetFileSize());
+    const auto largest = (*files)[first + trigger - 1]->fd.GetFileSize();
+    if (largest / 4 <= smallest) break;
+  }
+  if (first + trigger > files->size()) {
+    // A very small slowdown threshold must still have room to schedule
+    // maintenance before native write-stall accounting reaches that threshold.
+    size_t pressure = trigger * 2;
+    if (options.level0_slowdown_writes_trigger > 0)
+      pressure =
+          std::min(pressure,
+                   static_cast<size_t>(options.level0_slowdown_writes_trigger));
+    pressure = std::max(pressure, trigger);
+    if (files->size() < pressure) {
+      files->clear();
+      return;
+    }
+    first = 0;
+  }
+  size_t last = first;
+  uint64_t bytes = 0;
+  for (; last < first + trigger; ++last) {
+    const uint64_t size = (*files)[last]->fd.GetFileSize();
+    // A zero limit means "use the normal picker default". In that mode the
+    // maintenance cohort must still reach its configured trigger; an explicit
+    // limit remains authoritative for large consume files.
+    if (options.max_compaction_bytes != 0 && last - first >= 2 &&
+        (bytes >= options.max_compaction_bytes ||
+         size > options.max_compaction_bytes - bytes))
+      break;
+    bytes += size;
+  }
+  files->erase(files->begin() + last, files->end());
+  files->erase(files->begin(), files->begin() + first);
+}
+
 uint32_t GetExpiredTtlFilesCount(const ImmutableOptions& ioptions,
                                  const MutableCFOptions& mutable_cf_options,
                                  const std::vector<FileMetaData*>& files) {
@@ -4273,6 +4493,19 @@ void VersionStorageInfo::ComputeCompactionScore(
     const MutableCFOptions& mutable_cf_options) {
   level0_file_num_compaction_trigger_ =
       mutable_cf_options.level0_file_num_compaction_trigger;
+  delta_consume_compaction_inputs_.clear();
+  delta_reclaim_files_.clear();
+  if (immutable_options.enable_delta_local_lifecycle) {
+    for (int level = 0; level < num_non_empty_levels_; ++level)
+      for (auto* file : files_[level])
+        if (!file->being_compacted && file->delta_role == DeltaFileRole::kData &&
+            file->delta_reclaimable_bytes != 0)
+          delta_reclaim_files_.emplace_back(level, file);
+    std::sort(delta_reclaim_files_.begin(), delta_reclaim_files_.end(),
+        [](const auto& a, const auto& b) {
+          return a.second->delta_reclaimable_bytes > b.second->delta_reclaimable_bytes;
+        });
+  }
   double total_downcompact_bytes = 0.0;
   // Historically, score is defined as actual bytes in a level divided by
   // the level's target size, and 1.0 is the threshold for triggering
@@ -4299,13 +4532,23 @@ void VersionStorageInfo::ComputeCompactionScore(
       // overwrites/deletions).
       int num_sorted_runs = 0;
       uint64_t total_size = 0;
+      const bool delta_runs = immutable_options.enable_delta_local_lifecycle &&
+                              compaction_style_ == kCompactionStyleLevel;
+      DeltaDataRunCounter data_runs;
       for (auto* f : files_[level]) {
+        if (immutable_options.enable_delta_local_lifecycle &&
+            compaction_style_ == kCompactionStyleLevel &&
+            f->delta_role == DeltaFileRole::kConsume) {
+          if (!f->being_compacted) delta_consume_compaction_inputs_.push_back(f);
+          continue;
+        }
         total_downcompact_bytes += static_cast<double>(f->fd.GetFileSize());
         if (!f->being_compacted) {
           total_size += f->compensated_file_size;
-          num_sorted_runs++;
+          if (!delta_runs || data_runs.Add(*f)) ++num_sorted_runs;
         }
       }
+      SelectDeltaConsumeInputs(&delta_consume_compaction_inputs_, mutable_cf_options);
       if (compaction_style_ == kCompactionStyleUniversal) {
         // For universal compaction, we use level0 score to indicate
         // compaction score for the whole DB. Adding other levels as if
@@ -4490,13 +4733,15 @@ void VersionStorageInfo::ComputeFilesMarkedForCompaction() {
       // would leave this debt indefinitely. Use the ordinary overlap-expanded
       // compaction picker once its pinned visibility boundary has advanced.
       const bool delta_cleanup = delta_local_lifecycle_ &&
+          f->delta_role != DeltaFileRole::kConsume &&
           f->num_deletions != 0 &&
           (level > 0 || !l0_regular_compaction_pending) &&
           f->fd.largest_seqno < oldest_snapshot_seqnum_ &&
           f->bottommost_reclaim_snapshot < oldest_snapshot_seqnum_;
       if (!f->being_compacted && (f->marked_for_compaction || delta_cleanup)) {
         files_marked_for_compaction_.emplace_back(level, f);
-      } else if (delta_local_lifecycle_ && !f->being_compacted &&
+      } else if (delta_local_lifecycle_ &&
+                 f->delta_role != DeltaFileRole::kConsume && !f->being_compacted &&
                  !f->marked_for_compaction && f->num_deletions != 0) {
         // Eligibility changes only when the oldest snapshot moves beyond
         // both sequence boundaries. Keep the earliest such boundary so the
@@ -5848,6 +6093,15 @@ void VersionStorageInfo::CalculateBaseBytes(const ImmutableOptions& ioptions,
   // Special logic to set number of sorted runs.
   // It is to match the previous behavior when all files are in L0.
   int num_l0_count = static_cast<int>(files_[0].size());
+  if (ioptions.enable_delta_local_lifecycle &&
+      compaction_style_ == kCompactionStyleLevel) {
+    DeltaDataRunCounter data_runs;
+    num_l0_count = 0;
+    for (const auto* file : files_[0]) {
+      if (file->delta_role == DeltaFileRole::kConsume || data_runs.Add(*file))
+        ++num_l0_count;
+    }
+  }
   if (compaction_style_ == kCompactionStyleUniversal) {
     // For universal compaction, we use level0 score to indicate
     // compaction score for the whole DB. Adding other levels as if
@@ -8211,6 +8465,8 @@ void VersionSet::GetLiveFilesMetaData(std::vector<LiveFileMetaData>* metadata) {
         filemetadata.oldest_ancester_time = file->TryGetOldestAncesterTime();
         filemetadata.file_creation_time = file->TryGetFileCreationTime();
         filemetadata.epoch_number = file->epoch_number;
+        if (file->delta_retired_extents)
+          filemetadata.delta_retired_extents = file->delta_retired_extents->Encode();
         metadata->push_back(filemetadata);
       }
     }

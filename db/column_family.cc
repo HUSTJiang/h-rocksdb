@@ -657,13 +657,10 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
   }
   if (name == "delta" && selected.enable_delta_local_lifecycle) {
     if (db_options.delta_cf_use_cu_memtable) {
-      // The CU memtable keeps payloads and consume spans in a side allocator
-      // that is deliberately not charged to the write buffer. With a small
-      // buffer, WAL-driven switches therefore create a long series of tiny L0
-      // consume files; every one of them has to be read and rewritten again
-      // by cleanup compaction. Give Delta a larger minimum buffer so ordinary
-      // workload bursts do not turn into per-batch write amplification. This
-      // is a cap, not a preallocation: memory is only used as it fills.
+      // Match the reference Delta budget. Payload, compressed consume state,
+      // external read indexes and reusable pool capacity are all accounted
+      // within this allowance; reusing memory does not increase the budget.
+      // This is a capacity limit, not a preallocation.
       constexpr size_t kDeltaMinWriteBufferSize = size_t{256} << 20;
       if (selected.write_buffer_size < kDeltaMinWriteBufferSize) {
         selected.write_buffer_size = kDeltaMinWriteBufferSize;
@@ -677,9 +674,6 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
     // A small surviving tombstone set must not pin a default multi-MiB arena
     // block after payload reclamation. Keep explicit allocator tuning intact.
     if (selected.arena_block_size == 0) selected.arena_block_size = 64U << 10;
-    if (selected.experimental_mempurge_threshold == 0.0) {
-      selected.experimental_mempurge_threshold = 0.5;
-    }
     // This only schedules ordinary MVCC-aware compaction; it never drops keys
     // by ratio, age, CU number or an uncommitted Delete.
     bool has_deletion_collector = false;

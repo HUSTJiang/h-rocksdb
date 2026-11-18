@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "db/version_edit.h"
+#include "db/delta_file_role.h"
 #include "file/file_util.h"
 #include "file/random_access_file_reader.h"
 #include "logging/logging.h"
@@ -136,13 +137,30 @@ Status ImportColumnFamilyJob::Run() {
     const auto& file_metadata = metadata_[i];
 
     VersionEdit dummy_version_edit;
-    dummy_version_edit.AddFile(
-        file_metadata.level, f.fd.GetNumber(), f.fd.GetPathId(),
-        f.fd.GetFileSize(), f.smallest_internal_key, f.largest_internal_key,
-        file_metadata.smallest_seqno, file_metadata.largest_seqno, file_metadata.non_zero_smallest_seqno, false,
-        file_metadata.temperature, kInvalidBlobFileNumber, oldest_ancester_time,
-        current_time, file_metadata.epoch_number, kUnknownFileChecksum,
+    FileMetaData imported(
+        f.fd.GetNumber(), f.fd.GetPathId(), f.fd.GetFileSize(),
+        f.smallest_internal_key, f.largest_internal_key,
+        file_metadata.smallest_seqno, file_metadata.largest_seqno,
+        file_metadata.non_zero_smallest_seqno, false, file_metadata.temperature,
+        kInvalidBlobFileNumber, oldest_ancester_time, current_time,
+        file_metadata.epoch_number, kUnknownFileChecksum,
         kUnknownFileChecksumFuncName, f.unique_id, 0);
+    const auto delta_role = DeltaRoleFromProperties(f.table_properties);
+    if (cfd_->ioptions()->enable_delta_local_lifecycle ||
+        delta_role == DeltaFileRole::kConsume)
+      imported.delta_role = delta_role;
+    if (!file_metadata.delta_retired_extents.empty()) {
+      if (delta_role != DeltaFileRole::kData ||
+          !DeltaRetiredExtents::Decode(file_metadata.delta_retired_extents,
+                                       &imported.delta_retired_extents) ||
+          imported.delta_retired_extents->retired_bytes > f.fd.GetFileSize()) {
+        s = Status::Corruption("invalid imported Delta extent map");
+        break;
+      }
+      imported.delta_role = DeltaFileRole::kData;
+      imported.delta_reclaimable_bytes = imported.delta_retired_extents->retired_bytes;
+    }
+    dummy_version_edit.AddFile(file_metadata.level, imported);
     s = dummy_version_builder.Apply(&dummy_version_edit);
   }
   if (s.ok()) {
@@ -259,6 +277,7 @@ Status ImportColumnFamilyJob::GetIngestedFileInfo(
 
   // Get the external file properties
   auto props = table_reader->GetTableProperties();
+  file_to_import->table_properties = *props;
 
   // Set original_seqno to 0.
   file_to_import->original_seqno = 0;

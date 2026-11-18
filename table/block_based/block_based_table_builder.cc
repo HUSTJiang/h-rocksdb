@@ -981,7 +981,8 @@ void BlockBasedTableBuilder::InitializeCuConsume() {
 }
 
 void BlockBasedTableBuilder::AddCu(const Slice& key, const Slice& value) {
-  if (ExtractValueType(key) != kTypeDeletion) {
+  const auto type = ExtractValueType(key);
+  if (type != kTypeDeletion && !(type == kTypeValue && value.empty())) {
     BlockBasedTableBuilder::Add(key, value);
     return;
   }
@@ -999,7 +1000,7 @@ void BlockBasedTableBuilder::AddCu(const Slice& key, const Slice& value) {
                                       r->ioptions.logger);
   }
   ++r->props.num_entries;
-  ++r->props.num_deletions;
+  if (type == kTypeDeletion) ++r->props.num_deletions;
   r->props.raw_key_size += key.size();
 }
 
@@ -1069,6 +1070,15 @@ class DeltaCuTableBuilder final : public BlockBasedTableBuilder {
   }
   void Add(const Slice& key, const Slice& value) override { AddCu(key, value); }
   void AddOrdinary(const Slice& key, const Slice& value) override {
+    if (ExtractValueType(key) == kTypeValue && value.empty())
+      AddCu(key, value);
+    else
+      BlockBasedTableBuilder::Add(key, value);
+  }
+  void AddDeltaDataChannel(const Slice& key, const Slice& value) override {
+    // A direct DATA stream is materialized before consume spans. Keep even
+    // empty Values here: routing them to typed fact pages would mix two
+    // independently ordered streams and disable exact batched consumption.
     BlockBasedTableBuilder::Add(key, value);
   }
   uint64_t EstimatedFileSize() const override { return EstimatedCuFileSize(); }
@@ -1847,7 +1857,10 @@ void BlockBasedTableBuilder::WritePropertiesBlock(
 
     // Add basic properties
     property_block_builder.AddTableProperty(rep_->props);
-    if (rep_->cu_consume && rep_->cu_consume->NumEntries()) {
+    const bool has_data_directory = rep_->cu_data_directory.NumPages() != 0;
+    const bool has_consume_directory =
+        rep_->cu_consume && rep_->cu_consume->NumEntries() != 0;
+    if (has_data_directory || has_consume_directory) {
       std::string encoded;
       DeltaCuJointDirectory::EncodeTo(rep_->cu_data_directory,
                                       rep_->cu_consume_directory, &encoded);
@@ -1856,15 +1869,19 @@ void BlockBasedTableBuilder::WritePropertiesBlock(
       rep_->props.user_collected_properties[DeltaCuJointDirectory::kProperty] =
           encoded;
       property_block_builder.Add(DeltaCuJointDirectory::kProperty, encoded);
-      // Audit physical affine encoding separately from logical deletions.
-      for (const auto& metric :
-           {std::make_pair("rocksdb.delta.consume.affine.entries",
-                           rep_->cu_consume->AffineEntries()),
-            std::make_pair("rocksdb.delta.consume.affine.runs",
-                           rep_->cu_consume->AffineRuns())}) {
-        const auto value = std::to_string(metric.second);
-        rep_->props.user_collected_properties[metric.first] = value;
-        property_block_builder.Add(metric.first, value);
+      if (has_consume_directory) {
+        // Audit physical affine encoding separately from logical deletions.
+        for (const auto& metric :
+             {std::make_pair("rocksdb.delta.consume.encoded.entries",
+                             rep_->cu_consume->NumEntries()),
+              std::make_pair("rocksdb.delta.consume.affine.entries",
+                             rep_->cu_consume->AffineEntries()),
+              std::make_pair("rocksdb.delta.consume.affine.runs",
+                             rep_->cu_consume->AffineRuns())}) {
+          const auto value = std::to_string(metric.second);
+          rep_->props.user_collected_properties[metric.first] = value;
+          property_block_builder.Add(metric.first, value);
+        }
       }
     }
 
@@ -1957,8 +1974,12 @@ void BlockBasedTableBuilder::WriteFooter(BlockHandle& metaindex_block_handle,
   assert(ok());
 
   FooterBuilder footer;
-  const uint64_t magic = r->cu_consume && r->cu_consume->NumEntries()
-                             ? kDeltaCuConsumeTableMagicNumber
+  const uint64_t magic = r->cu_consume &&
+                                 (r->cu_consume->NumEntries() ||
+                                  r->cu_data_directory.NumPages() != 0)
+                             ? (r->cu_consume->EmptyValueEntries()
+                                    ? kDeltaCuFactTableMagicNumber
+                                    : kDeltaCuConsumeTableMagicNumber)
                              : kBlockBasedTableMagicNumber;
   footer.Build(magic, r->table_options.format_version, r->get_offset(),
                r->table_options.checksum, metaindex_block_handle,
@@ -2190,7 +2211,9 @@ Status BlockBasedTableBuilder::Finish() {
     }
   }
 
-  if (r->cu_consume && r->cu_consume->NumEntries() && ok()) {
+  if (((r->cu_consume && r->cu_consume->NumEntries()) ||
+       !r->cu_data_blocks.empty()) &&
+      ok()) {
     // Both channels use one node format and the existing checksummed writer.
     // Only bounded roots live in properties; all other nodes are cacheable
     // SST blocks. Native INDEX remains available for ordinary tools/iteration.

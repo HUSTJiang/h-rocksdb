@@ -15,6 +15,7 @@
 
 #include "db/db_impl/db_impl.h"
 #include "db/version_edit.h"
+#include "db/delta_file_role.h"
 #include "file/file_util.h"
 #include "file/random_access_file_reader.h"
 #include "logging/logging.h"
@@ -476,6 +477,11 @@ Status ExternalSstFileIngestionJob::Run() {
             : cfd_->NewEpochNumber(),
         f.file_checksum, f.file_checksum_func_name, f.unique_id, 0);
     f_metadata.temperature = f.file_temperature;
+    const auto delta_role = DeltaRoleFromProperties(f.table_properties);
+    if (delta_role == DeltaFileRole::kConsume ||
+        (cfd_->ioptions()->enable_delta_local_lifecycle &&
+         !ingestion_options_.ingest_behind))
+      f_metadata.delta_role = delta_role;
     status = GetSstFilePlacement(fs_.get(), f.internal_file_path,
                                  &f_metadata.sst_file_placement);
     if (!status.ok()) return status;
@@ -931,6 +937,10 @@ Status ExternalSstFileIngestionJob::AssignLevelAndSeqnoForIngestedFile(
     *assigned_seqno = last_seqno + 1;
   }
 
+  if (!ingestion_options_.ingest_behind &&
+      DeltaRoleFromProperties(file_to_ingest->table_properties) ==
+          DeltaFileRole::kConsume)
+    target_level = 0;
   if (ingestion_options_.fail_if_not_bottommost_level &&
       target_level < cfd_->NumberLevels() - 1) {
     status = Status::TryAgain(

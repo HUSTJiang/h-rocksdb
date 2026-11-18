@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <filesystem>
@@ -93,6 +94,7 @@ struct Config {
   bool memtable_tail = false;
   bool verify = true, phase = false, stats = false;
   bool reference_values = false;
+  double delta_mempurge_threshold = -1.0;
   unsigned batch_rows = 256, order_batch = 4, wal = 1, sync = 0;
   unsigned merge_every_rows = 60000, merge_tail = 1;
   std::string Manifest() const {
@@ -128,6 +130,7 @@ void Help() {
          "  --merge_every_rows=60000 --merge_tail=1 (ingest; CU-sized "
          "synchronous "
          "merge)\n"
+         "  --delta_mempurge_threshold=N (optional explicit Delta CF value)\n"
          "  --operations=N aliases --reads=N; --threads=8\n"
          "  --seconds=30 --reads=0 (positive reads replaces seconds, per "
          "profile)\n"
@@ -204,6 +207,14 @@ Config Parse(int argc, char** argv) {
       if (name == "verify") c.verify = enabled;
       if (name == "phase") c.phase = enabled;
       if (name == "stats") c.stats = enabled;
+      continue;
+    }
+    if (name == "delta_mempurge_threshold") {
+      size_t used = 0;
+      c.delta_mempurge_threshold = std::stod(v, &used);
+      Require(used == v.size() && std::isfinite(c.delta_mempurge_threshold) &&
+                  c.delta_mempurge_threshold >= 0.0,
+              "expected nonnegative finite threshold");
       continue;
     }
     if (name == "lines") lines_explicit = true;
@@ -392,7 +403,12 @@ class Fixture {
         o.comparator = &comparator;
         o.prefix_extractor.reset(NewNoopTransform());
       }
-      if (i == DeltaCF) o.prefix_extractor.reset(NewCappedPrefixTransform(16));
+      if (i == DeltaCF) {
+        o.prefix_extractor.reset(NewCappedPrefixTransform(16));
+        if (c.delta_mempurge_threshold >= 0.0) {
+          o.experimental_mempurge_threshold = c.delta_mempurge_threshold;
+        }
+      }
       o.table_factory.reset(NewBlockBasedTableFactory(t));
       desc.emplace_back(kNames[i], o);
     }
@@ -408,6 +424,7 @@ class Fixture {
       // External transaction service is replaced by a published scalar. Only
       // begin/end updates scan worker slots, never each row lookup.
       active_xids.fill(UINT64_MAX);
+      active_snapshot_xmins.fill(UINT64_MAX);
       tx.get_oldest_xid_callback = [this] { return oldest_xid.load(); };
       tx.get_dws_csn_callback = [](uint64_t) {
         return uint64_t(COMMITSEQNO_INPROGRESS);
@@ -428,6 +445,18 @@ class Fixture {
       Check(s);
     }
     db.reset(raw);
+    if (c.stats) {
+      for (unsigned cf = 0; cf < 4; ++cf) {
+        const auto effective = db->GetOptions(handles[cf]);
+        std::cout << "effective cf=" << kNames[cf]
+                  << " write_buffer_size=" << effective.write_buffer_size
+                  << " max_buffers=" << effective.max_write_buffer_number
+                  << " min_buffers_to_merge="
+                  << effective.min_write_buffer_number_to_merge
+                  << " mempurge_threshold="
+                  << effective.experimental_mempurge_threshold << '\n';
+      }
+    }
   }
   ~Fixture() {
     for (auto* h : handles) delete h;
@@ -692,6 +721,8 @@ class Fixture {
              {MEMTABLE_MISS, "memtable_miss"},
              {NUMBER_KEYS_READ, "keys_read"},
              {NUMBER_KEYS_WRITTEN, "keys_written"},
+             {BYTES_WRITTEN, "logical_write_bytes"},
+             {WAL_FILE_BYTES, "wal_write_bytes"},
              {COMPACT_READ_BYTES, "compact_read_bytes"},
              {COMPACT_WRITE_BYTES, "compact_write_bytes"},
              {FLUSH_WRITE_BYTES, "flush_write_bytes"},
@@ -718,21 +749,30 @@ class Fixture {
   std::atomic<uint64_t> next_xid{3}, next_csn{100}, oldest_xid{3};
   std::mutex xid_mutex;
   std::array<uint64_t, kThreads> active_xids;
+  std::array<uint64_t, kThreads> active_snapshot_xmins;
   uint64_t Activate(unsigned id) {
     std::lock_guard<std::mutex> lock(xid_mutex);
     uint64_t xid = next_xid.fetch_add(1);
     active_xids[id] = xid;
+    // Pin this worker's read horizon until commit. Loading the published
+    // global oldest_xid in IngestRead() alone is insufficient: another worker
+    // can finish and advance it before Get/Seek validates the snapshot.
+    uint64_t xmin = xid;
+    for (auto active : active_xids) xmin = std::min(xmin, active);
+    active_snapshot_xmins[id] = xmin;
     RefreshOldest();
     return xid;
   }
   void Deactivate(unsigned id) {
     std::lock_guard<std::mutex> lock(xid_mutex);
     active_xids[id] = UINT64_MAX;
+    active_snapshot_xmins[id] = UINT64_MAX;
     RefreshOldest();
   }
   void RefreshOldest() {
     uint64_t oldest = next_xid.load();
     for (auto xid : active_xids) oldest = std::min(oldest, xid);
+    for (auto xmin : active_snapshot_xmins) oldest = std::min(oldest, xmin);
     oldest_xid.store(oldest);
   }
   std::unique_ptr<DB> db;
@@ -1624,7 +1664,8 @@ class Writer {
   }
   ReadOptions IngestRead() const {
     ReadOptions ro;
-    ro.xmin = f.oldest_xid.load();
+    ro.xmin = f.active_snapshot_xmins[id];
+    Require(ro.xmin != UINT64_MAX, "ingest read requires an active transaction");
     ro.snapshot_csn = f.next_csn.load();
     ro.auto_prefix_mode = true;
     return ro;
@@ -1831,7 +1872,10 @@ class Writer {
     if (!f.c.verify) return;
     if (!consumed_sample.empty()) {
       std::string value;
-      auto ro = IngestRead();
+      // All workers have joined; verification uses the final published state.
+      ReadOptions ro;
+      ro.xmin = f.oldest_xid.load();
+      ro.snapshot_csn = f.next_csn.load();
       Require(f.db->Get(ro, f.handles[DeltaCF], consumed_sample, &value)
                   .IsNotFound(),
               "merge consumption verification failed");
@@ -2080,10 +2124,13 @@ void WriteMain(Fixture& f, unsigned profile) {
   FlushOptions flush;
   flush.wait = true;
   Check(f.db->Flush(flush, f.handles));
+  f.WaitForLSMStable();
+  Check(f.db->VerifyChecksum());
+  f.PrintStats("write-drained");
   std::cout << "post_measurement_flush_seconds="
             << std::chrono::duration<double>(Clock::now() - drain_begin).count()
-            << " (excluded from foreground throughput; includes remaining "
-               "memtable flush)\n";
+            << " (excluded from foreground throughput; includes flush, "
+               "compaction drain and checksum verification)\n";
 }
 
 int Main(int argc, char** argv) {

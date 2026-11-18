@@ -219,6 +219,7 @@ void Prepare(const Config& c) {
   DB* raw = nullptr;
   Check(DB::Open(options, c.db, families, &handles, &raw));
   std::unique_ptr<DB> db(raw);
+
   WriteOptions write;
   write.disableWAL = true;
   auto begin = Clock::now();
@@ -358,6 +359,24 @@ void RunReads(const Config& c) {
   DB* raw = nullptr;
   Check(DB::Open(options, c.db, families, &handles, &raw));
   std::unique_ptr<DB> db(raw);
+  {
+    auto* impl = static_cast<DBImpl*>(db->GetRootDB());
+    auto* cfd = static_cast<ColumnFamilyHandleImpl*>(handles[1])->cfd();
+    auto* view = cfd->GetReferencedSuperVersion(impl);
+    const auto& route = view->current->storage_info()->CudescCuRoute();
+    size_t entries = 0, tree_bytes = 0, packed_bytes = 0, columns = 0;
+    for (const auto& level : route.levels) {
+      entries += level.entries.size();
+      columns += level.columns.size();
+      tree_bytes += level.max_tree.capacity() * sizeof(uint32_t);
+      packed_bytes += (level.min_cus.capacity() + level.max_cus.capacity()) *
+                      sizeof(uint32_t);
+    }
+    std::cout << "route_metadata entries=" << entries << " columns=" << columns
+              << " max_tree_bytes=" << tree_bytes
+              << " packed_bounds_bytes=" << packed_bytes << std::endl;
+    impl->ReturnAndCleanupSuperVersion(cfd, view);
+  }
   const auto finish = [&] {
     for (auto* handle : handles) Check(db->DestroyColumnFamilyHandle(handle));
     Check(db->Close());
@@ -384,23 +403,42 @@ void RunReads(const Config& c) {
       [&](const char* name, uint64_t operations,
           const std::function<void(uint64_t, uint64_t*)>& body) {
         std::vector<std::thread> workers;
+        std::vector<std::vector<uint64_t>> latency_ns(c.threads);
         std::atomic<uint64_t> rows{0};
         auto begin = Clock::now();
         for (unsigned t = 0; t < c.threads; ++t) {
           workers.emplace_back([&, t] {
             uint64_t local_rows = 0;
             for (uint64_t j = t; j < operations; j += c.threads) {
+              // Keep enough observations for scan P99 even in small phases.
+              const bool sample = operations <= 8192 ||
+                                  (j / c.threads) % 64 == 0;
+              const auto op_begin = sample ? Clock::now() : Clock::time_point{};
               body(j, &local_rows);
+              if (sample) {
+                latency_ns[t].push_back(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        Clock::now() - op_begin).count());
+              }
             }
             rows.fetch_add(local_rows, std::memory_order_relaxed);
           });
         }
         for (auto& worker : workers) worker.join();
         const double seconds = Seconds(begin);
+        std::vector<uint64_t> latencies;
+        for (const auto& samples : latency_ns) {
+          latencies.insert(latencies.end(), samples.begin(), samples.end());
+        }
+        std::sort(latencies.begin(), latencies.end());
+        const double p99_us = latencies.empty() ? 0.0 :
+            latencies[(latencies.size() * 99 - 1) / 100] / 1000.0;
         std::cout << std::setprecision(10) << "phase=" << name
                   << " operations=" << operations << " seconds=" << seconds
                   << " ops_per_sec=" << operations / seconds
                   << " rows=" << rows.load() << " errors=" << errors.load()
+                  << " latency_samples=" << latencies.size()
+                  << " p99_us=" << p99_us
                   << std::endl;
       };
 
@@ -533,6 +571,9 @@ void RunReads(const Config& c) {
               << options.statistics->getTickerCount(BLOOM_FILTER_PREFIX_CHECKED)
               << " bloom_prefix_useful="
               << options.statistics->getTickerCount(BLOOM_FILTER_PREFIX_USEFUL)
+              << " background_write_bytes="
+              << options.statistics->getTickerCount(COMPACT_WRITE_BYTES) +
+                     options.statistics->getTickerCount(FLUSH_WRITE_BYTES)
               << std::endl;
   }
   finish();

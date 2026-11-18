@@ -1038,7 +1038,8 @@ class DeltaCuTableReader final : public BlockBasedTable,
     if (key.size() != 36)
       return BlockBasedTable::Get(options, key, context, prefix, skip_filters);
     size_t page_begin = 0, page_end = 0;
-    if (!consume_.LocateCU(Slice(key.data(), 16), &page_begin, &page_end))
+    if (!consume_.LocateCU(Slice(key.data(), 16), &page_begin, &page_end) &&
+        directory_.data.NumPages() == 0)
       return BlockBasedTable::Get(options, key, context, prefix, skip_filters);
     ReadOptions lookup = options;
     lookup.iterate_lower_bound = lookup.iterate_upper_bound = nullptr;
@@ -1479,7 +1480,8 @@ Status BlockBasedTable::Open(
   const auto decoded_magic = footer.table_magic_number();
   if (decoded_magic != Footer::kNullTableMagicNumber &&
       decoded_magic != kBlockBasedTableMagicNumber &&
-      decoded_magic != kDeltaCuConsumeTableMagicNumber) {
+      decoded_magic != kDeltaCuConsumeTableMagicNumber &&
+      decoded_magic != kDeltaCuFactTableMagicNumber) {
     return Status::Corruption("Bad block-based table magic number in " +
                               file->file_name());
   }
@@ -1487,7 +1489,8 @@ Status BlockBasedTable::Open(
     return s;
   }
   const bool cu_consume =
-      footer.table_magic_number() == kDeltaCuConsumeTableMagicNumber;
+      footer.table_magic_number() == kDeltaCuConsumeTableMagicNumber ||
+      footer.table_magic_number() == kDeltaCuFactTableMagicNumber;
   if (!cu_consume && footer.table_magic_number() != kBlockBasedTableMagicNumber)
     return Status::Corruption("Bad block-based table magic number");
   if (!IsSupportedFormatVersion(footer.format_version())) {

@@ -26,6 +26,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
 #include "db/error_handler.h"
+#include "db/delta_persistent_reclaim.h"
 #include "db/event_helpers.h"
 #include "db/history_trimming_iterator.h"
 #include "db/log_writer.h"
@@ -1271,6 +1272,27 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       !cfd->ioptions()->enable_delta_cf_acceleration) {
     c_iter->UseBaselineDeltaSnapshotChecks();
   }
+  // An older consumption overlay may still exist outside these DATA inputs.
+  // Replacing a newer DATA sequence by zero would let that older Delete hide
+  // it. Keep the native ordering until all overlay dependencies disappear.
+  if (sub_compact->compaction->input_version()->storage_info()->HasDeltaConsumeFiles())
+    c_iter->PreserveDeltaSequences();
+  std::unique_ptr<DeltaPersistentReclaim> delta_reclaim;
+  if (cfd->ioptions()->enable_delta_local_lifecycle &&
+      cfd->user_comparator() == BytewiseComparator() &&
+      !cfd->ioptions()->allow_ingest_behind &&
+      !cfd->ioptions()->merge_operator && !compaction_filter &&
+      sub_compact->compaction->input_version()->storage_info()->HasDeltaConsumeFiles() &&
+      !sub_compact->compaction->delta_consume_compaction()) {
+    delta_reclaim = std::make_unique<DeltaPersistentReclaim>(
+        sub_compact->compaction->input_version(), file_options_,
+        *mutable_cf_options, existing_snapshots_, snapshot_checker_, job_snapshot_seq,
+        nullptr, GetRateLimiterPriority());
+    c_iter->SetDeltaMemtableReclaimPredicate(delta_reclaim.get(),
+        [](void* context, const Slice& user, SequenceNumber sequence) {
+          return static_cast<DeltaPersistentReclaim*>(context)->Drop(user, sequence);
+        });
+  }
   c_iter->SeekToFirst();
 
   // Assign range delete aggregator to the target output level, which makes sure
@@ -1383,6 +1405,11 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   }
   if (status.ok()) {
     status = c_iter->status();
+  }
+
+  if (delta_reclaim) {
+    const auto reclaim_status = delta_reclaim->status();
+    if (status.ok()) status = reclaim_status;
   }
 
   // Call FinishCompactionOutputFile() even if status is not ok: it needs to
@@ -1884,7 +1911,9 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
   }
 
   // Initialize a SubcompactionState::Output and add it to sub_compact->outputs
-  uint64_t epoch_number = sub_compact->compaction->MinInputFileEpochNumber();
+  uint64_t epoch_number = sub_compact->compaction->delta_consume_compaction()
+                              ? cfd->NewEpochNumber()
+                              : sub_compact->compaction->MinInputFileEpochNumber();
   {
     FileMetaData meta;
     meta.fd = FileDescriptor(file_number,
@@ -1934,6 +1963,8 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
       bottommost_level_, TableFileCreationReason::kCompaction,
       0 /* oldest_key_time */, current_time, db_id_, db_session_id_,
       sub_compact->compaction->max_output_file_size(), file_number);
+  tboptions.delta_consume_only =
+      sub_compact->compaction->delta_consume_compaction();
 
   outputs.NewBuilder(tboptions);
 

@@ -21,6 +21,7 @@ namespace ROCKSDB_NAMESPACE {
 
 bool LevelCompactionPicker::NeedsCompaction(
     const VersionStorageInfo* vstorage) const {
+  if (vstorage->DeltaConsumeCompactionPending() || !vstorage->DeltaReclaimFiles().empty()) return true;
   if (!vstorage->ExpiredTtlFiles().empty()) {
     return true;
   }
@@ -154,6 +155,8 @@ void LevelCompactionBuilder::PickFileToCompact(
     // If this assert() fails that means that some function marked some
     // files as being_compacted, but didn't call ComputeCompactionScore()
     assert(!level_file.second->being_compacted);
+    if (ioptions_.enable_delta_local_lifecycle &&
+        level_file.second->delta_role == DeltaFileRole::kConsume) continue;
     start_level_ = level_file.first;
     if ((compact_to_next_level &&
          start_level_ == vstorage_->num_non_empty_levels() - 1) ||
@@ -472,6 +475,31 @@ bool LevelCompactionBuilder::SetupOtherInputsIfNeeded() {
 }
 
 Compaction* LevelCompactionBuilder::PickCompaction() {
+  if (ioptions_.enable_delta_local_lifecycle &&
+      vstorage_->DeltaConsumeCompactionPending() &&
+      compaction_picker_->level0_compactions_in_progress()->empty()) {
+    start_level_ = output_level_ = 0;
+    start_level_inputs_.level = 0;
+    start_level_inputs_.files = vstorage_->DeltaConsumeCompactionInputs();
+    compaction_inputs_.push_back(start_level_inputs_);
+    compaction_reason_ = CompactionReason::kLevelL0FilesNum;
+    return GetCompaction();
+  }
+  if (ioptions_.enable_delta_local_lifecycle && !vstorage_->DeltaReclaimFiles().empty()) {
+    PickFileToCompact(vstorage_->DeltaReclaimFiles(), false);
+    if (!start_level_inputs_.empty()) {
+      // A same-level rewrite filters only this low-survival DATA range. Do
+      // not drag unrelated live DATA or consume files down the LSM with it.
+      compaction_inputs_.push_back(start_level_inputs_);
+      if (!compaction_picker_->FilesRangeOverlapWithCompaction(
+              compaction_inputs_, output_level_, Compaction::kInvalidLevel)) {
+        compaction_reason_ = CompactionReason::kFilesMarkedForCompaction;
+        return GetCompaction();
+      }
+      compaction_inputs_.clear();
+      start_level_inputs_.clear();
+    }
+  }
   // Pick up the first file to start compaction. It may have been extended
   // to a clean cut.
   SetupInitialFiles();
@@ -501,6 +529,16 @@ Compaction* LevelCompactionBuilder::PickCompaction() {
 }
 
 Compaction* LevelCompactionBuilder::GetCompaction() {
+  if (ioptions_.enable_delta_local_lifecycle && output_level_ != 0) {
+    for (auto& input : compaction_inputs_) {
+      if (input.level != 0) continue;
+      auto& files = input.files;
+      files.erase(std::remove_if(files.begin(), files.end(), [](const auto* f) {
+        return f->delta_role == DeltaFileRole::kConsume;
+      }), files.end());
+      if (files.empty()) return nullptr;
+    }
+  }
   auto c = new Compaction(
       vstorage_, ioptions_, mutable_cf_options_, mutable_db_options_,
       std::move(compaction_inputs_), output_level_,
@@ -723,7 +761,8 @@ bool LevelCompactionBuilder::PickFileToCompact() {
 
   assert(start_level_ >= 0);
 
-  if (TryPickL0TrivialMove()) {
+  if (!(start_level_ == 0 && vstorage_->HasDeltaConsumeFiles()) &&
+      TryPickL0TrivialMove()) {
     return true;
   }
 
@@ -740,6 +779,8 @@ bool LevelCompactionBuilder::PickFileToCompact() {
        cmp_idx < file_scores.size(); cmp_idx++) {
     int index = file_scores[cmp_idx];
     auto* f = level_files[index];
+    if (ioptions_.enable_delta_local_lifecycle && start_level_ == 0 &&
+        f->delta_role == DeltaFileRole::kConsume) continue;
 
     // do not pick a file to compact if it is being compacted
     // from n-1 level.
@@ -811,6 +852,7 @@ bool LevelCompactionBuilder::PickFileToCompact() {
 }
 
 bool LevelCompactionBuilder::PickIntraL0Compaction() {
+  if (vstorage_->HasDeltaConsumeFiles()) return false;
   start_level_inputs_.clear();
   const std::vector<FileMetaData*>& level_files =
       vstorage_->LevelFiles(0 /* level */);

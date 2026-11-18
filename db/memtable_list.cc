@@ -543,8 +543,7 @@ Status MemTableList::TryInstallMemtableFlushResults(
 
         edit_list.push_back(&m->edit_);
         memtables_to_flush.push_back(m);
-        std::unique_ptr<FlushJobInfo> info = m->ReleaseFlushJobInfo();
-        if (info != nullptr) {
+        while (auto info = m->ReleaseFlushJobInfo()) {
           committed_flush_jobs_info->push_back(std::move(info));
         }
       }
@@ -838,9 +837,9 @@ Status InstallMemtableAtomicFlushResults(
     if (committed_flush_jobs_info[k]) {
       assert(!mems_list[k]->empty());
       assert((*mems_list[k])[0]);
-      std::unique_ptr<FlushJobInfo> flush_job_info =
-          (*mems_list[k])[0]->ReleaseFlushJobInfo();
-      committed_flush_jobs_info[k]->push_back(std::move(flush_job_info));
+      while (auto flush_job_info = (*mems_list[k])[0]->ReleaseFlushJobInfo()) {
+        committed_flush_jobs_info[k]->push_back(std::move(flush_job_info));
+      }
     }
   }
 

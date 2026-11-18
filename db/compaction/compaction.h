@@ -223,6 +223,14 @@ class Compaction {
 
   // Is this compaction creating a file in the bottom most level?
   bool bottommost_level() const { return bottommost_level_; }
+  bool delta_consume_compaction() const {
+    // Roles are persistent semantics, including after reopening with lifecycle
+    // maintenance disabled or explicitly compacting to another level.
+    for (const auto& input : inputs_)
+      for (const auto* file : input.files)
+        if (file->delta_role != DeltaFileRole::kConsume) return false;
+    return !inputs_.empty();
+  }
 
   // Is the compaction compact to the last level
   bool is_last_level() const {

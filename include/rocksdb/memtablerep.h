@@ -56,6 +56,7 @@ class Allocator;
 class LookupKey;
 class SliceTransform;
 class Logger;
+class WriteBufferManager;
 struct DBOptions;
 
 using KeyHandle = void*;
@@ -282,7 +283,23 @@ class MemTableRep {
   // Report an approximation of how much memory has been used other than memory
   // that was allocated through the allocator.  Safe to call from any thread.
   virtual size_t ApproximateMemoryUsage() = 0;
+  // Called once before publication. Reps with external, reclaimable metadata
+  // can charge the same write-buffer manager without changing their allocator.
+  virtual void SetWriteBufferManager(WriteBufferManager*) {}
   virtual bool HasTransientKeys() const { return false; }
+  struct DeltaPayloadReclaimResult {
+    uint64_t entries = 0, bytes = 0, reusable_bytes = 0;
+  };
+  using DeltaPayloadSafe = bool (*)(void*, uint64_t, uint64_t);
+  using DeltaPayloadPublish = bool (*)(void*);
+  using DeltaPayloadPublished = void (*)(void*);
+  virtual DeltaPayloadReclaimResult ReclaimDeltaPayload(
+      void*, DeltaPayloadSafe, DeltaPayloadPublish, DeltaPayloadPublished) {
+    return {};
+  }
+  virtual uint64_t ReclaimedDeltaEntries() const { return 0; }
+  virtual uint64_t ReclaimedDeltaBytes() const { return 0; }
+  virtual uint64_t ReusableDeltaPayloadBytes() const { return 0; }
   // Opt-in for a stable encoded entry pointer from this rep. The iterator
   // must verify a hint is still the tail before treating a larger seek as
   // absent. Custom/transient reps retain ordinary Seek by default.
@@ -394,6 +411,13 @@ class MemTableRep {
     uint64_t consume_stored_entries = 0;
     uint64_t consume_runs = 0;
     uint64_t consume_bitmap_groups = 0;
+    // Real external capacity (including retired read generations), and
+    // reclaimed/reusable payload. Pool capacity remains allocator/WBM charged.
+    uint64_t metadata_bytes = 0;
+    uint64_t read_index_bytes = 0;
+    uint64_t reclaimed_payload_entries = 0;
+    uint64_t reclaimed_payload_bytes = 0;
+    uint64_t reusable_payload_bytes = 0;
 
     DeltaCuIndexStats& operator+=(const DeltaCuIndexStats& other) {
       tls_hits += other.tls_hits;
@@ -412,6 +436,11 @@ class MemTableRep {
       consume_stored_entries += other.consume_stored_entries;
       consume_runs += other.consume_runs;
       consume_bitmap_groups += other.consume_bitmap_groups;
+      metadata_bytes += other.metadata_bytes;
+      read_index_bytes += other.read_index_bytes;
+      reclaimed_payload_entries += other.reclaimed_payload_entries;
+      reclaimed_payload_bytes += other.reclaimed_payload_bytes;
+      reusable_payload_bytes += other.reusable_payload_bytes;
       return *this;
     }
   };

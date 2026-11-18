@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <mutex>
 
 #include "db/memtable.h"
 #include "db/memtable_entry.h"
@@ -683,6 +684,69 @@ Status DeltaCuConsumeIndex::Snapshot(std::vector<Span>* spans) const {
     (*spans)[kept++] = span;
   }
   spans->resize(kept);
+  return Status::OK();
+}
+
+Status DeltaCuConsumeIndex::TrySnapshotWindow(
+    uint32_t first, uint32_t last, std::vector<Span>* spans, bool* captured) const {
+  // A single 256-slot CU page can legitimately contain one consume group per
+  // event. Bound the copied representation by spans (the actual work unit),
+  // rather than rejecting a valid page merely because it has many groups.
+  constexpr size_t kMaxGroups = 512, kMaxSpans = 512;
+  spans->clear();
+  *captured = false;
+  assert(first <= last && uint64_t(last) - first < 256);
+  spans->reserve(kMaxSpans);  // Allocate before taking the CU writer.
+  {
+    std::unique_lock<SpinMutex> lock(*writer_, std::try_to_lock);
+    if (!lock.owns_lock() || group_count_ > kMaxGroups) return Status::OK();
+    Runs::Iterator it(&runs_);
+    for (it.SeekToFirst(); it.Valid(); it.Next()) {
+      const auto* group = reinterpret_cast<const Group*>(it.key());
+      if (group->last < first || group->first > last) continue;
+      if (group->mode == Group::Mode::kSpans) {
+        uint32_t low = 0, high = group->span_count;
+        while (low < high) {
+          const auto middle = low + (high - low) / 2;
+          if (group->spans[middle].last < first) low = middle + 1;
+          else high = middle;
+        }
+        for (; low < group->span_count && group->spans[low].first <= last; ++low) {
+          if (spans->size() == kMaxSpans) return Status::OK();
+          // Keep original endpoints so the protection checksum stays valid.
+          spans->push_back(MakeSpan(group, group->spans[low]));
+        }
+      } else {
+        assert(protection_ == 0);
+        const uint32_t begin = std::max(first, group->first);
+        const uint32_t end = std::min(last, group->last);
+        bool active = false;
+        Span current{};
+        for (uint64_t offset = begin; offset <= end; ++offset) {
+          if (GetBitmapBit(group, uint32_t(offset))) {
+            if (!active) {
+              current = {group->key.event, group->key.sequence,
+                         uint32_t(offset), uint32_t(offset), 0, 0};
+              active = true;
+            } else current.last = uint32_t(offset);
+          } else if (active) {
+            if (spans->size() == kMaxSpans) return Status::OK();
+            spans->push_back(current);
+            active = false;
+          }
+        }
+        if (active) {
+          if (spans->size() == kMaxSpans) return Status::OK();
+          spans->push_back(current);
+        }
+      }
+    }
+  }
+  for (const auto& span : *spans) {
+    auto status = Verify(span);
+    if (!status.ok()) return status;
+  }
+  *captured = true;
   return Status::OK();
 }
 

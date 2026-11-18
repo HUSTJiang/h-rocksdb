@@ -11,6 +11,7 @@
 
 #include "db/memtable.h"
 #include "db/memtable_entry.h"
+#include "db/delta_read_lease.h"
 #include "memory/arena.h"
 #include "memory/concurrent_arena.h"
 #include "memtable/delta_cu_consume_index.h"
@@ -187,18 +188,70 @@ class ReadBlockDirectory {
   std::atomic<Root*> root_{nullptr};
 };
 
+// One aggregate external-metadata reservation. The closed bit atomically
+// orders allocation/release against memtable sealing, so retiring generations
+// can return WBM capacity without a shared accounting mutex or a full CU scan.
+class DeltaMetadataBudget {
+ public:
+  ~DeltaMetadataBudget() {
+    Seal();
+    if (manager_) manager_->FreeMem(state_.load(std::memory_order_relaxed) & ~kSealed);
+  }
+  void Attach(WriteBufferManager* manager) {
+    if (manager && (manager->enabled() || manager->cost_to_cache())) {
+      manager_ = manager;
+      manager_->ReserveMem(state_.load(std::memory_order_relaxed));
+    }
+  }
+  void Reserve(size_t bytes) {
+    if (!bytes) return;
+    if (manager_) manager_->ReserveMem(bytes);
+    const auto before = state_.fetch_add(bytes, std::memory_order_acq_rel);
+    assert((before & ~kSealed) <= ~kSealed - bytes);
+    if (manager_ && (before & kSealed)) manager_->ScheduleFreeMem(bytes);
+  }
+  void Release(size_t bytes) {
+    if (!bytes) return;
+    const auto before = state_.fetch_sub(bytes, std::memory_order_acq_rel);
+    assert((before & ~kSealed) >= bytes);
+    if (manager_) {
+      if (!(before & kSealed)) manager_->ScheduleFreeMem(bytes);
+      manager_->FreeMem(bytes);
+    }
+  }
+  void Seal() {
+    const auto before = state_.fetch_or(kSealed, std::memory_order_acq_rel);
+    if (manager_ && !(before & kSealed)) manager_->ScheduleFreeMem(before);
+  }
+ private:
+  static constexpr size_t kSealed = size_t{1} << (sizeof(size_t) * 8 - 1);
+  std::atomic<size_t> state_{0};
+  WriteBufferManager* manager_ = nullptr;
+};
+
 // Read nodes are disposable; native entry bytes are not. In particular a
 // pinned memtable key must survive both iterator movement and index compaction.
 // Each CU writer owns its mutable tail and insertion hint. Readers pin a
 // generation: a packed base, ordered leaves and an unordered skiplist.
 struct ReadState {
-  ReadState(const MemTableRep::KeyComparator* cmp,
-            std::shared_ptr<const std::vector<const char*>> packed = nullptr)
+  ReadState(const MemTableRep::KeyComparator* cmp, std::atomic<size_t>* accounting,
+            DeltaMetadataBudget* budget, std::shared_ptr<const std::vector<const char*>> packed = nullptr)
       : base(std::move(packed)),
         nodes(4096),
         tail(RefCompare{cmp}, &nodes),
-        blocks(cmp, &nodes) {}
+        blocks(cmp, &nodes), accounting_(accounting), budget_(budget) { AccountMemory(); }
+  void AccountMemory() {
+    const size_t bytes = sizeof(ReadState) + nodes.MemoryAllocatedBytes() - Arena::kInlineSize +
+        (base ? sizeof(*base) + base->capacity() * sizeof(const char*) : 0);
+    if (bytes != accounted_) {
+      accounting_->fetch_add(bytes - accounted_, std::memory_order_relaxed);
+      budget_->Reserve(bytes - accounted_);
+      accounted_ = bytes;
+    }
+  }
   ~ReadState() {
+    accounting_->fetch_sub(accounted_, std::memory_order_relaxed);
+    budget_->Release(accounted_);
     size_t bytes = nodes.MemoryAllocatedBytes();
     TEST_SYNC_POINT_CALLBACK("DeltaCuRep::ReadIndex:ReclaimedNodes", &bytes);
   }
@@ -214,6 +267,9 @@ struct ReadState {
   void* hint = nullptr;               // Arena-owned; CU-writer owned.
   size_t count = 0;
   size_t unordered_count = 0;  // CU-writer owned; pays for consolidation.
+  std::atomic<size_t>* accounting_;
+  DeltaMetadataBudget* budget_;
+  size_t accounted_ = 0;
 };
 struct ReadCu {
   char prefix[16];
@@ -297,7 +353,8 @@ struct Page {
   }
   const uint32_t window;
   uint16_t slab_count = 0, used = 0;
-  uint16_t slab_capacity = 0;
+  uint16_t slab_capacity = 0, active_slab = 0;
+  std::array<uint16_t, kSlabs> slab_capacities{};
   std::atomic<RefList*> complex{nullptr};
   std::array<std::atomic<char*>, kSlabs> slabs{};
   std::array<std::atomic<uint64_t>, 4> occupied{};
@@ -435,6 +492,9 @@ struct Cu {
   // Writer-owned sequence high-water mark, including failed encodes. A
   // strictly newer identity cannot duplicate an entry already installed.
   SequenceNumber installed_upper_bound = 0;
+  std::atomic<bool> payload_queued{false};
+  std::atomic<Cu*> payload_next{nullptr};
+  uint32_t payload_resume_window = 0;  // Maintenance owns this cursor.
 };
 using CuList = InlineSkipList<CuCompare>;
 
@@ -453,9 +513,9 @@ class MemCuFastIndex {
   static constexpr size_t kMinSlotsPerShard = 4;
   static constexpr size_t kMaxLoadPercent = 75;
 
-  MemCuFastIndex(bool enabled, size_t max_slots)
+  MemCuFastIndex(bool enabled, size_t max_slots, DeltaMetadataBudget* budget)
       : enabled_(enabled),
-        max_slots_(std::max(max_slots, kShards * kMinSlotsPerShard)) {}
+        max_slots_(std::max(max_slots, kShards * kMinSlotsPerShard)), budget_(budget) {}
 
   bool enabled() const { return enabled_; }
 
@@ -541,6 +601,10 @@ class MemCuFastIndex {
     stats->hash_bytes = stats->hash_slots * sizeof(Cu*);
   }
 
+  size_t AllocatedBytes() const {
+    return allocated_slots_.load(std::memory_order_relaxed) * sizeof(Cu*);
+  }
+
  private:
   struct alignas(64) TlsHitCounter {
     std::atomic<uint64_t> value{0};
@@ -618,6 +682,7 @@ class MemCuFastIndex {
       if (allocated_slots_.compare_exchange_weak(
               current, current + delta, std::memory_order_relaxed,
               std::memory_order_relaxed)) {
+        budget_->Reserve(delta * sizeof(Cu*));
         return true;
       }
     }
@@ -625,6 +690,7 @@ class MemCuFastIndex {
 
   const bool enabled_;
   const size_t max_slots_;
+  DeltaMetadataBudget* budget_;
   std::array<Shard, kShards> shards_{};
   std::atomic<size_t> allocated_slots_{0};
   mutable std::array<TlsHitCounter, kCuCacheSlots> tls_hits_{};
@@ -692,10 +758,14 @@ class DeltaCuRep final : public MemTableRep {
              size_t max_fast_index_slots = size_t{1} << 18)
       : MemTableRep(allocator),
         cmp_(cmp),
-        cu_fast_index_(mem_cu_fast_index, max_fast_index_slots),
+        cu_fast_index_(mem_cu_fast_index, max_fast_index_slots, &metadata_budget_),
         cus_(CuCompare(), allocator),
         read_arena_(4096, nullptr),
-        read_cus_(CuCompare(), &read_arena_) {}
+        read_cus_(CuCompare(), &read_arena_) {
+    read_arena_charged_.store(read_arena_.MemoryAllocatedBytes(), std::memory_order_relaxed);
+    metadata_budget_.Reserve(sizeof(DeltaCuRep) - Arena::kInlineSize +
+                             read_arena_.MemoryAllocatedBytes());
+  }
   ~DeltaCuRep() override {
     CuList::Iterator data(&cus_);
     for (data.SeekToFirst(); data.Valid(); data.Next()) {
@@ -738,6 +808,8 @@ class DeltaCuRep final : public MemTableRep {
     auto* life = cu->lifecycle.load(std::memory_order_relaxed);
     if (!life) {
       life = new LifecycleCu;
+      lifecycle_bytes_.fetch_add(sizeof(LifecycleCu), std::memory_order_relaxed);
+      metadata_budget_.Reserve(sizeof(LifecycleCu));
       cu->lifecycle.store(life, std::memory_order_release);
     }
     const uint32_t id = offset >> 12;
@@ -751,6 +823,8 @@ class DeltaCuRep final : public MemTableRep {
     }
     if (!node || node->id != id) {
       auto* inserted = new LifecycleSegment(id);
+      lifecycle_bytes_.fetch_add(sizeof(LifecycleSegment), std::memory_order_relaxed);
+      metadata_budget_.Reserve(sizeof(LifecycleSegment));
       inserted->next.store(node, std::memory_order_relaxed);
       link->store(inserted, std::memory_order_release);
       node = inserted;
@@ -759,11 +833,13 @@ class DeltaCuRep final : public MemTableRep {
     return node;
   }
   void RecordDataAllocation(Cu* cu, uint32_t offset, size_t bytes) {
+    if (cu->consume.load(std::memory_order_relaxed)) QueuePayloadCandidate(cu);
     auto& total = Lifecycle(cu, offset)->allocated_data_bytes;
     total.store(total.load(std::memory_order_relaxed) + bytes,
                 std::memory_order_release);
   }
   void RecordConsumeCandidate(Cu* cu, uint32_t first, uint32_t last) {
+    QueuePayloadCandidate(cu);
     for (uint64_t offset = first; offset <= last;) {
       const uint64_t end = std::min(uint64_t(last) + 1,
                                    ((offset >> 12) + 1) << 12);
@@ -924,9 +1000,13 @@ class DeltaCuRep final : public MemTableRep {
                     (!page_overflow || !page->HasOverflow(install->slot));
     if (use_slab &&
         (page->slab_count == 0 || page->used + len > page->slab_capacity)) {
-      // The 16-bit reference reserves the upper four bits for the slab index;
-      // slab 16 would wrap to slab 0. Convert before publishing it.
-      if (page->slab_count >= kSlabs - 1) {
+      // Reuse holes left by retired slabs before extending the page. Stable
+      // slot references keep their original slab index; no live row is moved.
+      unsigned slab_index = 0;
+      while (slab_index < page->slab_count &&
+             page->slabs[slab_index].load(std::memory_order_relaxed)) ++slab_index;
+      // The 16-bit reference reserves four bits for the slab index.
+      if (slab_index >= kSlabs - 1) {
         if (!page_overflow) {
           MakeComplex(page);
           page_overflow = page->complex.load(std::memory_order_relaxed);
@@ -938,13 +1018,15 @@ class DeltaCuRep final : public MemTableRep {
           capacity = kInitialSlabBytes;
           while (capacity < len + 1) capacity *= 2;
         }
-        char* slab = allocator_->Allocate(capacity);
+        char* slab = AllocatePayloadSlab(cu, capacity);
         RecordDataAllocation(cu, offset, capacity);
-        page->slabs[page->slab_count++].store(slab,
-                                              std::memory_order_relaxed);
+        page->slab_capacities[slab_index] = static_cast<uint16_t>(capacity);
+        page->slabs[slab_index].store(slab, std::memory_order_relaxed);
+        page->slab_count = std::max(page->slab_count, uint16_t(slab_index + 1));
+        page->active_slab = uint16_t(slab_index);
         page->slab_capacity = static_cast<uint16_t>(capacity);
-        // Zero is the empty reference. Reserve it in the first slab only.
-        page->used = page->slab_count == 1 ? 1 : 0;
+        // Zero is the empty reference. Reserve it in slab zero only.
+        page->used = slab_index == 0 ? 1 : 0;
       }
     }
     if (!use_slab) {
@@ -952,8 +1034,8 @@ class DeltaCuRep final : public MemTableRep {
       RecordDataAllocation(cu, offset, len);
     } else {
       install->reference =
-          uint16_t((page->slab_count - 1) * kSlabBytes + page->used);
-      *buf = page->slabs[page->slab_count - 1].load(std::memory_order_relaxed) +
+          uint16_t(page->active_slab * kSlabBytes + page->used);
+      *buf = page->slabs[page->active_slab].load(std::memory_order_relaxed) +
              page->used;
       page->used = uint16_t(page->used + len);
     }
@@ -1169,17 +1251,392 @@ class DeltaCuRep final : public MemTableRep {
   void Insert(KeyHandle h) override { InsertKey(h); }
   bool InsertKeyConcurrently(KeyHandle h) override { return InsertKey(h); }
   void InsertConcurrently(KeyHandle h) override { InsertKey(h); }
-  // Only CU payloads/spans use allocator_. The separately owned read index is
-  // deliberately outside the write-buffer/WBM budget (see read_arena_ below).
-  size_t ApproximateMemoryUsage() override { return 0; }
+  // Arena-owned payload, including pool blocks, is already charged by the
+  // MemTable allocator. Count external metadata exactly once and retain charges
+  // for retired index generations until readers actually release them.
+  size_t ApproximateMemoryUsage() override { return MetadataBytes(); }
+  size_t MetadataBytes() const {
+    return sizeof(DeltaCuRep) - Arena::kInlineSize + read_arena_.MemoryAllocatedBytes() +
+        read_state_bytes_.load(std::memory_order_relaxed) +
+        lifecycle_bytes_.load(std::memory_order_relaxed) + cu_fast_index_.AllocatedBytes();
+  }
+  void SetWriteBufferManager(WriteBufferManager* manager) override {
+    metadata_budget_.Attach(manager);
+  }
   bool HasTransientKeys() const override { return false; }
+  DeltaPayloadReclaimResult ReclaimDeltaPayload(
+      void* context, DeltaPayloadSafe safe, DeltaPayloadPublish publish,
+      DeltaPayloadPublished published) override {
+    DeltaPayloadReclaimResult result;
+    if (payload_scan_.test_and_set(std::memory_order_acquire)) return result;
+    struct ScanGuard {
+      std::atomic_flag* flag;
+      ~ScanGuard() { flag->clear(std::memory_order_release); }
+    } scan_guard{&payload_scan_};
+    if (read_only_.load(std::memory_order_acquire)) return result;
+    // Stage at most one slab of survivors outside the writer/gates. Reuse an
+    // existing destination slab after readers leave instead of allocating a
+    // second payload generation. Temporary bytes participate in the original
+    // memtable/WBM budget and are released even if publication loses a race.
+    struct PackedPage {
+      PackedPage(std::atomic<size_t>* accounting_arg,
+                 DeltaMetadataBudget* budget_arg)
+          : accounting(accounting_arg), budget(budget_arg) {
+        accounting->fetch_add(sizeof(PackedPage), std::memory_order_relaxed);
+        budget->Reserve(sizeof(PackedPage));
+      }
+      ~PackedPage() {
+        accounting->fetch_sub(sizeof(PackedPage), std::memory_order_relaxed);
+        budget->Release(sizeof(PackedPage));
+      }
+      std::array<char, kSlabBytes> bytes;
+      std::array<uint16_t, kSlots> positions{};
+      size_t size = 0;
+      unsigned destination = 0;
+      std::atomic<size_t>* accounting;
+      DeltaMetadataBudget* budget;
+    };
+    struct Plan {
+      Cu* cu;
+      Page* page;
+      uint64_t generation;
+      uint64_t entries = 0, bytes = 0;
+      uint32_t slabs = 0;
+      std::array<uint64_t, 4> slots{};
+      std::unique_ptr<PackedPage> packed;
+    };
+    std::vector<Plan> plans;
+    std::vector<DeltaCuConsumeIndex::Span> coverage;
+    {
+      DeltaReadLease lease(&payload_publish_);
+      // Consume publication coalesces each CU once into its existing pool
+      // shard. Snapshot the queues once: retries/new writes wait for the next
+      // sweep, so this job cannot visit a CU twice or construct duplicate
+      // plans.
+      for (unsigned shard = 0; shard < payload_pools_.size(); ++shard) {
+        if (!payload_pending_[shard])
+          payload_pending_[shard] = payload_pools_[shard].candidates.exchange(
+              nullptr, std::memory_order_acquire);
+      }
+      size_t pages = 0, cus = 0, packed_pages = 0;
+      unsigned empty = 0;
+      while (pages < 1024 && cus < 2048 && empty < payload_pools_.size()) {
+        const unsigned shard = payload_next_shard_++ & 63;
+        auto* cu = payload_pending_[shard];
+        if (!cu) {
+          ++empty;
+          continue;
+        }
+        empty = 0;
+        ++cus;
+        payload_pending_[shard] =
+            cu->payload_next.load(std::memory_order_relaxed);
+        cu->payload_queued.store(false, std::memory_order_release);
+        auto* consume = cu->consume.load(std::memory_order_acquire);
+        if (!consume) continue;
+        const uint64_t generation =
+            cu->mutation_generation.load(std::memory_order_acquire);
+        bool retry = false;
+        Page* page = Bound(cu->root.load(std::memory_order_acquire),
+                           cu->payload_resume_window, false);
+        for (; page && pages < 1024;
+             page = Bound(cu->root.load(std::memory_order_acquire),
+                          page->window + 1, false)) {
+          ++pages;
+          if (page->complex.load(std::memory_order_acquire)) continue;
+          Plan plan{cu, page, generation};
+          bool captured = false;
+          auto status = consume->TrySnapshotWindow(page->window << 8,
+                                                   (page->window << 8) | 255,
+                                                   &coverage, &captured);
+          if (!status.ok() || !captured) {
+            status.PermitUncheckedError();
+            retry = true;
+            continue;
+          }
+          std::array<uint64_t, kSlabs> slab_entries{}, slab_bytes{};
+          uint32_t retained_slabs = 0, seen_slabs = 0;
+          std::array<uint64_t, 4> dead_slots{};
+          std::array<const char*, kSlots> live_payload{};
+          size_t live_bytes = 0, live_entries = 0;
+          uint64_t dead_entries = 0, dead_bytes = 0;
+          auto retain = [&](unsigned slot, unsigned slab, const char* entry) {
+            retained_slabs |= uint32_t{1} << slab;
+            ++live_entries;
+            live_payload[slot] = entry;
+          };
+          auto entry_size = [&](const Slice& internal) {
+            const Slice value =
+                GetLengthPrefixedSlice(internal.data() + internal.size());
+            return VarintLength(internal.size()) + internal.size() +
+                   VarintLength(value.size()) + value.size() +
+                   consume->protection_bytes();
+          };
+          auto identity = [](const auto& a, const auto& b) {
+            if (a.affine != b.affine) return a.affine ? 1 : -1;
+            return memcmp(a.event.data(), b.event.data(), a.event.size());
+          };
+          for (int slot = page->Position(0, false); slot >= 0;
+               slot = page->Position(slot + 1, false)) {
+            retry = true;
+            const auto reference =
+                page->positions[slot].load(std::memory_order_acquire);
+            if (!reference) {
+              retained_slabs = UINT32_MAX;
+              break;
+            }
+            const unsigned slab = reference >> 12;
+            seen_slabs |= uint32_t{1} << slab;
+            const char* entry =
+                page->slabs[slab].load(std::memory_order_relaxed) +
+                (reference & 4095);
+            const Slice internal = GetLengthPrefixedSlice(entry);
+            if (ExtractValueType(internal) != kTypeValue) {
+              retain(slot, slab, entry);
+              continue;
+            }
+            const auto sequence = GetInternalKeySeqno(internal);
+            const Slice user = ExtractUserKey(internal);
+            SequenceNumber deletion = 0;
+            const uint32_t offset = Offset(user.data() + 16);
+            DeltaCuConsumeIndex::Span lookup{};
+            memcpy(lookup.event.data(), user.data() + 20, 8);
+            for (unsigned kind = 0; kind < 2; ++kind) {
+              lookup.affine = kind != 0;
+              if (lookup.affine) {
+                const auto intercept = lookup.EventAt(0) - offset;
+                for (unsigned n = 0; n < 8; ++n)
+                  lookup.event[n] = char(intercept >> (56 - 8 * n));
+              }
+              auto span =
+                  std::lower_bound(coverage.begin(), coverage.end(), lookup,
+                                   [&](const auto& a, const auto& b) {
+                                     return identity(a, b) < 0;
+                                   });
+              for (; span != coverage.end() && identity(*span, lookup) == 0;
+                   ++span) {
+                if (span->sequence <= sequence) break;
+                if (span->first <= offset && offset <= span->last)
+                  deletion = std::max(deletion, span->sequence);
+              }
+            }
+            if (!deletion || !safe(context, deletion, sequence)) {
+              retain(slot, slab, entry);
+              continue;
+            }
+            const size_t entry_bytes = entry_size(internal);
+            ++slab_entries[slab];
+            slab_bytes[slab] += entry_bytes;
+            ++dead_entries;
+            dead_bytes += entry_bytes;
+            dead_slots[slot / 64] |= uint64_t{1} << (slot & 63);
+          }
+          for (unsigned slab = 0; slab < kSlabs - 1; ++slab) {
+            if (!slab_entries[slab] || (retained_slabs & (uint32_t{1} << slab)))
+              continue;
+            plan.slabs |= uint32_t{1} << slab;
+            plan.entries += slab_entries[slab];
+            plan.bytes += slab_bytes[slab];
+          }
+          // Whole dead slabs stay the cheapest path. Only compact a sparse
+          // page when survivors span multiple slabs, fit one existing 4 KiB
+          // slab, and at least three quarters of its rows can be retired.
+          // Nonzero slab indices always have full capacity; index zero may
+          // be the smaller initial slab and reserves reference zero.
+          if (packed_pages < 16 && retained_slabs != UINT32_MAX &&
+              __builtin_popcount(retained_slabs) > 1 &&
+              dead_entries >= 3 * live_entries) {
+            std::array<uint16_t, kSlots> live_sizes{};
+            for (unsigned slot = 0; slot < kSlots && live_bytes <= kSlabBytes;
+                 ++slot) {
+              if (!live_payload[slot]) continue;
+              const size_t bytes =
+                  entry_size(GetLengthPrefixedSlice(live_payload[slot]));
+              live_sizes[slot] = static_cast<uint16_t>(bytes);
+              live_bytes += bytes;
+            }
+            if (live_bytes <= kSlabBytes) {
+              plan.packed = std::make_unique<PackedPage>(&lifecycle_bytes_,
+                                                         &metadata_budget_);
+              auto& packed = *plan.packed;
+              packed.destination = __builtin_ctz(retained_slabs & ~uint32_t{1});
+              for (unsigned slot = 0; slot < kSlots; ++slot) {
+                if (!live_payload[slot]) continue;
+                packed.positions[slot] = static_cast<uint16_t>(
+                    packed.destination * kSlabBytes + packed.size);
+                memcpy(packed.bytes.data() + packed.size, live_payload[slot],
+                       live_sizes[slot]);
+                packed.size += live_sizes[slot];
+              }
+              plan.slabs = seen_slabs & ~(uint32_t{1} << packed.destination);
+              plan.entries = dead_entries;
+              plan.bytes = dead_bytes;
+              plan.slots = dead_slots;
+              ++packed_pages;
+            }
+          }
+          if (plan.slabs) {
+            if (!plan.packed) {
+              for (int slot = page->Position(0, false); slot >= 0;
+                   slot = page->Position(slot + 1, false)) {
+                const auto reference =
+                    page->positions[slot].load(std::memory_order_acquire);
+                if (reference &&
+                    (plan.slabs & (uint32_t{1} << (reference >> 12))))
+                  plan.slots[slot / 64] |= uint64_t{1} << (slot & 63);
+              }
+            }
+            plans.push_back(std::move(plan));
+          }
+        }
+        // Unsupported complex/inline payload keeps its native lifetime. A
+        // later write queues the CU again; simple retained pages retry when
+        // retention or readers advance, with bounded work in each sweep.
+        cu->payload_resume_window = page ? page->window : 0;
+        if (retry || page) QueuePayloadCandidate(cu);
+      }
+    }
+    TEST_SYNC_POINT("DeltaCuRep::Payload:PlanReady");
+    // Plans use stable Page/CU anchors. No reader/sequence capture can cross
+    // this short publication; writers are never stopped while coverage scans.
+    for (size_t first = 0; first < plans.size();) {
+      auto* cu = plans[first].cu;
+      size_t last = first + 1;
+      while (last < plans.size() && plans[last].cu == cu && last - first < 16)
+        ++last;
+      const uint64_t generation = plans[first].generation;
+      size_t next_cu = last;
+      while (next_cu < plans.size() && plans[next_cu].cu == cu) ++next_cu;
+      if (!cu->writer.try_lock()) {
+        first = next_cu;
+        continue;
+      }
+      // Sealing and the pool synchronize only with bounded publication. Try
+      // every lock before closing reader entry; maintenance never waits.
+      std::unique_lock<std::mutex> publication(payload_maintenance_,
+                                               std::try_to_lock);
+      auto& pool = PayloadPoolFor(cu);
+      const bool pool_locked = publication.owns_lock() && pool.mutex.try_lock();
+      if (!pool_locked || read_only_.load(std::memory_order_acquire) ||
+          std::any_of(plans.begin() + first, plans.begin() + last,
+                      [](const Plan& plan) {
+                        return plan.page->complex.load(
+                                   std::memory_order_acquire) != nullptr;
+                      }) ||
+          cu->mutation_generation.load(std::memory_order_acquire) !=
+              generation ||
+          !publish(context)) {
+        if (pool_locked) pool.mutex.unlock();
+        cu->writer.unlock();
+        first = next_cu;
+        continue;
+      }
+      if (!DeltaReadLease::TryClose(&payload_publish_)) {
+        published(context);
+        pool.mutex.unlock();
+        cu->writer.unlock();
+        first = next_cu;
+        continue;
+      }
+      uint64_t entries = 0, bytes = 0, capacity = 0;
+      for (size_t n = first; n < last; ++n) {
+        const auto& plan = plans[n];
+        auto* page = plan.page;
+        uint64_t reclaimed_capacity = 0;
+        if (plan.packed) {
+          const auto& packed = *plan.packed;
+          memcpy(
+              page->slabs[packed.destination].load(std::memory_order_relaxed),
+              packed.bytes.data(), packed.size);
+          for (unsigned slot = 0; slot < kSlots; ++slot)
+            if (packed.positions[slot])
+              page->positions[slot].store(packed.positions[slot],
+                                          std::memory_order_relaxed);
+          page->active_slab = static_cast<uint16_t>(packed.destination);
+          page->used = static_cast<uint16_t>(packed.size);
+          page->slab_capacity = kSlabBytes;
+        }
+        for (unsigned word = 0; word < plan.slots.size(); ++word) {
+          uint64_t slots = plan.slots[word];
+          while (slots) {
+            const unsigned bit = __builtin_ctzll(slots);
+            page->positions[word * 64 + bit].store(0,
+                                                   std::memory_order_relaxed);
+            slots &= slots - 1;
+          }
+          page->occupied[word].store(
+              page->occupied[word].load(std::memory_order_relaxed) &
+                  ~plan.slots[word],
+              std::memory_order_relaxed);
+        }
+        for (unsigned slab_index = 0; slab_index < page->slab_count;
+             ++slab_index) {
+          if (!(plan.slabs & (uint32_t{1} << slab_index))) continue;
+          char* slab = page->slabs[slab_index].exchange(
+              nullptr, std::memory_order_relaxed);
+          const auto slab_capacity = page->slab_capacities[slab_index];
+          auto& head = pool.heads[SlabClass(slab_capacity)];
+          char* next = head.load(std::memory_order_relaxed);
+          memcpy(slab, &next, sizeof(next));
+          head.store(slab, std::memory_order_release);
+          reclaimed_capacity += slab_capacity;
+          page->slab_capacities[slab_index] = 0;
+        }
+        if (plan.slabs & (uint32_t{1} << page->active_slab)) {
+          page->used = page->slab_capacity = 0;
+        }
+        while (page->slab_count && !page->slabs[page->slab_count - 1].load(
+                                       std::memory_order_relaxed))
+          --page->slab_count;
+        auto& allocated =
+            Lifecycle(cu, page->window << 8)->allocated_data_bytes;
+        const auto allocated_bytes = allocated.load(std::memory_order_relaxed);
+        allocated.store(
+            allocated_bytes - std::min(allocated_bytes, reclaimed_capacity),
+            std::memory_order_release);
+        entries += plan.entries;
+        bytes += plan.bytes;
+        capacity += reclaimed_capacity;
+      }
+      // One generation/counter publication per bounded CU batch.
+      PublishMutation(cu);
+      for (size_t n = last; n < next_cu; ++n)
+        plans[n].generation = generation + 1;
+      result.entries += entries;
+      result.bytes += bytes;
+      result.reusable_bytes += capacity;
+      reclaimed_entries_.fetch_add(entries, std::memory_order_relaxed);
+      reclaimed_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+      reusable_payload_bytes_.fetch_add(capacity, std::memory_order_relaxed);
+      pool.mutex.unlock();
+      payload_publish_.store(false, std::memory_order_seq_cst);
+      published(context);
+      cu->writer.unlock();
+      first = last;
+    }
+    return result;
+  }
+  uint64_t ReclaimedDeltaEntries() const override {
+    return reclaimed_entries_.load(std::memory_order_relaxed);
+  }
+  uint64_t ReclaimedDeltaBytes() const override {
+    return reclaimed_bytes_.load(std::memory_order_relaxed);
+  }
+  uint64_t ReusableDeltaPayloadBytes() const override {
+    return reusable_payload_bytes_.load(std::memory_order_relaxed);
+  }
   void MarkReadOnly() override {
+    std::lock_guard<std::mutex> lock(payload_maintenance_);
     read_only_.store(true, std::memory_order_release);
+    metadata_budget_.Seal();
   }
 
   class DataIter : public MemTableRep::Iterator {
    public:
-    explicit DataIter(const DeltaCuRep* rep) : rep_(rep), cu_(&rep->cus_) {}
+    explicit DataIter(const DeltaCuRep* rep)
+        : rep_(rep), cu_(&rep->cus_), payload_lease_(
+              rep->read_only_.load(std::memory_order_acquire) ? nullptr
+                                                             : &rep->payload_publish_) {}
     bool Valid() const override { return current_ != nullptr; }
     const char* key() const override {
       assert(Valid());
@@ -1560,6 +2017,7 @@ class DeltaCuRep final : public MemTableRep {
     const char* current_ = nullptr;
     std::optional<RefList::Iterator> generic_;
     std::string scratch_;
+    DeltaReadLease payload_lease_;
   };
   // Seek is a CU directory lookup plus two ordered bounds, independent of the
   // number of Delete histories. Reads never lock a CU or build a CU snapshot.
@@ -2081,8 +2539,8 @@ class DeltaCuRep final : public MemTableRep {
   // of allocating one duplicate skiplist node for every DATA write.
   class MergedIter final : public MemTableRep::Iterator {
    public:
-    explicit MergedIter(const DeltaCuRep* rep)
-        : rep_(rep), data_(rep), consumes_(rep) {}
+    explicit MergedIter(const DeltaCuRep* rep, bool sealed = false)
+        : rep_(rep), data_(rep), consumes_(rep), sealed_(sealed) {}
     bool Valid() const override { return current_ != nullptr; }
     const char* key() const override {
       assert(Valid());
@@ -2093,7 +2551,7 @@ class DeltaCuRep final : public MemTableRep {
     void SeekToFirst() override {
       direction_set_ = true;
       reverse_ = false;
-      track_mutations_ = true;
+      track_mutations_ = !sealed_;
       data_.SeekToFirst();
       consumes_.SeekToFirst();
       Select(false);
@@ -2102,7 +2560,7 @@ class DeltaCuRep final : public MemTableRep {
     void SeekToLast() override {
       direction_set_ = true;
       reverse_ = true;
-      track_mutations_ = true;
+      track_mutations_ = !sealed_;
       data_.SeekToLast();
       consumes_.SeekToLast();
       Select(true);
@@ -2111,7 +2569,7 @@ class DeltaCuRep final : public MemTableRep {
     void RandomSeek() override {
       direction_set_ = true;
       reverse_ = false;
-      track_mutations_ = true;
+      track_mutations_ = !sealed_;
       data_.RandomSeek();
       const char* target = nullptr;
       if (data_.Valid()) {
@@ -2154,7 +2612,20 @@ class DeltaCuRep final : public MemTableRep {
     void SeekImpl(const Slice& internal, const char* encoded, bool reverse) {
       direction_set_ = true;
       reverse_ = reverse;
-      track_mutations_ = true;
+      track_mutations_ = !sealed_;
+      if (!track_mutations_) {
+        // MarkReadOnly publishes the completed table. No CU can change, so
+        // immutable cursors need neither generation lookups nor seek retries.
+        if (reverse) {
+          data_.SeekForPrev(internal, encoded);
+          consumes_.SeekForPrev(internal, encoded);
+        } else {
+          data_.Seek(internal, encoded);
+          consumes_.Seek(internal, encoded);
+        }
+        Select(reverse);
+        return;
+      }
       uint64_t before;
       uint64_t after;
       auto mutation_generation = [&] {
@@ -2195,7 +2666,12 @@ class DeltaCuRep final : public MemTableRep {
     void Advance(bool reverse) {
       assert(Valid());
       if (!track_mutations_) {
-        AdvanceSources(reverse);
+        // The other stream can lag the union key even in a sealed table.
+        if (direction_set_ && reverse_ != reverse) {
+          RepositionAfter(current_, reverse);
+        } else {
+          AdvanceSources(reverse);
+        }
         return;
       }
       const char* previous = current_;
@@ -2284,7 +2760,8 @@ class DeltaCuRep final : public MemTableRep {
                  : 0;
     }
     void ResetObservedGeneration() {
-      observed_generation_ = CurrentGeneration(current_);
+      if (track_mutations_)
+        observed_generation_ = CurrentGeneration(current_);
     }
 
     const DeltaCuRep* rep_;
@@ -2296,6 +2773,9 @@ class DeltaCuRep final : public MemTableRep {
     bool direction_set_ = false;
     bool reverse_ = false;
     bool track_mutations_ = true;
+    // Factory-only immutable proof. Stack Get/Contains cursors keep the
+    // original mutable path without an extra rep-wide atomic load per seek.
+    const bool sealed_;
     uint64_t observed_generation_ = 0;
     const Cu* generation_cu_ = nullptr;
   };
@@ -2307,6 +2787,8 @@ class DeltaCuRep final : public MemTableRep {
   }
   bool GetConsumeRuns(std::vector<ConsumeRun>* runs) const override {
     runs->clear();
+    // The direct flush DATA channel keeps empty Puts as ordinary Values,
+    // so logical events do not disable exact consume export for the rep.
     CuList::Iterator cu(&cus_);
     for (cu.SeekToFirst(); cu.Valid(); cu.Next()) {
       const auto* state = reinterpret_cast<const Cu*>(cu.key());
@@ -2415,6 +2897,12 @@ class DeltaCuRep final : public MemTableRep {
 
   MemTableRep::DeltaCuIndexStats GetDeltaCuIndexStats() const override {
     MemTableRep::DeltaCuIndexStats stats;
+    stats.metadata_bytes = MetadataBytes();
+    stats.read_index_bytes = read_arena_.MemoryAllocatedBytes() +
+                             read_state_bytes_.load(std::memory_order_relaxed);
+    stats.reclaimed_payload_entries = ReclaimedDeltaEntries();
+    stats.reclaimed_payload_bytes = ReclaimedDeltaBytes();
+    stats.reusable_payload_bytes = ReusableDeltaPayloadBytes();
     stats.skiplist_lookups =
         skiplist_lookups_.load(std::memory_order_relaxed);
     stats.skiplist_hits = skiplist_hits_.load(std::memory_order_relaxed);
@@ -2468,9 +2956,26 @@ class DeltaCuRep final : public MemTableRep {
     }
   }
   Iterator* GetIterator(Arena* arena) override {
+    // Presence is final after the release/acquire sealing boundary. A
+    // single-source immutable table needs no union cursor, empty child, or
+    // hazard record for the absent source. Mutable cursors must retain both
+    // sources so later inserts remain observable.
+    const bool sealed = read_only_.load(std::memory_order_acquire);
+    if (sealed) {
+      if (!has_consume_.load(std::memory_order_relaxed)) {
+        TEST_SYNC_POINT("DeltaCuRep::SealedDataIterator");
+        return GetDataIterator(arena);
+      }
+      if (!has_data_.load(std::memory_order_relaxed)) {
+        TEST_SYNC_POINT("DeltaCuRep::SealedConsumeIterator");
+        void* memory = arena ? arena->AllocateAligned(sizeof(Iter))
+                             : operator new(sizeof(Iter));
+        return new (memory) Iter(this);
+      }
+    }
     void* memory = arena ? arena->AllocateAligned(sizeof(MergedIter))
                          : operator new(sizeof(MergedIter));
-    return new (memory) MergedIter(this);
+    return new (memory) MergedIter(this, sealed);
   }
   void UniqueRandomSample(uint64_t, uint64_t target,
                           std::unordered_set<const char*>* entries) override {
@@ -2605,16 +3110,31 @@ class DeltaCuRep final : public MemTableRep {
         packed->push_back((*old->base)[pos++]);
       }
     }
-    auto next = std::make_unique<ReadState>(&cmp_, std::move(packed));
+    auto next = std::make_unique<ReadState>(&cmp_, &read_state_bytes_, &metadata_budget_, std::move(packed));
     read->writing = next.get();
     std::lock_guard<std::mutex> lock(read_retirement_mutex_);
     auto* replaced =
         read->current.exchange(next.release(), std::memory_order_seq_cst);
     assert(replaced == old);
     (void)replaced;
+    const auto previous_capacity = retired_reads_.capacity();
     retired_reads_.emplace_back(old);
+    const size_t extra_slots = (retired_reads_.capacity() - previous_capacity) *
+                              sizeof(std::unique_ptr<ReadState>);
+    read_state_bytes_.fetch_add(extra_slots, std::memory_order_relaxed);
+    metadata_budget_.Reserve(extra_slots);
     ReclaimReadStates();
     TEST_SYNC_POINT("DeltaCuRep::ReadIndex:Compacted");
+  }
+  void ChargeReadArena() {
+    const size_t bytes = read_arena_.MemoryAllocatedBytes();
+    size_t before = read_arena_charged_.load(std::memory_order_relaxed);
+    while (bytes > before) {
+      if (read_arena_charged_.compare_exchange_weak(before, bytes, std::memory_order_relaxed)) {
+        metadata_budget_.Reserve(bytes - before);
+        break;
+      }
+    }
   }
   char* AllocateReadKeyCopy(size_t bytes) {
     struct Cache {
@@ -2624,8 +3144,8 @@ class DeltaCuRep final : public MemTableRep {
     };
     constexpr size_t kCacheSlots = 64;
     // Small allocations take ConcurrentArena's shared path at this size.
-    // Amortize that lock across more pinned consume keys; the bounded tail is
-    // per active thread and remains outside the memtable/WBM arena.
+    // Amortize that lock across more pinned consume keys. The bounded tail is
+    // included in read_arena_'s capacity accounting.
     constexpr size_t kBlockBytes = 2048;
     static_assert((kCacheSlots & (kCacheSlots - 1)) == 0);
     assert(bytes <= kBlockBytes);
@@ -2634,6 +3154,7 @@ class DeltaCuRep final : public MemTableRep {
     if (cache.id != read_id_) cache = {read_id_, nullptr, 0};
     if (cache.remaining < bytes) {
       cache.next = read_arena_.Allocate(kBlockBytes);
+      ChargeReadArena();
       cache.remaining = kBlockBytes;
     }
     char* result = cache.next;
@@ -2657,8 +3178,9 @@ class DeltaCuRep final : public MemTableRep {
         // are owned by one CU writer. No second read index is charged to
         // allocator_.
         read = new (read_cus_.AllocateKey(sizeof(ReadCu))) ReadCu;
+        ChargeReadArena();
         memcpy(read->prefix, cu->prefix, sizeof(read->prefix));
-        read->writing = new ReadState(&cmp_);
+        read->writing = new ReadState(&cmp_, &read_state_bytes_, &metadata_budget_);
         read->current.store(read->writing, std::memory_order_relaxed);
       }
       state = read->writing;
@@ -2717,6 +3239,7 @@ class DeltaCuRep final : public MemTableRep {
       next->entries[0] = entry;
       next->count.store(1, std::memory_order_release);
       state->blocks.Append(next);
+      state->AccountMemory();
       state->append_block = next;
       state->append_offset = offset;
       if (state->count++ == 0)
@@ -2726,6 +3249,7 @@ class DeltaCuRep final : public MemTableRep {
     char* ref = state->tail.AllocateKey(sizeof(entry));
     memcpy(ref, &entry, sizeof(entry));
     const bool inserted = state->tail.InsertWithHintIfLast(ref, &state->hint);
+    state->AccountMemory();
     assert(inserted);
     (void)inserted;
     if (state->unordered_count++ == 0)
@@ -2966,16 +3490,61 @@ class DeltaCuRep final : public MemTableRep {
     p->overflow.store(overflow, std::memory_order_relaxed);
     p->complex.store(list, std::memory_order_release);
   }
+  struct PayloadPool {
+    SpinMutex mutex;
+    std::array<std::atomic<char*>, 3> heads{};
+    std::atomic<Cu*> candidates{nullptr};
+  };
+  static unsigned SlabClass(unsigned capacity) {
+    return capacity == 1024 ? 0 : (capacity == 2048 ? 1 : 2);
+  }
+  PayloadPool& PayloadPoolFor(const Cu* cu) {
+    return payload_pools_[Hash(cu->prefix, 16, 0) & 63];
+  }
+  void QueuePayloadCandidate(Cu* cu) {
+    if (cu->payload_queued.load(std::memory_order_relaxed)) return;
+    bool idle = false;
+    if (!cu->payload_queued.compare_exchange_strong(idle, true,
+            std::memory_order_acq_rel, std::memory_order_relaxed)) return;
+    auto& queue = PayloadPoolFor(cu).candidates;
+    Cu* head = queue.load(std::memory_order_relaxed);
+    do { cu->payload_next.store(head, std::memory_order_relaxed); }
+    while (!queue.compare_exchange_weak(head, cu, std::memory_order_release,
+                                        std::memory_order_relaxed));
+  }
+  char* AllocatePayloadSlab(const Cu* cu, unsigned capacity) {
+    auto& pool = PayloadPoolFor(cu);
+    auto& head = pool.heads[SlabClass(capacity)];
+    if (head.load(std::memory_order_acquire)) {
+      std::lock_guard<SpinMutex> lock(pool.mutex);
+      if (char* slab = head.load(std::memory_order_relaxed)) {
+        char* next;
+        memcpy(&next, slab, sizeof(next));
+        head.store(next, std::memory_order_release);
+        reusable_payload_bytes_.fetch_sub(capacity, std::memory_order_relaxed);
+        return slab;
+      }
+    }
+    return allocator_->Allocate(capacity);
+  }
+  std::array<PayloadPool, 64> payload_pools_;
+  mutable std::atomic<bool> payload_publish_{false};
+  std::mutex payload_maintenance_;
+  std::atomic_flag payload_scan_ = ATOMIC_FLAG_INIT;
+  std::array<Cu*, 64> payload_pending_{};
+  unsigned payload_next_shard_ = 0;
+  std::atomic<uint64_t> reclaimed_entries_{0}, reclaimed_bytes_{0};
+  std::atomic<uint64_t> reusable_payload_bytes_{0};
+  DeltaMetadataBudget metadata_budget_;
+  std::atomic<size_t> read_state_bytes_{0}, lifecycle_bytes_{0}, read_arena_charged_{0};
   const KeyComparator& cmp_;
-  // Slot arrays are heap-allocated outside the memtable allocator, so they do
-  // not charge the WBM or ApproximateMemoryUsage(); hash_bytes reports them.
+  // Heap slots are counted by ApproximateMemoryUsage; canonical CUs still
+  // belong to the original memtable allocator.
   MemCuFastIndex cu_fast_index_;
   CuList cus_;
-  // Side allocation: no memtable AllocTracker, no shared block cache, and not
-  // reported by ApproximateMemoryUsage(). It must not advance flush or WBM
-  // pressure. Stable encodings live until destruction; generation nodes are
-  // retired nodes are reclaimed on writer maintenance after their last reader
-  // leaves. Read threads never destroy whole generations.
+  // Stable consume encodings and their directory are counted in the same
+  // write-buffer capacity as payload. Generation nodes are charged until their
+  // last reader leaves; disposal remains on writer/background maintenance.
   // Declare the allocator first so it outlives the index during destruction.
   ConcurrentArena read_arena_;
   ReadCuList read_cus_;

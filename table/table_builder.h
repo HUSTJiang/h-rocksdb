@@ -143,6 +143,9 @@ struct TableBuilderOptions {
   // want to skip filters, that should be (for example) null filter_policy
   // in the table options of the ioptions.table_factory
   bool skip_filters = false;
+  // Persist the exact-consumption channel even when a reopened CF switches
+  // its mutable representation or disables lifecycle maintenance.
+  bool delta_consume_only = false;
   const uint64_t cur_file_num;
 };
 
@@ -168,6 +171,11 @@ class TableBuilder {
   // Data emitted before the direct consume channel cannot be re-observed
   // against its future pages. Disable speculative compaction coverage hints.
   virtual void DisableDeltaConsumeCoverageHints() {}
+  // DATA and consume inputs can be independently ordered. This form keeps
+  // empty Values out of a mixed typed stream when consumes are appended later.
+  virtual void AddDeltaDataChannel(const Slice& key, const Slice& value) {
+    AddOrdinary(key, value);
+  }
   virtual Status AddConsumeSpan(const Slice& cu, const Slice& event,
                                 SequenceNumber sequence, uint32_t first,
                                 uint32_t last) {
@@ -208,8 +216,8 @@ class TableBuilder {
   // materializing one deletion entry per offset during compaction.
   virtual bool SupportsDirectConsume() const { return false; }
 
-  // Preserve a logical point Delete in the ordinary data stream when a
-  // builder otherwise routes Delta consumption records to its side stream.
+  // Preserve native record semantics. Typed builders may still compact empty
+  // Value facts; AddDeltaDataChannel controls independently ordered streams.
   virtual void AddOrdinary(const Slice& key, const Slice& value) {
     Add(key, value);
   }

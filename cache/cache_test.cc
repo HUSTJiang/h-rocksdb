@@ -237,6 +237,25 @@ std::string CacheTest::type_;
 
 class LRUCacheTest : public CacheTest {};
 
+TEST_P(CacheTest, OccupancyCountsEntriesRatherThanPinnedBytes) {
+  auto cache = NewCache(64U << 10, 0, false, kDontChargeCacheMetadata);
+  ASSERT_EQ(0U, cache->GetOccupancyCount());
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(cache->Insert(EncodeKey(i), EncodeValue(i), &kDumbHelper, 128));
+  }
+  ASSERT_EQ(3U, cache->GetOccupancyCount());
+  ASSERT_EQ(0U, cache->GetPinnedUsage());
+  auto* handle = cache->Lookup(EncodeKey(1));
+  ASSERT_NE(nullptr, handle);
+  ASSERT_EQ(3U, cache->GetOccupancyCount());
+  ASSERT_GE(cache->GetPinnedUsage(), 128U);
+  cache->Release(handle);
+  ASSERT_EQ(3U, cache->GetOccupancyCount());
+  ASSERT_EQ(0U, cache->GetPinnedUsage());
+  cache->EraseUnRefEntries();
+  ASSERT_EQ(0U, cache->GetOccupancyCount());
+}
+
 TEST_P(CacheTest, UsageTest) {
   auto type = GetParam();
 

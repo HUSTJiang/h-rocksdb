@@ -58,18 +58,24 @@ bool DeltaCuConsume::Key::operator<(const Key& other) const {
   int order = memcmp(cu.data(), other.cu.data(), cu.size());
   if (order) return order < 0;
   if (affine != other.affine) return affine < other.affine;
+  if (empty_value != other.empty_value) return empty_value < other.empty_value;
   return memcmp(event.data(), other.event.data(), event.size()) < 0;
 }
 bool DeltaCuConsume::Add(const Slice& internal) {
   if (immutable_ || has_affine_) return false;
-  assert(internal.size() == 36 && ExtractValueType(internal) == kTypeDeletion);
+  assert(internal.size() == 36);
+  const auto type = ExtractValueType(internal);
+  if (type != kTypeDeletion && type != kTypeValue) return false;
   Key key;
   memcpy(key.cu.data(), internal.data(), 16);
   memcpy(key.event.data(), internal.data() + 20, 8);
+  key.empty_value = type == kTypeValue;
+  has_empty_values_ |= key.empty_value;
   const SequenceNumber sequence = GetInternalKeySeqno(internal);
   if (last_ == groups_.end() ||
       memcmp(last_->first.cu.data(), key.cu.data(), 16) ||
-      memcmp(last_->first.event.data(), key.event.data(), 8)) {
+      memcmp(last_->first.event.data(), key.event.data(), 8) ||
+      last_->first.empty_value != key.empty_value) {
     auto inserted = groups_.try_emplace(key);
     last_ = inserted.first;
     if (inserted.second) encoded_bound_ += 29;  // identity + run count
@@ -207,9 +213,10 @@ void DeltaCuConsume::EncodeTo(std::string* out, uint64_t* affine_entries,
   };
   std::vector<EncodedGroup> normalized;
   normalized.reserve(immutable_ ? read_groups_.size() : groups_.size());
-  bool has_affine = false, reordered = false;
+  bool has_affine = false, reordered = false, has_empty = false;
   auto normalize = [&](const auto& groups) {
     for (auto it = groups.begin(); it != groups.end();) {
+      has_empty |= it->first.empty_value;
       const auto& ranges = it->second.ranges;
       auto end = std::next(it);
       const bool singleton = !it->first.affine && ranges.size() == 1 &&
@@ -217,6 +224,7 @@ void DeltaCuConsume::EncodeTo(std::string* out, uint64_t* affine_entries,
       if (singleton) {
         auto previous = it;
         while (end != groups.end() && !end->first.affine &&
+               end->first.empty_value == it->first.empty_value &&
                end->first.cu == it->first.cu &&
                end->second.ranges.size() == 1) {
           const auto& a = previous->second.ranges[0];
@@ -254,7 +262,7 @@ void DeltaCuConsume::EncodeTo(std::string* out, uint64_t* affine_entries,
     if (i == 0 || normalized[i - 1].key < normalized[i].key) ++group_count;
   uint64_t entries = 0, runs = 0;
   out->clear();
-  out->push_back(has_affine ? 4 : 3);
+  out->push_back(has_empty ? 5 : has_affine ? 4 : 3);
   PutVarint64(out, count_);
   PutVarint32(out, group_count);
   std::vector<Range> scratch;
@@ -295,7 +303,7 @@ void DeltaCuConsume::EncodeTo(std::string* out, uint64_t* affine_entries,
     if (!item.key.affine &&
         DenseBitmap((*ranges), &bitmap_first, &bitmap_last,
                     &bitmap_sequence)) {
-      out->push_back(1);
+      out->push_back(item.key.empty_value ? 5 : 1);
       PutVarint32(out, bitmap_first);
       PutVarint32(out, bitmap_last - bitmap_first + 1);
       PutVarint64(out, bitmap_sequence);
@@ -314,7 +322,8 @@ void DeltaCuConsume::EncodeTo(std::string* out, uint64_t* affine_entries,
       }
       continue;
     }
-    out->push_back(item.key.affine ? 2 : 0);
+    out->push_back((item.key.affine ? 2 : 0) |
+                   (item.key.empty_value ? 4 : 0));
     PutVarint32(out, static_cast<uint32_t>((*ranges).size()));
     uint32_t previous_first = 0;
     for (const auto& range : (*ranges)) {
@@ -333,7 +342,7 @@ Status DeltaCuConsume::DecodeFrom(const Slice& encoded) {
   uint64_t expected, count = 0, encoded_bound = 16;
   uint32_t groups;
   auto bad = [] { return Status::Corruption("Delta CU consume encoding"); };
-  if (input.empty() || (input[0] != 2 && input[0] != 3 && input[0] != 4))
+  if (input.empty() || (input[0] != 2 && input[0] != 3 && input[0] != 4 && input[0] != 5))
     return bad();
   const uint8_t format = static_cast<uint8_t>(input[0]);
   input.remove_prefix(1);
@@ -355,8 +364,11 @@ Status DeltaCuConsume::DecodeFrom(const Slice& encoded) {
       mode = static_cast<uint8_t>(input[0]);
       input.remove_prefix(1);
     }
+    key.empty_value = (mode & 4) != 0;
+    if (key.empty_value && format != 5) return bad();
+    mode &= ~uint8_t{4};
     key.affine = mode == 2;
-    if (key.affine && format != 4) return bad();
+    if (key.affine && format < 4) return bad();
     decoded.emplace_back(key, RangeSet{});
     auto& group = decoded.back().second;
     auto& ranges = group.ranges;
@@ -452,6 +464,7 @@ Status DeltaCuConsume::DecodeFrom(const Slice& encoded) {
     for (auto c = begin;
          c != decoded.end() && c->first.cu == a.first.cu && !c->first.affine;
          ++c) {
+      if (c->first.empty_value != a.first.empty_value) continue;
       const uint64_t offset = Event(c->first.event.data()) -
                               Event(a.first.event.data());
       if (offset > UINT32_MAX) continue;
@@ -465,7 +478,11 @@ Status DeltaCuConsume::DecodeFrom(const Slice& encoded) {
     }
   }
   has_affine_ = false;
-  for (const auto& item : decoded) has_affine_ |= item.first.affine;
+  has_empty_values_ = false;
+  for (const auto& item : decoded) {
+    has_affine_ |= item.first.affine;
+    has_empty_values_ |= item.first.empty_value;
+  }
   read_groups_.swap(decoded);
   groups_.clear();
   last_ = groups_.end();
@@ -491,6 +508,7 @@ size_t DeltaCuConsume::ApproximateMemoryUsage() const {
 }
 
 bool DeltaCuConsume::HasExactCoverage() const {
+  if (has_empty_values_) return false;
   const RangeSet* group;
   if (immutable_) {
     if (read_groups_.size() != 1 || read_groups_.front().first.affine)
@@ -529,8 +547,9 @@ class DeltaCuConsumePointIterator final : public InternalIterator {
     Seek(lookup);
   }
   DeltaCuConsumePointIterator(std::vector<Range>&& ranges,
-                              const Slice& lookup, SequenceNumber global)
-      : owned_(std::move(ranges)), ranges_(&owned_),
+                              const Slice& lookup, SequenceNumber global,
+                              bool packed = false)
+      : owned_(std::move(ranges)), ranges_(&owned_), packed_(packed),
         offset_(Offset(lookup.data() + 16)), global_(global) {
     memcpy(key_.data(), lookup.data(), 28);
     Seek(lookup);
@@ -538,6 +557,7 @@ class DeltaCuConsumePointIterator final : public InternalIterator {
   DeltaCuConsumePointIterator(DeltaCuConsumePointIterator&& other)
       : owned_(std::move(other.owned_)),
         ranges_(owned_.empty() ? other.ranges_ : &owned_),
+        packed_(other.packed_),
         offset_(other.offset_),
         global_(other.global_),
         key_(other.key_),
@@ -604,6 +624,10 @@ class DeltaCuConsumePointIterator final : public InternalIterator {
 
  private:
   uint64_t Packed(const Range& run) const {
+    if (packed_) return global_ == kDisableGlobalSequenceNumber
+                            ? run.sequence
+                            : PackSequenceAndType(global_,
+                                static_cast<ValueType>(run.sequence & 255));
     return PackSequenceAndType(
         global_ == kDisableGlobalSequenceNumber ? run.sequence : global_,
         kTypeDeletion);
@@ -621,6 +645,7 @@ class DeltaCuConsumePointIterator final : public InternalIterator {
   }
   std::vector<Range> owned_;
   const std::vector<Range>* const ranges_;
+  const bool packed_ = false;
   const uint32_t offset_;
   const SequenceNumber global_;
   std::array<char, 36> key_;
@@ -636,6 +661,41 @@ InternalIterator* DeltaCuConsume::NewPointIterator(
   affine.affine = true;
   const uint32_t offset = Offset(lookup.data() + 16);
   EncodeEvent(affine.event.data(), Event(key.event.data()) - offset);
+  if (has_empty_values_) {
+    // Mixed fact pages keep original types, even when a Put has no bytes.
+    // Probe only this event and its affine identity; unrelated CU history is
+    // never materialized for a point Get.
+    std::vector<Range> ranges;
+    auto collect = [&](const Key& identity) {
+      const auto* group = FindRanges(identity);
+      if (!group) return;
+      const auto first = std::lower_bound(group->prefix_max_last.begin(),
+                                          group->prefix_max_last.end(), offset);
+      const auto end = std::upper_bound(
+          group->ranges.begin(), group->ranges.end(), offset,
+          [](uint32_t off, const Range& r) { return off < r.first; });
+      for (auto it = group->ranges.begin() +
+                     (first - group->prefix_max_last.begin()); it != end; ++it) {
+        if (offset <= it->last)
+          ranges.push_back({offset, offset,
+                            PackSequenceAndType(it->sequence,
+                                identity.empty_value ? kTypeValue
+                                                     : kTypeDeletion)});
+      }
+    };
+    for (bool empty : {false, true}) {
+      key.empty_value = affine.empty_value = empty;
+      collect(key);
+      if (has_affine_) collect(affine);
+    }
+    std::sort(ranges.begin(), ranges.end(),
+              [](const Range& a, const Range& b) {
+                return a.sequence > b.sequence;
+              });
+    DeltaCuConsumePointIterator probe(std::move(ranges), lookup, global, true);
+    if (!probe.Valid()) return nullptr;
+    return new DeltaCuConsumePointIterator(std::move(probe));
+  }
   if (has_affine_ && FindRanges(affine)) {
     std::vector<MemTableRep::ConsumeSpan> history;
     GetConsumeHistory(ExtractUserKey(lookup), kMaxSequenceNumber, global,
@@ -668,6 +728,7 @@ bool DeltaCuConsume::GetConsumeHistory(
   const uint32_t offset = Offset(user_key.data() + 16);
   const size_t begin = spans->size();
   auto collect = [&](const Key& identity) {
+    if (identity.empty_value) return;
     const auto* found = FindRanges(identity);
     if (!found) return;
     const auto& group = *found;
@@ -722,6 +783,7 @@ bool DeltaCuConsume::GetLatestConsumeSequence(
   bool matched = false;
   SequenceNumber latest = 0;
   auto probe = [&](const Key& identity) {
+    if (identity.empty_value) return;
     const auto* found = FindRanges(identity);
     if (!found) return;
     const auto& group = *found;
@@ -772,7 +834,7 @@ class DeltaCuConsumeIterator final : public InternalIterator {
     return Slice();
   }
   bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const override {
-    if (!Valid() || span == nullptr) return false;
+    if (!Valid() || span == nullptr || heap_[0].key->empty_value) return false;
     const auto& cursor = heap_[0];
     const auto& range = (*cursor.ranges)[cursor.run];
     span->cu = cursor.key->cu;
@@ -856,7 +918,10 @@ class DeltaCuConsumeIterator final : public InternalIterator {
       return reverse_ ? a_event > b_event : a_event < b_event;
     const auto a_sequence = (*a.ranges)[a.run].sequence;
     const auto b_sequence = (*b.ranges)[b.run].sequence;
-    return reverse_ ? a_sequence < b_sequence : a_sequence > b_sequence;
+    if (a_sequence != b_sequence)
+      return reverse_ ? a_sequence < b_sequence : a_sequence > b_sequence;
+    return reverse_ ? a.key->empty_value < b.key->empty_value
+                    : a.key->empty_value > b.key->empty_value;
   }
   void SiftDown(size_t root) {
     for (size_t child = root * 2 + 1; child < heap_.size();
@@ -896,7 +961,8 @@ class DeltaCuConsumeIterator final : public InternalIterator {
     const auto seq = global_ == kDisableGlobalSequenceNumber
                          ? (*cursor.ranges)[cursor.run].sequence
                          : global_;
-    EncodeFixed64(key + 28, PackSequenceAndType(seq, kTypeDeletion));
+    EncodeFixed64(key + 28, PackSequenceAndType(
+        seq, cursor.key->empty_value ? kTypeValue : kTypeDeletion));
   }
   void Render() {
     if (!Valid()) return;
@@ -909,9 +975,12 @@ class DeltaCuConsumeIterator final : public InternalIterator {
     const SequenceNumber sequence = global_ == kDisableGlobalSequenceNumber
                                         ? (*top.ranges)[top.run].sequence
                                         : global_;
-    if (sequence != rendered_sequence_) {
+    if (sequence != rendered_sequence_ ||
+        rendered_type_ != top.key->empty_value) {
+      rendered_type_ = top.key->empty_value;
       EncodeFixed64(key_.data() + 28,
-                    PackSequenceAndType(sequence, kTypeDeletion));
+                    PackSequenceAndType(
+                        sequence, top.key->empty_value ? kTypeValue : kTypeDeletion));
       rendered_sequence_ = sequence;
     }
     EncodeOffset(key_.data() + 16, top.offset);
@@ -1045,6 +1114,7 @@ class DeltaCuConsumeIterator final : public InternalIterator {
   std::array<char, 36> key_{};
   const Key* rendered_ = nullptr;
   SequenceNumber rendered_sequence_ = kMaxSequenceNumber + 1;
+  bool rendered_type_ = false;
 };
 InternalIterator* DeltaCuConsume::NewIterator(const InternalKeyComparator& cmp,
                                               const ReadOptions& options,
@@ -1060,7 +1130,7 @@ InternalIterator* DeltaCuConsume::NewIterator(const InternalKeyComparator& cmp,
 }
 void DeltaCuConsume::LastInternalKey(char* out) const {
   assert(count_ != 0);
-  if (immutable_ || has_affine_) {
+  if (immutable_ || has_affine_ || has_empty_values_) {
     InternalKeyComparator cmp(BytewiseComparator());
     std::unique_ptr<InternalIterator> it(
         NewIterator(cmp, ReadOptions(), nullptr, kDisableGlobalSequenceNumber));
@@ -1077,7 +1147,7 @@ void DeltaCuConsume::LastInternalKey(char* out) const {
 }
 void DeltaCuConsume::FirstInternalKey(char* out) const {
   assert(count_ != 0);
-  if (immutable_ || has_affine_) {
+  if (immutable_ || has_affine_ || has_empty_values_) {
     InternalKeyComparator cmp(BytewiseComparator());
     std::unique_ptr<InternalIterator> it(
         NewIterator(cmp, ReadOptions(), nullptr, kDisableGlobalSequenceNumber));
@@ -1103,6 +1173,7 @@ bool DeltaCuConsumePagesBuilder::Add(const Slice& key) {
     memcpy(first_.data(), key.data(), first_.size());
   }
   if (!current_->Add(key)) return false;
+  empty_value_entries_ += ExtractValueType(key) == kTypeValue;
   ++count_;
   return true;
 }
@@ -1302,8 +1373,10 @@ Status DeltaCuDirectoryNode::DecodeFrom(const Slice& encoded,
         !entry->handle.DecodeFrom(&input).ok() ||
         !GetVarint64(&input, &entry->entries) ||
         (next.consumption && (!entry->entries ||
-         ExtractValueType(first) != kTypeDeletion ||
-         ExtractValueType(last) != kTypeDeletion)) ||
+         (ExtractValueType(first) != kTypeDeletion &&
+          ExtractValueType(first) != kTypeValue) ||
+         (ExtractValueType(last) != kTypeDeletion &&
+          ExtractValueType(last) != kTypeValue))) ||
         (!next.consumption && entry->entries != 0) ||
         entry->entries > UINT64_MAX - next.entries)
       return false;
@@ -1446,7 +1519,7 @@ Status DeltaCuConsumePages::FindBound(
     if (global == kDisableGlobalSequenceNumber)
       return cmp.Compare(Slice(fence.data(), 36), key);
     auto changed = fence;
-    EncodeFixed64(changed.data() + 28, PackSequenceAndType(global, kTypeDeletion));
+    EncodeFixed64(changed.data() + 28, PackSequenceAndType(global, ExtractValueType(Slice(fence.data(), 36))));
     return cmp.Compare(Slice(changed.data(), 36), key);
   };
   auto bound = [&](const auto& items) {
@@ -1501,7 +1574,7 @@ bool DeltaCuConsumePages::GetSeekBound(const Slice& target, bool reverse,
   InternalKeyComparator cmp(BytewiseComparator());
   auto changed = [&](std::array<char, 36> key) {
     if (global != kDisableGlobalSequenceNumber)
-      EncodeFixed64(key.data() + 28, PackSequenceAndType(global, kTypeDeletion));
+      EncodeFixed64(key.data() + 28, PackSequenceAndType(global, ExtractValueType(Slice(key.data(), 36))));
     return key;
   };
   auto locate = [&](const auto& items) {
@@ -1559,8 +1632,10 @@ Status DeltaCuConsumePages::DecodeFrom(const Slice& encoded,
     memcpy(page.last.data(), input.data() + 36, 36);
     input.remove_prefix(72);
     Slice first(page.first.data(), 36), last(page.last.data(), 36);
-    if (ExtractValueType(first) != kTypeDeletion ||
-        ExtractValueType(last) != kTypeDeletion ||
+    if ((ExtractValueType(first) != kTypeDeletion &&
+         ExtractValueType(first) != kTypeValue) ||
+        (ExtractValueType(last) != kTypeDeletion &&
+         ExtractValueType(last) != kTypeValue) ||
         cmp.Compare(first, last) > 0 ||
         (!decoded.empty() &&
          cmp.Compare(Slice(decoded.back().last.data(), 36), first) >= 0) ||

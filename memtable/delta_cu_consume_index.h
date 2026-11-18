@@ -63,6 +63,11 @@ class DeltaCuConsumeIndex {
   };
   Stats GetStats() const;
   Status Snapshot(std::vector<Span>* spans) const;
+  // Background payload planning: one bounded page window, with no waiting
+  // for a writer. Copy compact facts once; verify/scan payload after unlock.
+  // A busy or unusually complex CU simply leaves captured=false for retry.
+  Status TrySnapshotWindow(uint32_t first, uint32_t last,
+                           std::vector<Span>* spans, bool* captured) const;
   // Copy only runs covering one exact event/offset, in original descending
   // sequence order. Unrelated events and runs within each sequence are skipped.
   Status SnapshotHistory(const Slice& key, SequenceNumber sequence,

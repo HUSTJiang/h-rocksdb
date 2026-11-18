@@ -1181,6 +1181,11 @@ bool InternalStats::HandleDeltaCuIndexStats(std::string* value,
       << ",\"consume_stored_entries\":" << stats.consume_stored_entries
       << ",\"consume_runs\":" << stats.consume_runs
       << ",\"consume_bitmap_groups\":" << stats.consume_bitmap_groups
+      << ",\"metadata_bytes\":" << stats.metadata_bytes
+      << ",\"read_index_bytes\":" << stats.read_index_bytes
+      << ",\"reclaimed_payload_entries\":" << stats.reclaimed_payload_entries
+      << ",\"reclaimed_payload_bytes\":" << stats.reclaimed_payload_bytes
+      << ",\"reusable_payload_bytes\":" << stats.reusable_payload_bytes
       << "}";
   *value = out.str();
   return true;

@@ -35,7 +35,16 @@ bool GaussdbTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
     }
   }
 
-  return gaussdb_->IsInSnapshot(seq, csn_);
+  if (is_secondary_) return gaussdb_->IsInSnapshot(seq, csn_);
+  auto& outcome = terminal_outcomes_[seq % terminal_outcomes_.size()];
+  if (outcome.sequence == seq && outcome.csn != COMMITSEQNO_INVALID) {
+    return CSNIsFrozen(outcome.csn) ||
+           (CSNIsCommitted(outcome.csn) && GetCSN(outcome.csn) < csn_);
+  }
+  CommitSequenceNumber terminal;
+  const bool visible = gaussdb_->IsInSnapshot(seq, csn_, &terminal);
+  if (terminal != COMMITSEQNO_INVALID) outcome = {seq, terminal};
+  return visible;
 }
 
 void GaussdbTxnReadCallback::Refresh(SequenceNumber seq) {

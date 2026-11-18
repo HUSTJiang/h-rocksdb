@@ -6,6 +6,7 @@
 // Copyright (c) 2011 The LevelDB Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
+#include "db/delta_read_lease.h"
 #include "db/db_impl/db_impl.h"
 
 #include <stdint.h>
@@ -1746,6 +1747,7 @@ InternalIterator* DBImpl::NewInternalIterator(const ReadOptions& read_options,
     cfd = cfh->cfd();
   }
 
+  DeltaReadLease delta_read(DeltaPayloadReadGate(cfd));
   SuperVersion* super_version;
   const bool accelerated_cf =
       (cfd->GetName() == "index" &&
@@ -1903,12 +1905,14 @@ SuperVersion* DBImpl::CaptureCFReadView(ColumnFamilyHandle* cf, Arena* arena,
                                        const ReadOptions& options,
                                        Cleanable* cleanup) {
   auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cf)->cfd();
+  DeltaReadLease delta_read(DeltaPayloadReadGate(cfd));
   auto* view = cfd->GetReferencedSuperVersion(this);
   const bool background_purge = options.background_purge_on_iterator_cleanup ||
                                 immutable_db_options_.avoid_unnecessary_blocking_io;
   auto* handle = new (arena->AllocateAligned(sizeof(SuperVersionHandle)))
       SuperVersionHandle(this, &mutex_, view, background_purge);
   cleanup->RegisterCleanup(CleanupSuperVersionHandle, handle, handle);
+  delta_read.TransferTo(cleanup);
   return view;
 }
 
@@ -1947,6 +1951,7 @@ InternalIterator* DBImpl::NewInternalIterator(
     SuperVersion* super_version, Arena* arena, SequenceNumber sequence,
     bool allow_unprepared_value, ArenaWrappedDBIter* db_iter,
     bool arena_owned_cleanup) {
+  DeltaReadLease delta_read(DeltaPayloadReadGate(cfd));
   InternalIterator* internal_iter;
   assert(arena != nullptr);
   const bool accelerated_cf =
@@ -2043,7 +2048,8 @@ InternalIterator* DBImpl::NewInternalIterator(
     internal_iter->RegisterCleanup(CleanupSuperVersionHandle, cleanup,
                                    cleanup_in_arena ? cleanup : nullptr);
 
-    return internal_iter;
+    delta_read.TransferTo(internal_iter);
+  return internal_iter;
   } else {
     CleanupSuperVersion(super_version);
   }
@@ -2129,6 +2135,7 @@ bool DBImpl::ShouldReferenceSuperVersion(const MergeContext& merge_context) {
 
 Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
                        GetImplOptions& get_impl_options) {
+  DeltaReadLease delta_read(DeltaPayloadReadGate(get_impl_options.column_family));
   assert(get_impl_options.value != nullptr ||
          get_impl_options.merge_operands != nullptr ||
          get_impl_options.columns != nullptr);
@@ -2378,7 +2385,9 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
                 this, &mutex_, sv,
                 immutable_db_options_.avoid_unnecessary_blocking_io);
 
+            DeltaReadLease operands(DeltaPayloadReadGate(cfd));
             shared_cleanable.Allocate();
+            operands.TransferTo(shared_cleanable.operator->());
             shared_cleanable->RegisterCleanup(CleanupGetMergeOperandsState,
                                               state /* arg1 */,
                                               nullptr /* arg2 */);
@@ -2431,6 +2440,10 @@ std::vector<Status> DBImpl::MultiGet(
     const std::vector<ColumnFamilyHandle*>& column_family,
     const std::vector<Slice>& keys, std::vector<std::string>* values,
     std::vector<std::string>* timestamps) {
+  const std::atomic<bool>* delta_gate = nullptr;
+  for (auto* cf : column_family)
+    if ((delta_gate = DeltaPayloadReadGate(cf))) break;
+  DeltaReadLease delta_read(delta_gate);
   PERF_CPU_TIMER_GUARD(get_cpu_nanos, immutable_db_options_.clock);
   StopWatch sw(immutable_db_options_.clock, stats_, DB_MULTIGET);
   PERF_TIMER_GUARD(get_snapshot_time);
@@ -2773,6 +2786,10 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
                             PinnableWideColumns* columns,
                             std::string* timestamps, Status* statuses,
                             const bool sorted_input) {
+  const std::atomic<bool>* delta_gate = nullptr;
+  for (size_t n = 0; n < num_keys && !delta_gate; ++n)
+    delta_gate = DeltaPayloadReadGate(column_families[n]);
+  DeltaReadLease delta_read(delta_gate);
   if (num_keys == 0) {
     return;
   }
@@ -2974,6 +2991,7 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
                             PinnableSlice* values, PinnableWideColumns* columns,
                             std::string* timestamps, Status* statuses,
                             bool sorted_input) {
+  DeltaReadLease delta_read(DeltaPayloadReadGate(column_family));
   if (tracer_) {
     // TODO: This mutex should be removed later, to improve performance when
     // tracing is enabled.
@@ -3607,6 +3625,7 @@ bool DBImpl::KeyMayExist(const ReadOptions& read_options,
 
 Iterator* DBImpl::NewIterator(const ReadOptions& read_options,
                               ColumnFamilyHandle* column_family) {
+  DeltaReadLease delta_read(DeltaPayloadReadGate(column_family));
   if (read_options.managed) {
     return NewErrorIterator(
         Status::NotSupported("Managed iterator is not supported anymore."));
@@ -3655,6 +3674,7 @@ Iterator* DBImpl::NewIterator(const ReadOptions& read_options,
                                  : kMaxSequenceNumber,
                              read_callback);
   }
+  delta_read.TransferTo(result);
   return result;
 }
 
@@ -3664,6 +3684,7 @@ ArenaWrappedDBIter* DBImpl::NewIteratorImpl(const ReadOptions& read_options,
                                             ReadCallback* read_callback,
                                             bool expose_blob_index,
                                             bool allow_refresh) {
+  DeltaReadLease delta_read(DeltaPayloadReadGate(cfd));
   SuperVersion* sv = cfd->GetReferencedSuperVersion(this);
 
   TEST_SYNC_POINT("DBImpl::NewIterator:1");
@@ -3738,6 +3759,7 @@ ArenaWrappedDBIter* DBImpl::NewIteratorImpl(const ReadOptions& read_options,
       /* allow_unprepared_value */ true, db_iter);
   db_iter->SetIterUnderDBIter(internal_iter);
 
+  delta_read.TransferTo(db_iter);
   return db_iter;
 }
 
@@ -3745,6 +3767,10 @@ Status DBImpl::NewIterators(
     const ReadOptions& read_options,
     const std::vector<ColumnFamilyHandle*>& column_families,
     std::vector<Iterator*>* iterators) {
+  const std::atomic<bool>* delta_gate = nullptr;
+  for (auto* cf : column_families)
+    if ((delta_gate = DeltaPayloadReadGate(cf))) break;
+  DeltaReadLease delta_read(delta_gate);
   if (read_options.managed) {
     return Status::NotSupported("Managed iterator is not supported anymore.");
   }
@@ -3803,6 +3829,12 @@ Status DBImpl::NewIterators(
     }
   }
 
+  // One shared read lease protects the captured multi-CF sequence through
+  // construction; each returned iterator retains its own lease.
+  for (size_t n = 0; n < iterators->size(); ++n) {
+    DeltaReadLease returned(DeltaPayloadReadGate(column_families[n]));
+    returned.TransferTo((*iterators)[n]);
+  }
   return Status::OK();
 }
 
@@ -5388,6 +5420,7 @@ Status DBImpl::GetLatestSequenceForKey(
     SuperVersion* sv, const Slice& key, bool cache_only,
     SequenceNumber lower_bound_seq, SequenceNumber* seq, std::string* timestamp,
     bool* found_record_for_key, bool* is_blob_index) {
+  DeltaReadLease delta_read(DeltaPayloadReadGate(sv->cfd));
   Status s;
   MergeContext merge_context;
   SequenceNumber max_covering_tombstone_seq = 0;

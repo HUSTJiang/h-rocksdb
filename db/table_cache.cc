@@ -22,6 +22,7 @@
 #include "rocksdb/utilities/tiered_sst_file_system.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/get_context.h"
+#include "table/delta_extent_iterator.h"
 #include "table/internal_iterator.h"
 #include "table/iterator_wrapper.h"
 #include "table/multiget_context.h"
@@ -325,6 +326,16 @@ InternalIterator* TableCache::NewIterator(
     assert(result == nullptr);
     result = NewErrorInternalIterator<Slice>(s, arena);
   }
+  if (s.ok() && file_meta.delta_retired_extents) {
+    if (arena) {
+      auto* memory = arena->AllocateAligned(sizeof(DeltaExtentIterator));
+      result = new (memory) DeltaExtentIterator(
+          result, true, file_meta.delta_retired_extents);
+    } else {
+      result = new DeltaExtentIterator(result, false,
+                                       file_meta.delta_retired_extents);
+    }
+  }
   return result;
 }
 
@@ -471,6 +482,10 @@ Status TableCache::Get(
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
     HistogramImpl* file_read_hist, bool skip_filters, int level,
     size_t max_file_size_for_l0_meta_pin) {
+  // Apply Version-local visibility before consulting the shared row cache.
+  if (file_meta.delta_retired_extents &&
+      file_meta.delta_retired_extents->Find(ExtractUserKey(k)))
+    return Status::OK();
   auto& fd = file_meta.fd;
   std::string* row_cache_entry = nullptr;
   bool done = false;
@@ -579,6 +594,15 @@ Status TableCache::MultiGetFilter(
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
     HistogramImpl* file_read_hist, int level,
     MultiGetContext::Range* mget_range, TypedHandle** table_handle) {
+  if (file_meta.delta_retired_extents) {
+    for (auto iter = mget_range->begin(); iter != mget_range->end(); ++iter)
+      if (file_meta.delta_retired_extents->Find(iter->ukey_with_ts))
+        mget_range->SkipKey(iter);
+    if (mget_range->empty()) {
+      *table_handle = nullptr;
+      return Status::OK();
+    }
+  }
   auto& fd = file_meta.fd;
   IterKey row_cache_key;
   std::string row_cache_entry_buffer;

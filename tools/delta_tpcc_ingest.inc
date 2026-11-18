@@ -126,6 +126,9 @@
            "tuple_codec=logical sql_server=0 base_wal_recovery_verified=0\n",
            clients, batches, warehouses);
     fflush(stdout);
+    // Each client owns its disjoint slice; record complete transaction latency
+    // without a shared histogram or sampled-operation bias.
+    std::vector<uint64_t> transaction_latency_ns(transactions);
     std::vector<std::thread> threads;
     for (unsigned client = 1; client <= clients; ++client) {
       threads.emplace_back([&, client] {
@@ -140,6 +143,7 @@
                       batch.district() && batch.district() <= 10 &&
                       batch.stock_first() && batch.stock_first() + 299 <= tp::kStockItems,
                   "TPC-C SQL batch domain");
+          const auto transaction_begin = std::chrono::steady_clock::now();
           auto tx = Begin();
           auto& record = records[uint64_t(client - 1) * batches + batch_no];
           record.xid = std::stoull(tx->GetName());
@@ -203,6 +207,9 @@
           record.allocation[2] = reserve(3, tp::kOrderRows);
           insert_rows(3, tp::kOrderRows, record.allocation[2]);
           Commit(tx.get()); tx.reset();
+          transaction_latency_ns[uint64_t(client - 1) * batches + batch_no] =
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - transaction_begin).count();
           { std::lock_guard<std::mutex> lock(state_mutex);
             for (auto& a : record.allocation) --a.cu->active; }
           state_changed.notify_all();
@@ -323,9 +330,28 @@
                 stock_gets == transactions * 300 && stock_scans == stock_gets,
             "exact upper workload API operation totals");
     Check(db_->Checkpoint(&redo, handles_, false));
-    // Finish already scheduled engine work before close; do not force a
-    // bottommost compaction or pretend the residual LSM debt is zero.
-    Check(db_->PauseBackgroundWork());
+    // Pause waits for running jobs, but may leave queued jobs unstarted. Drain
+    // those too before comparing append volume; never force a compaction.
+    const auto background_deadline = std::chrono::steady_clock::now() +
+                                     std::chrono::seconds(120);
+    for (;;) {
+      Check(db_->PauseBackgroundWork());
+      bool pending = false;
+      for (unsigned cf = 0; cf < handles_.size(); ++cf) {
+        for (const auto* name : {&DB::Properties::kCompactionPending,
+                                 &DB::Properties::kMemTableFlushPending}) {
+          uint64_t value = 0;
+          Require(db_->GetIntProperty(handles_[cf], *name, &value),
+                  "TPC-C background drain property");
+          pending |= value != 0;
+        }
+      }
+      if (!pending) break;
+      Check(db_->ContinueBackgroundWork());
+      Require(std::chrono::steady_clock::now() < background_deadline,
+              "TPC-C background work failed to drain");
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
     uint64_t delta_compaction_debt = 0, index_compaction_debt = 0;
     uint64_t delta_compaction_pending = 0, index_compaction_pending = 0;
     uint64_t delta_live_sst_bytes = 0, all_live_sst_bytes = 0;
@@ -445,5 +471,10 @@
            (unsigned long long)(after.compact - before.compact),
            (unsigned long long)job_stats_->affine_entries.load(),
            (unsigned long long)job_stats_->affine_runs.load());
+    std::sort(transaction_latency_ns.begin(), transaction_latency_ns.end());
+    printf("delta_tpcc_latency transactions=%llu p50_us=%.3f p99_us=%.3f\n",
+           (unsigned long long)transactions,
+           transaction_latency_ns[transactions / 2] / 1000.0,
+           transaction_latency_ns[(transactions * 99 - 1) / 100] / 1000.0);
     fflush(stdout);
   }

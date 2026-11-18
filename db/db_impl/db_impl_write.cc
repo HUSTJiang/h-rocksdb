@@ -640,6 +640,7 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
       }
       // Note: if we are to resume after non-OK statuses we need to revisit how
       // we reacts to non-OK statuses here.
+      TEST_SYNC_POINT("DBImpl::WriteImpl:BeforePublishSequence");
       versions_->SetLastSequence(last_sequence);
     }
     MemTableInsertStatusCheck(w.status);

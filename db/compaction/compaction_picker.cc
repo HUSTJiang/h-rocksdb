@@ -1206,8 +1206,35 @@ bool CompactionPicker::GetOverlappingL0Files(
   // c->inputs_[0] earlier and replace it with an overlapping set
   // which will include the picked file.
   start_level_inputs->files.clear();
+  if (ioptions_.enable_delta_local_lifecycle &&
+      vstorage->HasDeltaConsumeFiles()) {
+    // A consumption overlay does not connect otherwise independent DATA
+    // ranges. Expand only the DATA component; leaving the overlay in L0
+    // preserves its visibility without rewriting its unrelated live payload.
+    const Comparator* cmp = icmp_->user_comparator();
+    size_t previous = 0;
+    do {
+      previous = start_level_inputs->files.size();
+      start_level_inputs->files.clear();
+      for (auto* file : vstorage->LevelFiles(0)) {
+        if (file->delta_role == DeltaFileRole::kConsume) continue;
+        if (cmp->CompareWithoutTimestamp(file->largest.user_key(),
+                                         smallest.user_key()) >= 0 &&
+            cmp->CompareWithoutTimestamp(file->smallest.user_key(),
+                                         largest.user_key()) <= 0) {
+          start_level_inputs->files.push_back(file);
+        }
+      }
+      // A consume-only input range has no DATA component to expand. Let the
+      // picker try another candidate instead of computing a range on empty
+      // inputs; consume files are handled by the dedicated L0 compaction.
+      if (start_level_inputs->files.empty()) return false;
+      GetRange(*start_level_inputs, &smallest, &largest);
+    } while (start_level_inputs->files.size() != previous);
+  } else {
   vstorage->GetOverlappingInputs(0, &smallest, &largest,
                                  &(start_level_inputs->files));
+  }
 
   // If we include more L0 files in the same compaction run it can
   // cause the 'smallest' and 'largest' key to get extended to a

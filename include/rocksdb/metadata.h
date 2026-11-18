@@ -159,6 +159,10 @@ struct SstFileMetaData : public FileStorageInfo {
   // can use this field to decide which payloads still need to be published.
   SstFilePlacement sst_file_placement = SstFilePlacement::kDefault;
 
+  // Version-local retired CU/Page extent map. Export/import must carry this
+  // opaque, versioned payload together with the immutable physical SST.
+  std::string delta_retired_extents;
+
   // These bounds define the effective key range for range tombstones
   // in this file.
   // Currently only used by CreateColumnFamilyWithImport().

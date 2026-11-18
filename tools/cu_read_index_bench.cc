@@ -4,7 +4,9 @@
 #include <sched.h>
 #endif
 #include <atomic>
+#include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -20,6 +22,12 @@
 using namespace ROCKSDB_NAMESPACE;
 namespace {
 using Clock = std::chrono::steady_clock;
+uint64_t CpuNanos() {
+  timespec t{};
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0)
+    throw std::runtime_error("clock_gettime failed");
+  return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+}
 uint64_t Mix(uint64_t n) {
   n = (n ^ (n >> 30)) * 0xbf58476d1ce4e5b9ULL;
   n = (n ^ (n >> 27)) * 0x94d049bb133111ebULL;
@@ -132,6 +140,8 @@ int main(int argc, char** argv) {
       std::atomic<bool> start{false};
       std::vector<std::thread> workers;
       std::vector<uint64_t> checksum(threads);
+      std::vector<uint64_t> cpu_ns(threads);
+      std::vector<std::vector<double>> latency(threads);
       uint64_t operations =
           (mode == 0 || mode == 3)
               ? reads
@@ -153,7 +163,13 @@ int main(int argc, char** argv) {
           ++ready;
           while (!start.load(std::memory_order_acquire))
             std::this_thread::yield();
+          const auto cpu_start = CpuNanos();
+          unsigned sample_counter = 0;
           for (uint64_t n = t; n < operations; n += threads) {
+            // Sample every scan and every 64th point operation per worker.
+            // Both A/B libraries use the same compiled harness object.
+            const bool sample = mode != 0 || (sample_counter++ & 63) == 0;
+            const auto at = sample ? Clock::now() : Clock::time_point{};
             if (fresh && mode != 3) it.reset(rep->GetIterator());
             uint64_t h = Mix(n + 43), cu = 1 + h % cus;
             uint32_t offset = uint32_t((h / cus) % (per_cu - range));
@@ -166,6 +182,9 @@ int main(int argc, char** argv) {
               Require(status.ok());
               Require(matches > 0);
               checksum[t] += matches;
+              if (sample) latency[t].push_back(
+                  std::chrono::duration<double, std::micro>(Clock::now() - at)
+                      .count());
               continue;
             }
             InternalKey target(user, mode == 2 ? 0 : kMaxSequenceNumber,
@@ -186,7 +205,11 @@ int main(int argc, char** argv) {
               else
                 it->Next();
             }
+            if (sample) latency[t].push_back(
+                std::chrono::duration<double, std::micro>(Clock::now() - at)
+                    .count());
           }
+          cpu_ns[t] = CpuNanos() - cpu_start;
         });
       while (ready.load() != threads) std::this_thread::yield();
       begin = Clock::now();
@@ -196,6 +219,13 @@ int main(int argc, char** argv) {
           std::chrono::duration<double>(Clock::now() - begin).count();
       uint64_t sum = 0;
       for (auto v : checksum) sum += v;
+      uint64_t cpu = 0;
+      std::vector<double> samples;
+      for (unsigned t = 0; t < threads; ++t) {
+        cpu += cpu_ns[t];
+        samples.insert(samples.end(), latency[t].begin(), latency[t].end());
+      }
+      std::sort(samples.begin(), samples.end());
       std::cout << "{\"phase\":\""
                 << (mode == 0   ? "point"
                     : mode == 1 ? "forward"
@@ -205,6 +235,9 @@ int main(int argc, char** argv) {
                 << ",\"operations\":" << operations
                 << ",\"seconds\":" << seconds
                 << ",\"ops_per_sec\":" << operations / seconds
+                << ",\"worker_cpu_seconds\":" << double(cpu) / 1e9
+                << ",\"p99_us\":" << samples[samples.size() * 99 / 100]
+                << ",\"latency_samples\":" << samples.size()
                 << ",\"checksum\":" << sum << "}" << std::endl;
     }
     const auto index_stats = rep->GetDeltaCuIndexStats();

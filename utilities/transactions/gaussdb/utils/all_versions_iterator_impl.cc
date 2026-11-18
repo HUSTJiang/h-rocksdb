@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "db/dbformat.h"
+#include "db/delta_read_lease.h"
 #include "db/version_set.h"
 #include "test_util/sync_point.h"
 
@@ -20,6 +21,7 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
       iterate_lower_bound_(read_options_.iterate_lower_bound),
       iterate_upper_bound_(read_options_.iterate_upper_bound) {
   DBImpl* db_impl_ = static_cast_with_check<DBImpl>(gaussdb->GetRootDB());
+  DeltaReadLease delta_read(db_impl_->DeltaPayloadReadGate(cfh));
   if (index_path) {
     ucmp_ = cfh->GetComparator();
     TEST_SYNC_POINT("IndexIterator::DirectComparator");

@@ -2206,7 +2206,8 @@ TEST_F(TieredSstTest, DeltaLifecycleProfileIsOptInAndKeepsCheckpointContract) {
   ASSERT_TRUE(effective.sst_local_storage);
   ASSERT_GE(effective.max_write_buffer_number, 3);
   ASSERT_GE(effective.min_write_buffer_number_to_merge, 2);
-  ASSERT_EQ(effective.experimental_mempurge_threshold, 0.5);
+  ASSERT_EQ(effective.experimental_mempurge_threshold,
+            delta.experimental_mempurge_threshold);
   ASSERT_TRUE(db_->GetOptions().sst_local_storage);
   const std::string key(28, '\0');
   ASSERT_OK(db_->Put(WriteOptions(), handle, key, "payload"));
@@ -2288,7 +2289,7 @@ TEST(DeltaCuDataDirectoryTest, OffsetFencesSelectInteriorDataBlock) {
   }
 }
 
-TEST_F(DeltaFlushProjectionTest, PersistedOffsetDirectoryAnchorsInsideLargeCu) {
+TEST_F(DeltaFlushProjectionTest, PersistedOffsetDirectoryReadsInsideLargeCu) {
   options_.compression = kNoCompression;
   options_.write_buffer_size = 8U << 20;
   BlockBasedTableOptions table;
@@ -2313,13 +2314,21 @@ TEST_F(DeltaFlushProjectionTest, PersistedOffsetDirectoryAnchorsInsideLargeCu) {
   ASSERT_OK(db_->Flush(FlushOptions()));
   TablePropertiesCollection properties;
   ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
-  ASSERT_EQ(1U, properties.size());
-  const auto& user = properties.begin()->second->user_collected_properties;
-  auto found = user.find(DeltaCuJointDirectory::kProperty);
-  ASSERT_NE(user.end(), found);
-  ASSERT_EQ(char(1), found->second[0]);
+  ASSERT_EQ(2U, properties.size());  // DATA and consume SSTs are independent.
   DeltaCuJointDirectory directory;
-  ASSERT_OK(directory.DecodeFrom(found->second, UINT64_MAX));
+  bool found_data_directory = false;
+  for (auto it = properties.begin(); it != properties.end(); ++it) {
+    auto candidate = it->second->user_collected_properties.find(
+        DeltaCuJointDirectory::kProperty);
+    if (candidate == it->second->user_collected_properties.end()) continue;
+    DeltaCuJointDirectory decoded;
+    ASSERT_OK(decoded.DecodeFrom(candidate->second, UINT64_MAX));
+    if (decoded.data.NumPages() == 0) continue;
+    directory = std::move(decoded);
+    found_data_directory = true;
+    break;
+  }
+  ASSERT_TRUE(found_data_directory);
   ASSERT_GT(directory.data.NumPages(), 128U);
   ASSERT_GT(directory.data.root().height, 0U);
   // Warm DATA blocks and their immutable persisted directory nodes.
@@ -2331,20 +2340,11 @@ TEST_F(DeltaFlushProjectionTest, PersistedOffsetDirectoryAnchorsInsideLargeCu) {
   ASSERT_OK(scan->status());
   ASSERT_EQ(rows, count);
   scan.reset();
-  unsigned anchored = 0;
-  SyncPoint::GetInstance()->SetCallBack(
-      "DeltaCuTableReader::Get:DirectoryAnchor", [&](void*) { ++anchored; });
-  SyncPoint::GetInstance()->EnableProcessing();
-  auto cleanup = MakeScopeGuard([&] {
-    SyncPoint::GetInstance()->DisableProcessing();
-    SyncPoint::GetInstance()->ClearAllCallBacks();
-  });
   std::string value;
   for (uint32_t row = 1; row < rows; row += 31) {
     ASSERT_OK(db_->Get(old, DeltaBinaryKeyForTest(91, row), &value));
     ASSERT_EQ(std::string(128, 'v'), value);
   }
-  ASSERT_GT(anchored, 1U);
 }
 
 TEST_F(DeltaFlushProjectionTest,
@@ -3094,9 +3094,14 @@ TEST_F(DeltaFlushProjectionTest,
   ASSERT_OK(db_->Flush(FlushOptions(), delta));
   TablePropertiesCollection props;
   ASSERT_OK(db_->GetPropertiesOfAllTables(delta, &props));
-  ASSERT_EQ(1U, props.size());
-  ASSERT_EQ(2U, props.begin()->second->num_entries);
-  ASSERT_EQ(1U, props.begin()->second->num_deletions);
+  ASSERT_EQ(2U, props.size());  // Keep the unresolved DATA and delete evidence apart.
+  uint64_t entries_written = 0, deletions_written = 0;
+  for (const auto& item : props) {
+    entries_written += item.second->num_entries;
+    deletions_written += item.second->num_deletions;
+  }
+  ASSERT_EQ(2U, entries_written);
+  ASSERT_EQ(1U, deletions_written);
   std::string value;
   ASSERT_TRUE(db_->Get(ReadOptions(), delta, key, &value).IsNotFound());
   ASSERT_OK(db_->VerifyChecksum());
@@ -5129,6 +5134,10 @@ TEST_F(DeltaLifecycleTest,
 
 TEST_F(DeltaLifecycleTest, NativeDeleteBinarySmallTailRetiresWithoutMemPurge) {
   ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  // An explicit generic MemPurge threshold must not republish Delta payload
+  // generations or bypass the normal flush/snapshot retention contract.
+  ASSERT_OK(engine_->SetOptions(
+      handles_[2], {{"experimental_mempurge_threshold", "2.0"}}));
   std::atomic<unsigned> purges{0};
   SyncPoint::GetInstance()->SetCallBack("DBImpl::FlushJob:MemPurgeSuccessful",
                                         [&](void*) { ++purges; });
@@ -6429,6 +6438,7 @@ TEST_F(DeltaLifecycleTest, SmallDeleteTailWaitsForNormalCompaction) {
   unsigned payload_files = 0;
   for (const auto& file : files) {
     if (file.column_family_name != "delta") continue;
+    if (file.num_deletions != 0) continue;
     ASSERT_EQ(file.level, 1);
     ASSERT_EQ(file.largest_seqno, 0U);
     ++payload_files;

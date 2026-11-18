@@ -120,6 +120,7 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
       oldest_key_time_(std::numeric_limits<uint64_t>::max()),
       atomic_flush_seqno_(kMaxSequenceNumber),
       approximate_memory_usage_(0) {
+  table_->SetWriteBufferManager(write_buffer_manager);
   UpdateFlushState();
   // something went wrong if we need to flush before inserting anything
   assert(!ShouldScheduleFlush());
@@ -231,7 +232,13 @@ bool MemTable::ShouldFlushNow() {
   // NOTE: the average percentage of waste space of this approach can be counted
   // as: "arena block size * 0.25 / write buffer size". User who specify a small
   // write buffer size and/or big arena block size may suffer.
-  return arena_.AllocatedAndUnused() < kArenaBlockSize / 4;
+  const size_t unused = arena_.AllocatedAndUnused();
+  if (unused >= kArenaBlockSize / 4) return false;
+  // Delta's retired slabs remain fully charged above, but they are real
+  // allocation capacity in this generation. An exhausted arena tail alone
+  // must not force live CUs to spill while that capacity can be reused. The
+  // physical-size limit and WBM/WAL pressure still use their original paths.
+  return table_->ReusableDeltaPayloadBytes() < kArenaBlockSize / 4 - unused;
 }
 
 void MemTable::UpdateFlushState() {
@@ -704,7 +711,7 @@ MemTable::MemTableStats MemTable::ApproximateStats(const Slice& start_ikey,
   if (entry_count == 0) {
     return {0, 0};
   }
-  uint64_t n = num_entries_.load(std::memory_order_relaxed);
+  uint64_t n = num_entries();
   if (n == 0) {
     return {0, 0};
   }
@@ -714,7 +721,7 @@ MemTable::MemTableStats MemTable::ApproximateStats(const Slice& start_ikey,
     // the inaccuracy.
     entry_count = n;
   }
-  uint64_t data_size = data_size_.load(std::memory_order_relaxed);
+  uint64_t data_size = get_data_size();
   return {entry_count * (data_size / n), entry_count};
 }
 

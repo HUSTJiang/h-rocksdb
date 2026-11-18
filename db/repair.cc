@@ -64,6 +64,7 @@
 #include <cinttypes>
 
 #include "db/builder.h"
+#include "db/delta_file_role.h"
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
 #include "db/log_reader.h"
@@ -544,6 +545,10 @@ class Repairer {
     ColumnFamilyData* cfd = nullptr;
     if (status.ok()) {
       cfd = vset_.GetColumnFamilySet()->GetColumnFamily(t->column_family_id);
+      const auto delta_role = DeltaRoleFromProperties(*props);
+      if (cfd->ioptions()->enable_delta_local_lifecycle ||
+          delta_role == DeltaFileRole::kConsume)
+        t->meta.delta_role = delta_role;
       if (cfd->GetName() != props->column_family_name) {
         ROCKS_LOG_ERROR(
             db_options_.info_log,
@@ -656,18 +661,7 @@ class Repairer {
       VersionEdit dummy_edit;
       for (const auto* table : cf_id_and_tables.second) {
         // TODO(opt): separate out into multiple levels
-        dummy_edit.AddFile(
-            0, table->meta.fd.GetNumber(), table->meta.fd.GetPathId(),
-            table->meta.fd.GetFileSize(), table->meta.smallest,
-            table->meta.largest, table->meta.fd.smallest_seqno,
-            table->meta.fd.largest_seqno,
-            table->meta.fd.non_zero_smallest_seqno,
-            table->meta.marked_for_compaction, table->meta.temperature,
-            table->meta.oldest_blob_file_number,
-            table->meta.oldest_ancester_time, table->meta.file_creation_time,
-            table->meta.epoch_number, table->meta.file_checksum,
-            table->meta.file_checksum_func_name, table->meta.unique_id,
-            table->meta.compensated_range_deletion_size);
+        dummy_edit.AddFile(0, table->meta);
       }
       s = dummy_version_builder.Apply(&dummy_edit);
       if (s.ok()) {

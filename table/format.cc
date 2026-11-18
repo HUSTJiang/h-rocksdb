@@ -184,6 +184,7 @@ inline uint64_t DownconvertToLegacyFooterFormat(uint64_t magic_number) {
 inline uint8_t BlockTrailerSizeForMagicNumber(uint64_t magic_number) {
   if (magic_number == kBlockBasedTableMagicNumber ||
       magic_number == kDeltaCuConsumeTableMagicNumber ||
+      magic_number == kDeltaCuFactTableMagicNumber ||
       magic_number == kLegacyBlockBasedTableMagicNumber) {
     return static_cast<uint8_t>(BlockBasedTable::kBlockTrailerSize);
   } else {

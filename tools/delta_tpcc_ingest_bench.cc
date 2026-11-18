@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <set>
@@ -225,7 +226,8 @@ class Simulation {
  public:
   Simulation(bool profile, uint64_t budget, size_t protection, bool indexed,
              bool command_snapshot, bool scale = false, bool trace_jobs = false,
-             unsigned cu_index = 0, DeltaMode delta_mode = DeltaMode::kAccel) {
+             unsigned cu_index = 0, DeltaMode delta_mode = DeltaMode::kAccel,
+             double mempurge_threshold = -1.0) {
     char temporary[] = "/tmp/rocksdb_delta_lifecycle.XXXXXX";
     const char* made = mkdtemp(temporary);
     Require(made != nullptr, "private simulation directory");
@@ -275,6 +277,9 @@ class Simulation {
     options.target_file_size_base = (scale ? 64U : 1U) << 20;
     if (scale) options.max_background_jobs = 8;
     ColumnFamilyOptions ordinary(options), delta(options);
+    if (mempurge_threshold >= 0.0) {
+      delta.experimental_mempurge_threshold = mempurge_threshold;
+    }
 #if defined(DELTA_TPCC_STAGE4)
     if (cu_memtable) {
       delta.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
@@ -309,6 +314,13 @@ class Simulation {
     txn_options_ = txn;
     descriptors_ = cfs;
     OpenEngine();
+    const auto effective = db_->GetOptions(handles_[2]);
+    printf("delta_effective write_buffer_size=%llu max_buffers=%d "
+           "min_buffers_to_merge=%d mempurge_threshold=%.3f\n",
+           (unsigned long long)effective.write_buffer_size,
+           effective.max_write_buffer_number,
+           effective.min_write_buffer_number_to_merge,
+           effective.experimental_mempurge_threshold);
   }
   ~Simulation() {
     CloseEngine();
@@ -428,10 +440,19 @@ class Simulation {
 }  // namespace ROCKSDB_NAMESPACE
 int main(int argc, char** argv) {
   const char* trace = nullptr;
+  double mempurge_threshold = -1.0;
   ROCKSDB_NAMESPACE::DeltaMode mode = ROCKSDB_NAMESPACE::DeltaMode::kAccel;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
-    if (arg.find("--delta-mode=") == 0) {
+    if (arg.find("--mempurge-threshold=") == 0) {
+      size_t parsed = 0;
+      const std::string value = arg.substr(21);
+      mempurge_threshold = std::stod(value, &parsed);
+      ROCKSDB_NAMESPACE::Require(
+          parsed == value.size() && std::isfinite(mempurge_threshold) &&
+              mempurge_threshold >= 0.0,
+          "nonnegative finite MemPurge threshold");
+    } else if (arg.find("--delta-mode=") == 0) {
       const std::string value = arg.substr(13);
       if (value == "accel" || value == "cu") {
         mode = ROCKSDB_NAMESPACE::DeltaMode::kAccel;
@@ -470,7 +491,8 @@ int main(int argc, char** argv) {
     return 2;
   }
   ROCKSDB_NAMESPACE::Simulation simulation(true, uint64_t{64} << 20, 8, false,
-                                           true, false, false, 0, mode);
+                                           true, false, false, 0, mode,
+                                           mempurge_threshold);
   simulation.RunTpccIngest(trace);
   return 0;
 }

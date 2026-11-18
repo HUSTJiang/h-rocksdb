@@ -10,6 +10,7 @@
 #include "db/flush_job.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include "db/db_iter.h"
 #include "db/dbformat.h"
 #include "db/delta_consume_projection.h"
+#include "db/delta_memtable_reclaim.h"
 #include "db/event_helpers.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
@@ -49,6 +51,69 @@
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
+namespace {
+// A forward window over the immutable DATA stream, not an extra materialized
+// copy. Keep each CU in one output file; target bytes are a soft boundary.
+class DeltaCuFlushWindow final : public InternalIterator {
+ public:
+  DeltaCuFlushWindow(InternalIterator* input, uint64_t target,
+                     const InternalKeyComparator* comparator)
+      : input_(input), target_(std::max(uint64_t{1}, target)), comparator_(comparator) {
+    input_->SeekToFirst();
+  }
+  bool More() const { return input_->Valid(); }
+  // BuildTable reports the encoded output size through this pointer. Keep it
+  // separate from the input-byte counter used for the next CU boundary.
+  uint64_t* OutputBytes() { return &output_bytes_; }
+  void Begin() {
+    start_ = input_->Valid() ? input_->key().ToString() : std::string();
+    bytes_ = 0;
+    output_bytes_ = 0;
+    stopped_ = false;
+  }
+  bool Valid() const override { return !stopped_ && input_->Valid(); }
+  Slice key() const override { return input_->key(); }
+  Slice value() const override { return input_->value(); }
+  Status status() const override { return input_->status(); }
+  void SeekToFirst() override {
+    bytes_ = 0;
+    output_bytes_ = 0;
+    stopped_ = false;
+    if (!start_.empty()) input_->Seek(start_);
+  }
+  void Next() override {
+    if (!input_->Valid()) return;
+    // Account for the entry being consumed before deciding whether the next
+    // user key is a safe CU boundary. BuildTable may filter this entry, but
+    // using the input bytes keeps the window bounded without a second pass.
+    const Slice user = ExtractUserKey(input_->key());
+    std::array<char, 28> previous{};
+    const bool delta_key = user.size() == previous.size();
+    if (delta_key) memcpy(previous.data(), user.data(), previous.size());
+    bytes_ += input_->key().size() + input_->value().size();
+    input_->Next();
+    if (!input_->Valid()) return;
+    const Slice next = ExtractUserKey(input_->key());
+    const bool different_cu = next.size() != 28 || !delta_key ||
+        memcmp(next.data(), previous.data(), 16) != 0;
+    stopped_ = bytes_ >= target_ && different_cu;
+  }
+  void Seek(const Slice& target) override {
+    while (Valid() && comparator_->Compare(input_->key(), target) < 0) Next();
+  }
+  void Prev() override { assert(false); }
+  void SeekForPrev(const Slice&) override { assert(false); }
+  void SeekToLast() override { assert(false); }
+ private:
+  InternalIterator* input_;
+  uint64_t target_, bytes_ = 0;
+  uint64_t output_bytes_ = 0;
+  bool stopped_ = false;
+  std::string start_;
+  const InternalKeyComparator* comparator_;
+};
+}  // namespace
+
 
 const char* GetFlushReasonString(FlushReason flush_reason) {
   switch (flush_reason) {
@@ -248,15 +313,14 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
     prev_cpu_read_nanos = IOSTATS(cpu_read_nanos);
   }
   Status mempurge_s = Status::NotFound("No MemPurge.");
-  const bool delta_reclaim = flush_reason_ == FlushReason::kDeltaReclaim;
   // Delta survivors are materialized once through the ordinary flush path.
   // Retire payload-retaining MemPurge generations rather than repairing their
   // publication/requeue protocol; asynchronous writers can supersede them.
   if (!cfd_->ioptions()->enable_delta_local_lifecycle &&
       (mempurge_threshold > 0.0) &&
-      (flush_reason_ == FlushReason::kWriteBufferFull || delta_reclaim) &&
+      (flush_reason_ == FlushReason::kWriteBufferFull) &&
       (!mems_.empty()) &&
-      (delta_reclaim || MemPurgeDecider(mempurge_threshold)) &&
+      MemPurgeDecider(mempurge_threshold) &&
       !(db_options_.atomic_flush)) {
     cfd_->SetMempurgeUsed();
     mempurge_s = MemPurge();
@@ -373,22 +437,8 @@ void FlushJob::Cancel() {
 Status FlushJob::MemPurge() {
   Status s;
   db_mutex_->AssertHeld();
-  const auto persistence_requested = [&] {
-    const auto boundary = cfd_->delta_persist_through_mem_id;
-    if (boundary == UINT64_MAX) return false;
-    for (const auto* mem : mems_)
-      if (mem->GetID() <= boundary) return true;
-    return false;
-  };
-  if (persistence_requested())
-    return Status::Aborted("Delta generation requested for SST persistence");
-  const bool can_prove_sst_absence =
-      flush_reason_ == FlushReason::kDeltaReclaim &&
-      !cfd_->ioptions()->allow_ingest_behind &&
-      cfd_->user_comparator()->timestamp_size() == 0;
-  const bool covers_older_memtables =
-      can_prove_sst_absence &&
-      mems_.size() == static_cast<size_t>(cfd_->imm()->NumNotFlushed());
+  // Delta lifecycle jobs always materialize survivors through WriteLevel0Table.
+  assert(!cfd_->ioptions()->enable_delta_local_lifecycle);
   db_mutex_->Unlock();
   assert(!mems_.empty());
 
@@ -442,95 +492,6 @@ Status FlushJob::MemPurge() {
 
   // Place iterator at the First (meaning most recent) key node.
   iter->SeekToFirst();
-  bool no_older_sst_data = can_prove_sst_absence &&
-                           base_->storage_info()->num_non_empty_levels() == 0;
-  if (can_prove_sst_absence && !no_older_sst_data && iter->Valid()) {
-    // Prove the complete point-key input range is disjoint from older SSTs.
-    // This lets an unrelated unmerged CU remain on disk without forcing every
-    // newly consumed CU to persist its tombstones. Only metadata is examined.
-    const std::string first_user = ExtractUserKey(iter->key()).ToString();
-    iter->SeekToLast();
-    if (iter->Valid()) {
-      const std::string last_user = ExtractUserKey(iter->key()).ToString();
-      const Slice first(first_user), last(last_user);
-      no_older_sst_data = true;
-      auto* storage = base_->storage_info();
-      for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
-        if (storage->OverlapInLevel(level, &first, &last)) {
-          no_older_sst_data = false;
-          break;
-        }
-      }
-    }
-    iter->SeekToFirst();
-    if (!no_older_sst_data && iter->Valid() &&
-        cfd_->user_comparator() == BytewiseComparator()) {
-      // A broad [first,last] interval may span an unrelated CU's SST. Prove
-      // absence per occupied 16-byte namespace/CU instead. Seek skips a whole
-      // CU at once; never visit every payload record just to build a summary.
-      // Prefix intervals conservatively cover all keys/versions in that CU,
-      // and pinned SST boundaries include range tombstone coverage.
-      no_older_sst_data = true;
-      auto* storage = base_->storage_info();
-      while (iter->Valid()) {
-        const Slice user = ExtractUserKey(iter->key());
-        if (user.size() != 28) {
-          no_older_sst_data = false;
-          break;
-        }
-        std::string prefix(user.data(), 16), next = prefix;
-        bool successor = false;
-        for (size_t i = next.size(); i > 0; --i) {
-          if (static_cast<unsigned char>(next[i - 1]) != 255) {
-            ++next[i - 1];
-            next.resize(i);
-            successor = true;
-            break;
-          }
-        }
-        const Slice lower(prefix), upper(next);
-        for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
-          if (storage->OverlapInLevel(level, &lower,
-                                      successor ? &upper : nullptr)) {
-            no_older_sst_data = false;
-            break;
-          }
-        }
-        if (!no_older_sst_data || !successor) break;
-        InternalKey seek(next, kMaxSequenceNumber, kValueTypeForSeek);
-        iter->Seek(seek.Encode());
-      }
-      if (!iter->status().ok()) no_older_sst_data = false;
-      if (no_older_sst_data) {
-        TEST_SYNC_POINT("FlushJob::DeltaDisjointCuProof");
-      }
-      iter->SeekToFirst();
-    }
-  }
-  // Physical SST absence decides whether this generation can remain in RAM.
-  // Transaction visibility is a separate proof: an unresolved Value must keep
-  // its protecting Delete, but does not create an older on-disk dependency.
-  // An older in-flight flush may still publish SST data after this pinned
-  // Version. Keep the Delete in RAM in that case; only complete prefix input
-  // permits deleting the evidence itself.
-  bool can_elide_deletions = covers_older_memtables && no_older_sst_data;
-  if (can_elide_deletions &&
-      !DeltaJobAllStatesTerminal(iter.get(), snapshot_checker_,
-                                 job_context_->GetJobSnapshotSequence(), &s)) {
-    can_elide_deletions = false;
-    if (!s.ok()) {
-      db_mutex_->Lock();
-      return s;
-    }
-  }
-  if (flush_reason_ == FlushReason::kDeltaReclaim && !no_older_sst_data) {
-    // Keeping these tombstones only in RAM would continue pinning obsolete
-    // SST payload. Publish them through the normal flush, whose deletion
-    // collector requests MVCC-aware compaction of the overlapping files.
-    db_mutex_->Lock();
-    return Status::Aborted("Delta cleanup requires SST reclamation");
-  }
-
   const std::string* const full_history_ts_low = &(cfd_->GetFullHistoryTsLow());
   std::unique_ptr<CompactionRangeDelAggregator> range_del_agg(
       new CompactionRangeDelAggregator(&(cfd_->internal_comparator()),
@@ -598,13 +559,6 @@ Status FlushJob::MemPurge() {
         !ioptions->enable_delta_cf_acceleration) {
       c_iter.UseBaselineDeltaSnapshotChecks();
     }
-
-    if (ioptions->enable_delta_local_lifecycle &&
-        ioptions->merge_operator == nullptr) {
-      c_iter.EnableDeltaCommittedDeletionFolding();
-    }
-
-    if (can_elide_deletions) c_iter.SetNoOlderDataForReclaim();
 
     // Set earliest sequence number in the new memtable
     // to be equal to the earliest sequence number of the
@@ -712,26 +666,20 @@ Status FlushJob::MemPurge() {
           !(new_mem->ShouldFlushNow())) {
         // Construct fragmented memtable range tombstones without mutex
         new_mem->ConstructFragmentedRangeTombstones();
-        TEST_SYNC_POINT("FlushJob::MemPurge:BeforeKeepDeltaPayload");
         db_mutex_->Lock();
-        if (persistence_requested()) {
-          s = Status::Aborted("Delta persistence requested during MemPurge");
-          job_context_->memtables_to_free.push_back(new_mem);
-        } else {
-          uint64_t new_mem_id = mems_[0]->GetID();
+        uint64_t new_mem_id = mems_[0]->GetID();
 
-          new_mem->SetID(new_mem_id);
-          new_mem->SetNextLogNumber(mems_[0]->GetNextLogNumber());
+        new_mem->SetID(new_mem_id);
+        new_mem->SetNextLogNumber(mems_[0]->GetNextLogNumber());
 
-          // This addition will not trigger another flush, because
-          // we do not call SchedulePendingFlush().
-          cfd_->imm()->Add(new_mem, &job_context_->memtables_to_free);
-          new_mem->Ref();
-          // Piggyback FlushJobInfo on the first flushed memtable.
-          db_mutex_->AssertHeld();
-          meta_.fd.file_size = 0;
-          mems_[0]->SetFlushJobInfo(GetFlushJobInfo());
-        }
+        // This addition will not trigger another flush, because
+        // we do not call SchedulePendingFlush().
+        cfd_->imm()->Add(new_mem, &job_context_->memtables_to_free);
+        new_mem->Ref();
+        // Piggyback FlushJobInfo on the first flushed memtable.
+        db_mutex_->AssertHeld();
+        meta_.fd.file_size = 0;
+        mems_[0]->SetFlushJobInfo(GetFlushJobInfo());
         db_mutex_->Unlock();
       } else {
         s = Status::Aborted(Slice("Mempurge filled more than one memtable."));
@@ -975,6 +923,16 @@ Status FlushJob::WriteLevel0Table() {
 
   std::vector<BlobFileAddition> blob_file_additions;
 
+  // Reserve numbers while the job owns the DB mutex. Both outputs belong to
+  // this one immutable prefix and are published by the same VersionEdit.
+  const bool separate_consumes =
+      cfd_->ioptions()->enable_delta_local_lifecycle &&
+      cfd_->user_comparator() == BytewiseComparator();
+  if (separate_consumes) {
+    consume_meta_.fd = FileDescriptor(versions_->NewFileNumber(), 0, 0);
+    consume_meta_.epoch_number = cfd_->NewEpochNumber();
+  }
+
   {
     auto write_hint = cfd_->CalculateSSTWriteHint(0);
     Env::IOPriority io_priority = GetRateLimiterPriorityForWrite();
@@ -1018,8 +976,7 @@ Status FlushJob::WriteLevel0Table() {
         direct_consume_spans.insert(direct_consume_spans.end(), local.begin(),
                                     local.end());
       }
-      if (direct_consume && direct_consume_spans.empty()) direct_consume = false;
-      if (direct_consume) {
+      if (direct_consume && !direct_consume_spans.empty()) {
         folded_consume_entries = FoldDeltaConsumeHistory(
             &direct_consume_spans, existing_snapshots_, snapshot_checker_,
             job_context_->GetJobSnapshotSequence());
@@ -1115,20 +1072,94 @@ Status FlushJob::WriteLevel0Table() {
           meta_.fd.GetNumber());
       const SequenceNumber job_snapshot_seq =
           job_context_->GetJobSnapshotSequence();
-      s = BuildTable(
-          dbname_, versions_, db_options_, tboptions, file_options_,
-          cfd_->table_cache(), iter.get(), std::move(range_del_iters), &meta_,
-          &blob_file_additions, existing_snapshots_,
-          earliest_write_conflict_snapshot_, job_snapshot_seq,
-          snapshot_checker_, mutable_cf_options_.paranoid_file_checks,
-          cfd_->internal_stats(), &io_s, io_tracer_,
-          BlobFileCreationReason::kFlush, seqno_to_time_mapping_, event_logger_,
-          job_context_->job_id, io_priority, &table_properties_, write_hint,
-          full_history_ts_low, blob_callback_, base_, &num_input_entries,
-          &memtable_payload_bytes, &memtable_garbage_bytes,
-          direct_consume ? &direct_consume_spans : nullptr,
-          delta_reclaim_covers_older_memtables,
-          direct_consume ? folded_consume_entries : 0);
+      if (separate_consumes && direct_consume) {
+        // One coverage view spans every DATA output. A blocked history in an
+        // earlier chunk must still retain its consume in the final output.
+        DeltaMemtableReclaimFilter reclaim(
+            &direct_consume_spans, existing_snapshots_, snapshot_checker_,
+            job_snapshot_seq, true);
+        DeltaCuFlushWindow window(iter.get(), mutable_cf_options_.target_file_size_base,
+                                   &cfd_->internal_comparator());
+        bool first_output = true;
+        while (s.ok() && window.More()) {
+          FileMetaData next;
+          TableProperties next_properties;
+          auto* output = first_output ? &meta_ : &next;
+          auto* properties = first_output ? &table_properties_ : &next_properties;
+          if (!first_output) {
+            output->fd = FileDescriptor(versions_->NewFileNumber(), 0, 0);
+            output->epoch_number = meta_.epoch_number;
+            output->oldest_ancester_time = oldest_ancester_time;
+            output->file_creation_time = current_time;
+          }
+          window.Begin();
+          TableBuilderOptions output_options(
+              *cfd_->ioptions(), mutable_cf_options_, cfd_->internal_comparator(),
+              cfd_->int_tbl_prop_collector_factories(), output_compression_,
+              mutable_cf_options_.compression_opts, cfd_->GetID(), cfd_->GetName(),
+              0, false, TableFileCreationReason::kFlush, oldest_key_time,
+              current_time, db_id_, db_session_id_, 0, output->fd.GetNumber());
+          uint64_t input_entries = 0, payload = 0, garbage = 0;
+          s = BuildTable(
+              dbname_, versions_, db_options_, output_options, file_options_,
+              cfd_->table_cache(), &window, {}, output, &blob_file_additions,
+              existing_snapshots_, earliest_write_conflict_snapshot_, job_snapshot_seq,
+              snapshot_checker_, mutable_cf_options_.paranoid_file_checks,
+              cfd_->internal_stats(), &io_s, io_tracer_,
+              BlobFileCreationReason::kFlush, seqno_to_time_mapping_, event_logger_,
+              job_context_->job_id, io_priority, properties, write_hint,
+              full_history_ts_low, blob_callback_, base_, &input_entries,
+              &payload, &garbage, &direct_consume_spans, false, 0,
+              &reclaim, true, window.OutputBytes());
+          num_input_entries += input_entries;
+          memtable_payload_bytes += payload;
+          memtable_garbage_bytes += garbage;
+          if (!first_output) extra_data_outputs_.emplace_back(std::move(next),
+                                                               std::move(next_properties));
+          first_output = false;
+        }
+        if (s.ok()) s = window.status();
+        if (s.ok() && !direct_consume_spans.empty()) {
+          consume_meta_.oldest_ancester_time = oldest_ancester_time;
+          consume_meta_.file_creation_time = current_time;
+          TableBuilderOptions consume_options(
+              *cfd_->ioptions(), mutable_cf_options_, cfd_->internal_comparator(),
+              cfd_->int_tbl_prop_collector_factories(), output_compression_,
+              mutable_cf_options_.compression_opts, cfd_->GetID(), cfd_->GetName(),
+              0, false, TableFileCreationReason::kFlush, oldest_key_time,
+              current_time, db_id_, db_session_id_, 0, consume_meta_.fd.GetNumber());
+          std::unique_ptr<InternalIterator> empty(NewEmptyInternalIterator<Slice>());
+          uint64_t consume_entries = 0;
+          s = BuildTable(
+              dbname_, versions_, db_options_, consume_options, file_options_,
+              cfd_->table_cache(), empty.get(), {}, &consume_meta_, nullptr,
+              existing_snapshots_, earliest_write_conflict_snapshot_,
+              job_snapshot_seq, snapshot_checker_,
+              mutable_cf_options_.paranoid_file_checks, cfd_->internal_stats(),
+              &io_s, io_tracer_, BlobFileCreationReason::kFlush,
+              seqno_to_time_mapping_, event_logger_, job_context_->job_id,
+              io_priority, &consume_properties_, write_hint, nullptr, nullptr,
+              base_, &consume_entries, nullptr, nullptr, &direct_consume_spans,
+              delta_reclaim_covers_older_memtables, folded_consume_entries,
+              &reclaim);
+          num_input_entries += consume_entries;
+        }
+      } else {
+        s = BuildTable(
+            dbname_, versions_, db_options_, tboptions, file_options_,
+            cfd_->table_cache(), iter.get(), std::move(range_del_iters), &meta_,
+            &blob_file_additions, existing_snapshots_,
+            earliest_write_conflict_snapshot_, job_snapshot_seq,
+            snapshot_checker_, mutable_cf_options_.paranoid_file_checks,
+            cfd_->internal_stats(), &io_s, io_tracer_,
+            BlobFileCreationReason::kFlush, seqno_to_time_mapping_, event_logger_,
+            job_context_->job_id, io_priority, &table_properties_, write_hint,
+            full_history_ts_low, blob_callback_, base_, &num_input_entries,
+            &memtable_payload_bytes, &memtable_garbage_bytes,
+            direct_consume ? &direct_consume_spans : nullptr,
+            delta_reclaim_covers_older_memtables,
+            direct_consume ? folded_consume_entries : 0);
+      }
       // TODO: Cleanup io_status in BuildTable and table builders
       assert(!s.ok() || io_s.ok());
       io_s.PermitUncheckedError();
@@ -1175,18 +1206,30 @@ Status FlushJob::WriteLevel0Table() {
   // should not be added to the manifest.
   const bool has_output = meta_.fd.GetFileSize() > 0;
 
-  if (s.ok() && has_output) {
+  if (s.ok() && (has_output || !extra_data_outputs_.empty() ||
+                 consume_meta_.fd.GetFileSize() > 0)) {
     TEST_SYNC_POINT("DBImpl::FlushJob:SSTFileCreated");
     // if we have more than 1 background thread, then we cannot
     // insert files directly into higher levels because some other
     // threads could be concurrently producing compacted files for
     // that key range.
     // Add file to L0
-    edit_->AddFile(0, meta_);
+    if (has_output) edit_->AddFile(0, meta_);
+    for (const auto& output : extra_data_outputs_)
+      if (output.first.fd.GetFileSize()) edit_->AddFile(0, output.first);
+    if (consume_meta_.fd.GetFileSize() > 0) edit_->AddFile(0, consume_meta_);
     edit_->SetBlobFileAdditions(std::move(blob_file_additions));
   }
   // Piggyback FlushJobInfo on the first first flushed memtable.
-  mems_[0]->SetFlushJobInfo(GetFlushJobInfo());
+  mems_[0]->SetFlushJobInfo(has_output ? GetFlushJobInfo() : nullptr);
+  for (const auto& output : extra_data_outputs_) {
+    if (output.first.fd.GetFileSize())
+      mems_[0]->AddFlushJobInfo(GetFlushJobInfo(output.first, output.second));
+  }
+  if (consume_meta_.fd.GetFileSize() > 0) {
+    mems_[0]->AddFlushJobInfo(
+        GetFlushJobInfo(consume_meta_, consume_properties_));
+  }
 
   // Note that here we treat flush as level 0 compaction in internal stats
   InternalStats::CompactionStats stats(CompactionReason::kFlush, 1);
@@ -1204,6 +1247,15 @@ Status FlushJob::WriteLevel0Table() {
   if (has_output) {
     stats.bytes_written = meta_.fd.GetFileSize();
     stats.num_output_files = 1;
+  }
+  for (const auto& output : extra_data_outputs_) {
+    if (!output.first.fd.GetFileSize()) continue;
+    stats.bytes_written += output.first.fd.GetFileSize();
+    ++stats.num_output_files;
+  }
+  if (consume_meta_.fd.GetFileSize() > 0) {
+    stats.bytes_written += consume_meta_.fd.GetFileSize();
+    ++stats.num_output_files;
   }
 
   const auto& blobs = edit_->GetBlobFileAdditions();
@@ -1237,21 +1289,26 @@ Env::IOPriority FlushJob::GetRateLimiterPriorityForWrite() {
 }
 
 std::unique_ptr<FlushJobInfo> FlushJob::GetFlushJobInfo() const {
+  return GetFlushJobInfo(meta_, table_properties_);
+}
+
+std::unique_ptr<FlushJobInfo> FlushJob::GetFlushJobInfo(
+    const FileMetaData& meta, const TableProperties& properties) const {
   db_mutex_->AssertHeld();
   std::unique_ptr<FlushJobInfo> info(new FlushJobInfo{});
   info->cf_id = cfd_->GetID();
   info->cf_name = cfd_->GetName();
 
-  const uint64_t file_number = meta_.fd.GetNumber();
+  const uint64_t file_number = meta.fd.GetNumber();
   info->file_path =
       MakeTableFileName(cfd_->ioptions()->cf_paths[0].path, file_number);
   info->file_number = file_number;
-  info->oldest_blob_file_number = meta_.oldest_blob_file_number;
+  info->oldest_blob_file_number = meta.oldest_blob_file_number;
   info->thread_id = db_options_.env->GetThreadID();
   info->job_id = job_context_->job_id;
-  info->smallest_seqno = meta_.fd.smallest_seqno;
-  info->largest_seqno = meta_.fd.largest_seqno;
-  info->table_properties = table_properties_;
+  info->smallest_seqno = meta.fd.smallest_seqno;
+  info->largest_seqno = meta.fd.largest_seqno;
+  info->table_properties = properties;
   info->flush_reason = flush_reason_;
   info->blob_compression_type = mutable_cf_options_.blob_compression_type;
 

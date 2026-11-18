@@ -412,6 +412,17 @@ class DBImpl : public DB {
   Status EnableDeltaReclamation();
   void StopDeltaReclamation();
   void SweepDeltaReclamation();
+  std::atomic<bool> delta_payload_publish_{false};
+  const std::atomic<bool>* DeltaPayloadReadGate(ColumnFamilyData* cfd) const {
+    return cfd && cfd->ioptions()->enable_delta_local_lifecycle
+               ? &delta_payload_publish_ : nullptr;
+  }
+  const std::atomic<bool>* DeltaPayloadReadGate(ColumnFamilyHandle* handle) const {
+    return handle ? DeltaPayloadReadGate(
+        static_cast_with_check<ColumnFamilyHandleImpl>(handle)->cfd()) : nullptr;
+  }
+  void ReclaimDeltaPayload(uint32_t column_family_id);
+  Status ReclaimDeltaFiles(uint32_t column_family_id, bool drain = false);
   virtual Status ContinueBackgroundWork() override;
 
   virtual Status EnableAutoCompaction(

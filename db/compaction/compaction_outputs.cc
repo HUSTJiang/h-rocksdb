@@ -12,6 +12,7 @@
 
 #include "db/builder.h"
 #include "db/cudesc_fence.h"
+#include "db/delta_file_role.h"
 #include "utilities/transactions/gaussdb/gaussdb_db_rel_meta.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -47,6 +48,16 @@ Status CompactionOutputs::Finish(const Status& intput_status,
     meta->fd.file_size = current_bytes;
     meta->marked_for_compaction = builder_->NeedCompact();
     const TableProperties tp = builder_->GetTableProperties();
+    if ((compaction_->immutable_options()->enable_delta_local_lifecycle ||
+         compaction_->delta_consume_compaction()) &&
+        tp.num_range_deletions == 0) {
+      meta->delta_role = DeltaRoleFromProperties(tp);
+      if (compaction_->delta_consume_compaction() && tp.num_entries != 0 &&
+          meta->delta_role != DeltaFileRole::kConsume) {
+        s = Status::NotSupported(
+            "Table builder must preserve the exact-consumption file role");
+      }
+    }
     if (tp.num_range_deletions == 0) {
       const auto fence_it =
           tp.user_collected_properties.find("cudesc.column_cu_fences");
@@ -283,6 +294,17 @@ bool CompactionOutputs::ShouldStopBefore(const CompactionIterator& c_iter) {
 
   // reach the max file size
   if (current_output_file_size_ >= compaction_->max_output_file_size()) {
+    if (compaction_->immutable_options()->enable_delta_local_lifecycle &&
+        c_iter.user_key().size() == 28 &&
+        GetMetaData()->largest.user_key().size() == 28 &&
+        memcmp(c_iter.user_key().data(),
+               GetMetaData()->largest.user_key().data(), 16) == 0 &&
+        current_output_file_size_ - compaction_->max_output_file_size() <
+            compaction_->max_output_file_size()) {
+      // Finish the current CU instead of cutting its lifecycle in two. The
+      // ordinary limit remains a hard bound for very large, single-CU files.
+      return false;
+    }
     return true;
   }
 

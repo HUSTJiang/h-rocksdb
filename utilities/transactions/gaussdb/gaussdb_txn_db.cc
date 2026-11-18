@@ -6,6 +6,7 @@
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 
 #include "db/arena_wrapped_db_iter.h"
+#include "db/delta_read_lease.h"
 #include "db/db_impl/db_impl_secondary.h"
 #include "logging/logging.h"
 #include "rocksdb/utilities/delta_cu_memtable.h"
@@ -692,7 +693,10 @@ Status GaussdbTxnDB::SetSequenceSpanStatus(
 bool GaussdbTxnDB::LookupPublishedVersionSpan(
     SequenceNumber sequence, CommitSequenceNumber* csn,
     uint64_t* publish_id, SequenceNumber* first, SequenceNumber* last) const {
-  std::lock_guard<std::mutex> lock(published_spans_mutex_);
+  // This is only a cache of terminal CSNLOG records. Contention must not make
+  // a version lookup wait for an unrelated publish group.
+  std::unique_lock<std::mutex> lock(published_spans_mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) return false;
   for (const auto& span : published_spans_) {
     if (span.valid && sequence >= span.first && sequence <= span.last) {
       *csn = span.csn;
@@ -710,7 +714,10 @@ void GaussdbTxnDB::RememberPublishedVersionSpans(
     CommitSequenceNumber csn, SequenceNumber trailing_start,
     size_t trailing_count) {
   if (!(CSNIsCommitted(csn) || CSNIsAborted(csn))) return;
-  std::lock_guard<std::mutex> lock(published_spans_mutex_);
+  // Publication to CSNLOG above is authoritative. Missing a cache admission
+  // is safe and avoids extending the pre-release callback's critical path.
+  std::unique_lock<std::mutex> lock(published_spans_mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) return;
   const uint64_t publish_id = next_publish_id_++;
   size_t previous_slot = published_spans_.size();
   auto remember = [&](SequenceNumber first, size_t count) {
@@ -816,6 +823,7 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
   ReadOptions options_cpy = options;
   options_cpy.iterate_prev_using_seek = true;
 
+  DeltaReadLease delta_read(db_impl_->DeltaPayloadReadGate(column_family));
   SequenceNumber snapshot_seq = kMaxSequenceNumber;
   CommitSequenceNumber snapshot_csn = options.snapshot_csn;
   SequenceNumber oldest_lsn = GetTruncateSequenceNumber();
@@ -840,6 +848,7 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
 
   constexpr bool expose_blob_index = false;
   constexpr bool allow_refresh = false;
+  DeltaReadLease delta_read(db_impl_->DeltaPayloadReadGate(column_family));
   SequenceNumber snapshot_seq = kMaxSequenceNumber;
   SequenceNumber oldest_lsn = GetTruncateSequenceNumber();
   CommitSequenceNumber snapshot_csn = kInvalidCsn;
@@ -1468,6 +1477,7 @@ Status GaussdbTxnDB::GetForSecondary(const ReadOptions& options,
         "GaussdbTxnDB GetForSecondary must set snapshot_csn");
   }
 
+  DeltaReadLease delta_read(db_impl_->DeltaPayloadReadGate(column_family));
   SequenceNumber snapshot_seq = db_->GetLatestSequenceNumber();
   CommitSequenceNumber snapshot_csn = options.snapshot_csn;
   SequenceNumber oldest_lsn = GetTruncateSequenceNumber();

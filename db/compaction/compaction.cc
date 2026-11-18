@@ -243,7 +243,8 @@ Compaction::Compaction(
           // with
           // `CompactionReason::kExternalSstIngestion` and
           // `CompactionReason::kRefitLevel`
-          (_compaction_reason == CompactionReason::kExternalSstIngestion ||
+          (delta_consume_compaction() ||
+           _compaction_reason == CompactionReason::kExternalSstIngestion ||
            _compaction_reason == CompactionReason::kRefitLevel)
               ? false
               : IsBottommostLevel(output_level_, vstorage, inputs_)),
@@ -525,6 +526,7 @@ bool Compaction::KeyNotExistsBeyondOutputLevel(
   assert(input_version_ != nullptr);
   assert(level_ptrs != nullptr);
   assert(level_ptrs->size() == static_cast<size_t>(number_levels_));
+  if (delta_consume_compaction()) return false;
   if (bottommost_level_) {
     return true;
   } else if (output_level_ != 0 &&

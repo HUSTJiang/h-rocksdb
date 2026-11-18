@@ -74,6 +74,8 @@ class DeltaCuConsume {
     // In immutable affine groups event is the modulo-2^64 intercept.
     // Actual events are intercept + offset; encoded runs may never wrap.
     bool affine = false;
+    // Empty Put events retain their key/sequence and never grant consumption.
+    bool empty_value = false;
     bool operator<(const Key& other) const;
   };
   struct Range {
@@ -108,6 +110,7 @@ class DeltaCuConsume {
   uint64_t encoded_bound_ = 16;
   bool immutable_ = false;
   bool has_affine_ = false;
+  bool has_empty_values_ = false;
 };
 
 struct DeltaCuPage {
@@ -253,6 +256,7 @@ class DeltaCuConsumePagesBuilder {
   }
   uint64_t NumEntries() const { return count_; }
   uint64_t AffineEntries() const { return affine_entries_; }
+  uint64_t EmptyValueEntries() const { return empty_value_entries_; }
   uint64_t AffineRuns() const { return affine_runs_; }
   uint64_t EstimatedEncodedSize() const;
   void FinishPage();
@@ -273,8 +277,10 @@ class DeltaCuConsumePagesBuilder {
   bool coverage_allowed_ = true;
   uint64_t count_ = 0, buffered_bytes_ = 0;
   uint64_t affine_entries_ = 0, affine_runs_ = 0;
+  uint64_t empty_value_entries_ = 0;
 };
 
 // Distinct magic makes unaware readers reject rather than ignore deletions.
+constexpr uint64_t kDeltaCuFactTableMagicNumber = 0x4355436f6e737534ull;
 constexpr uint64_t kDeltaCuConsumeTableMagicNumber = 0x4355436f6e737533ull;
 }  // namespace ROCKSDB_NAMESPACE

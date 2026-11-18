@@ -33,6 +33,7 @@ struct FileMetaData;
 class VersionSet;
 class BlobFileAddition;
 class SnapshotChecker;
+class DeltaMemtableReclaimFilter;
 class TableCache;
 class TableBuilder;
 class WritableFileWriter;
@@ -77,6 +78,9 @@ extern Status BuildTable(
     uint64_t* memtable_garbage_bytes = nullptr,
     const std::vector<MemTableRep::ConsumeRun>* consume_spans = nullptr,
     bool delta_reclaim_covers_older_memtables = false,
-    uint64_t delta_folded_consume_entries = 0);
+    uint64_t delta_folded_consume_entries = 0,
+    DeltaMemtableReclaimFilter* shared_reclaim_filter = nullptr,
+    bool delta_data_only = false,
+    uint64_t* delta_output_bytes = nullptr);
 
 }  // namespace ROCKSDB_NAMESPACE

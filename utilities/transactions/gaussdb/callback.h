@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include "db/pre_release_callback.h"
 #include "db/read_callback.h"
 #include "utilities/transactions/gaussdb/get_oldest_snapshot_callback.h"
@@ -78,6 +80,13 @@ class GaussdbTxnReadCallback : public ReadCallback {
   bool is_secondary_ = false;
   // Safety check to ensure that the caller has checked invalid statuses
   bool valid_checked_ = false;
+  // Private to this read view. Only immutable CSNLOG outcomes are admitted;
+  // own writes are checked first and secondary reads always consult CSNLOG.
+  struct TerminalOutcome {
+    SequenceNumber sequence = kMaxSequenceNumber;
+    CommitSequenceNumber csn = kInvalidCsn;
+  };
+  std::array<TerminalOutcome, 16> terminal_outcomes_{};
 };
 
 class GaussdbTxnCommitPreReleaseCallback : public PreReleaseCallback {

@@ -252,11 +252,7 @@ class CompactionIterator {
     if (snapshot_checker_ != nullptr) cache_terminal_key_states_ = false;
   }
 
-  // Before SeekToFirst only. Caller proves this input covers every older
-  // memtable and its point-key range cannot overlap older SSTs in the pinned
-  // Version. Snapshot/transaction checks
-  // still decide whether a deletion and its hidden payload are obsolete.
-  void SetNoOlderDataForReclaim() { no_older_data_for_reclaim_ = true; }
+  void PreserveDeltaSequences() { preserve_delta_sequences_ = true; }
 
   // Flush-local proof, checked only for a deletion that already passed the
   // transaction/snapshot rules. The caller covers every older memtable; the
@@ -267,9 +263,9 @@ class CompactionIterator {
     no_older_data_predicate_ = predicate;
   }
 
-  // Flush-only Delta projection. The predicate is installed only when the
-  // caller has a complete consume/snapshot proof; generic compaction leaves it
-  // unset. A matching value is discarded before merge/version processing.
+  // Job-local Delta projection from immutable consumption inputs. Flush and
+  // DATA compaction install it only with exact transaction/snapshot coverage.
+  // A matching Value is discarded before merge/version processing.
   void SetDeltaMemtableReclaimPredicate(
       void* context, DeltaMemtableReclaimPredicate predicate) {
     delta_reclaim_context_ = context;
@@ -490,7 +486,6 @@ class CompactionIterator {
   CompactionRangeDelAggregator* range_del_agg_;
   BlobFileBuilder* blob_file_builder_;
   std::unique_ptr<CompactionProxy> compaction_;
-  bool no_older_data_for_reclaim_ = false;
   void* no_older_data_context_ = nullptr;
   DeltaMemtableReclaimPredicate no_older_data_predicate_ = nullptr;
   const CompactionFilter* compaction_filter_;
@@ -617,6 +612,7 @@ class CompactionIterator {
   // True if the previous internal key (same user key)'s sequence number has
   // just been zeroed out during bottommost compaction.
   bool last_key_seq_zeroed_{false};
+  bool preserve_delta_sequences_ = false;
 
   // True if the current key should be output to the penultimate level if
   // possible, compaction logic makes the final decision on which level to

@@ -118,6 +118,98 @@ TEST_F(VersionEditTest, NewFile4DecodesExplicitLocalPlacement) {
             SstFilePlacement::kLocal);
 }
 
+TEST_F(VersionEditTest, DeltaFileRoleRoundTripAndRejectMalformedRole) {
+  ASSERT_NE(NewFileCustomTag::kDeltaFileRole &
+                NewFileCustomTag::kCustomTagNonSafeIgnoreMask,
+            0);
+  for (auto role : {DeltaFileRole::kMixed, DeltaFileRole::kData,
+                    DeltaFileRole::kConsume}) {
+    FileMetaData file;
+    file.fd = FileDescriptor(113, 0, 1234, 10, 20);
+    file.epoch_number = 7;
+    file.smallest = InternalKey("aa", 20, kTypeValue);
+    file.largest = InternalKey("zz", 10, kTypeValue);
+    file.delta_role = role;
+    VersionEdit edit;
+    edit.AddFile(0, file);
+    std::string encoded;
+    ASSERT_TRUE(edit.EncodeTo(&encoded));
+    VersionEdit parsed;
+    ASSERT_OK(parsed.DecodeFrom(encoded));
+    ASSERT_EQ(1U, parsed.GetNewFiles().size());
+    ASSERT_EQ(role, parsed.GetNewFiles().front().second.delta_role);
+    TestEncodeDecode(edit);
+    if (role == DeltaFileRole::kMixed) continue;
+    std::string field;
+    PutVarint32(&field, NewFileCustomTag::kDeltaFileRole);
+    PutLengthPrefixedSlice(&field, std::string(1, static_cast<char>(role)));
+    const auto offset = encoded.find(field);
+    ASSERT_NE(std::string::npos, offset);
+    for (char invalid : {char(0), char(3), char(255)}) {
+      auto corrupt = encoded;
+      corrupt[offset + field.size() - 1] = invalid;
+      ASSERT_TRUE(parsed.DecodeFrom(corrupt).IsCorruption());
+    }
+    // NewFile4 readers share the exact same unignorable role contract.
+    std::string old;
+    PutVarint32(&old, Tag::kNewFile4);
+    PutVarint32(&old, 0);
+    PutVarint64(&old, 113);
+    PutVarint64(&old, 1234);
+    PutLengthPrefixedSlice(&old, file.smallest.Encode());
+    PutLengthPrefixedSlice(&old, file.largest.Encode());
+    PutVarint64(&old, 10);
+    PutVarint64(&old, 20);
+    old += field;
+    PutVarint32(&old, NewFileCustomTag::kTerminate);
+    ASSERT_OK(parsed.DecodeFrom(old));
+    ASSERT_EQ(role, parsed.GetNewFiles().front().second.delta_role);
+  }
+}
+
+TEST_F(VersionEditTest, DeltaRetiredExtentRoundTripAndBounds) {
+  auto extents = std::make_shared<DeltaRetiredExtents>();
+  extents->retired_bytes = 4096;
+  std::string page_a(19, '\0');
+  page_a[15] = 1;
+  page_a[18] = 2;
+  ASSERT_TRUE(extents->AddPage(page_a, false));
+  std::string page_b = page_a;
+  page_b[18] = 3;
+  ASSERT_TRUE(extents->AddPage(page_b, true));
+  ASSERT_EQ(1U, extents->count());
+  std::string encoded = extents->Encode();
+  std::shared_ptr<const DeltaRetiredExtents> decoded;
+  ASSERT_TRUE(DeltaRetiredExtents::Decode(encoded, &decoded));
+  ASSERT_EQ(4096U, decoded->retired_bytes);
+  std::string key(28, '\0');
+  key[15] = 1;
+  key[18] = 2;
+  key[27] = char(255);
+  ASSERT_NE(nullptr, decoded->Find(key));
+  key[15] = 2;
+  ASSERT_EQ(nullptr, decoded->Find(key));
+
+  FileMetaData file;
+  file.fd = FileDescriptor(902, 0, 8192, 1, 5);
+  file.epoch_number = 1;
+  file.smallest = InternalKey(key, 5, kTypeValue);
+  file.largest = file.smallest;
+  file.delta_role = DeltaFileRole::kData;
+  file.delta_retired_extents = decoded;
+  VersionEdit edit;
+  edit.AddFile(0, file);
+  std::string manifest;
+  ASSERT_TRUE(edit.EncodeTo(&manifest));
+  VersionEdit parsed;
+  ASSERT_OK(parsed.DecodeFrom(manifest));
+  ASSERT_NE(nullptr, parsed.GetNewFiles().front().second.delta_retired_extents);
+  ASSERT_EQ(1U, parsed.GetNewFiles().front().second.delta_retired_extents->count());
+  auto invalid = manifest;
+  const std::string tag(1, static_cast<char>(NewFileCustomTag::kDeltaRetiredExtents));
+  ASSERT_NE(std::string::npos, invalid.find(tag));
+}
+
 TEST_F(VersionEditTest, EncodeDecode) {
   static const uint64_t kBig = 1ull << 50;
   static const uint32_t kBig32Bit = 1ull << 30;

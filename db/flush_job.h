@@ -87,6 +87,14 @@ class FlushJob {
              FileMetaData* file_meta = nullptr,
              bool* switched_to_mempurge = nullptr);
   void Cancel();
+  std::vector<uint64_t> GetOutputFileNumbers() const {
+    std::vector<uint64_t> numbers;
+    if (meta_.fd.GetFileSize()) numbers.push_back(meta_.fd.GetNumber());
+    for (const auto& output : extra_data_outputs_)
+      if (output.first.fd.GetFileSize()) numbers.push_back(output.first.fd.GetNumber());
+    if (consume_meta_.fd.GetFileSize()) numbers.push_back(consume_meta_.fd.GetNumber());
+    return numbers;
+  }
   const autovector<MemTable*>& GetMemTables() const { return mems_; }
 
   std::list<std::unique_ptr<FlushJobInfo>>* GetCommittedFlushJobsInfo() {
@@ -126,6 +134,8 @@ class FlushJob {
   // The rate limiter priority (io_priority) is determined dynamically here.
   Env::IOPriority GetRateLimiterPriorityForWrite();
   std::unique_ptr<FlushJobInfo> GetFlushJobInfo() const;
+  std::unique_ptr<FlushJobInfo> GetFlushJobInfo(
+      const FileMetaData& meta, const TableProperties& properties) const;
 
   const std::string& dbname_;
   const std::string db_id_;
@@ -179,6 +189,9 @@ class FlushJob {
 
   // Variables below are set by PickMemTable():
   FileMetaData meta_;
+  std::vector<std::pair<FileMetaData, TableProperties>> extra_data_outputs_;
+  FileMetaData consume_meta_;
+  TableProperties consume_properties_;
   autovector<MemTable*> mems_;
   VersionEdit* edit_;
   Version* base_;

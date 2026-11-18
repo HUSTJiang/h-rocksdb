@@ -10,6 +10,7 @@
 #pragma once
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <utility>
@@ -19,6 +20,7 @@
 #include "db/blob/blob_file_garbage.h"
 #include "db/cudesc_fence.h"
 #include "db/dbformat.h"
+#include "db/delta_retired_extents.h"
 #include "db/wal_edit.h"
 #include "memory/arena.h"
 #include "port/malloc.h"
@@ -118,7 +120,13 @@ enum NewFileCustomTag : uint32_t {
   // Forward incompatible (aka unignorable) fields
   kPathId,
   kSstFilePlacement,
+  kDeltaFileRole,
+  kDeltaRetiredExtents,
 };
+
+// A consume file contains native exact Deletes only. Its sequence range can
+// overlap a sibling DATA file, so readers must merge them by internal key.
+enum class DeltaFileRole : uint8_t { kMixed = 0, kData = 1, kConsume = 2 };
 
 class VersionSet;
 
@@ -251,6 +259,10 @@ struct FileMetaData {
   // Runtime-only snapshot frontier processed for bottommost reclamation.
   // A Version-wide marker can miss files pending in concurrent jobs.
   SequenceNumber bottommost_reclaim_snapshot = 0;
+  uint64_t delta_reclaimable_bytes = 0;
+  uint64_t delta_reclaim_probe_number = 0;
+  SequenceNumber delta_reclaim_probe_frontier = 0;
+  SequenceNumber delta_reclaim_probe_snapshot = 0;
 
   FileSampledStats stats;
 
@@ -269,6 +281,8 @@ struct FileMetaData {
   uint64_t raw_key_size = 0;    // total uncompressed key size.
   uint64_t raw_value_size = 0;  // total uncompressed value size.
   uint64_t num_range_deletions = 0;
+  DeltaFileRole delta_role = DeltaFileRole::kMixed;
+  std::shared_ptr<const DeltaRetiredExtents> delta_retired_extents;
   // This is computed during Flush/Compaction, and is added to
   // `compensated_file_size`. Currently, this estimates the size of keys in the
   // next level covered by range tombstones in this file.
@@ -448,6 +462,7 @@ struct FileMetaData {
     usage += smallest.size() + largest.size() + file_checksum.size() +
              file_checksum_func_name.size();
     usage += cudesc_column_fences.capacity() * sizeof(CudescColumnCuFence);
+    if (delta_retired_extents) usage += delta_retired_extents->MemoryUsage();
     return usage;
   }
 };
@@ -644,6 +659,14 @@ class VersionEdit {
            (f.fd.smallest_seqno <= f.fd.non_zero_smallest_seqno &&
             f.fd.non_zero_smallest_seqno <= f.fd.largest_seqno));
     new_files_.emplace_back(level, f);
+    // Compaction marks, Version references, and table-cache ownership belong
+    // to the source metadata. The replacement acquires its own reader ref in
+    // VersionBuilder, as it does for field-wise AddFile().
+    new_files_.back().second.refs = 0;
+    new_files_.back().second.being_compacted = false;
+    new_files_.back().second.table_reader_handle = nullptr;
+    new_files_.back().second.fd.table_reader = nullptr;
+    new_files_.back().second.lazy_reader_pin = false;
     TEST_SYNC_POINT_CALLBACK("FileMetaData::FileMetaData",
                              &new_files_.back().second);
     if (!HasLastSequence() || f.fd.largest_seqno > GetLastSequence()) {

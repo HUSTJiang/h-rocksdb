@@ -391,7 +391,8 @@ class MemTable {
   // REQUIRES: external synchronization to prevent simultaneous
   // operations on the same MemTable (unless this Memtable is immutable).
   uint64_t num_entries() const {
-    return num_entries_.load(std::memory_order_relaxed);
+    const auto total = num_entries_.load(std::memory_order_relaxed);
+    return total - std::min(total, table_->ReclaimedDeltaEntries());
   }
 
   // Get total number of deletes in the mem table.
@@ -402,7 +403,8 @@ class MemTable {
   }
 
   uint64_t get_data_size() const {
-    return data_size_.load(std::memory_order_relaxed);
+    const auto total = data_size_.load(std::memory_order_relaxed);
+    return total - std::min(total, table_->ReclaimedDeltaBytes());
   }
 
   // Dynamically change the memtable's capacity. If set below the current usage,
@@ -553,14 +555,32 @@ class MemTable {
 
   void SetFlushJobInfo(std::unique_ptr<FlushJobInfo>&& info) {
     flush_job_info_ = std::move(info);
+    extra_flush_job_info_.clear();
+  }
+
+  void AddFlushJobInfo(std::unique_ptr<FlushJobInfo>&& info) {
+    extra_flush_job_info_.push_back(std::move(info));
   }
 
   std::unique_ptr<FlushJobInfo> ReleaseFlushJobInfo() {
-    return std::move(flush_job_info_);
+    if (flush_job_info_) return std::move(flush_job_info_);
+    if (extra_flush_job_info_.empty()) return nullptr;
+    auto info = std::move(extra_flush_job_info_.back());
+    extra_flush_job_info_.pop_back();
+    return info;
   }
 
   // Returns a heuristic flush decision
   bool ShouldFlushNow();
+  MemTableRep::DeltaPayloadReclaimResult ReclaimDeltaPayload(
+      void* context, MemTableRep::DeltaPayloadSafe safe,
+      MemTableRep::DeltaPayloadPublish publish,
+      MemTableRep::DeltaPayloadPublished published) {
+    return table_->ReclaimDeltaPayload(context, safe, publish, published);
+  }
+  uint64_t ReusableDeltaPayloadBytes() const {
+    return table_->ReusableDeltaPayloadBytes();
+  }
 
   void ConstructFragmentedRangeTombstones();
 
@@ -674,6 +694,7 @@ class MemTable {
 
   // Flush job info of the current memtable.
   std::unique_ptr<FlushJobInfo> flush_job_info_;
+  std::vector<std::unique_ptr<FlushJobInfo>> extra_flush_job_info_;
 
   // Updates flush_state_ using ShouldFlushNow()
   void UpdateFlushState();

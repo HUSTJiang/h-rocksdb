@@ -25,6 +25,15 @@ DEFINE_SYNC_AND_ASYNC(Status, TableCache::MultiGet)
   TableReader* t = fd.table_reader;
   MultiGetRange table_range(*mget_range, mget_range->begin(),
                             mget_range->end());
+  if (file_meta.delta_retired_extents) {
+    for (auto iter = table_range.begin(); iter != table_range.end(); ++iter)
+      if (file_meta.delta_retired_extents->Find(iter->ukey_with_ts))
+        table_range.SkipKey(iter);
+    if (table_range.empty()) {
+      if (handle != nullptr) cache_.Release(handle);
+      CO_RETURN Status::OK();
+    }
+  }
   if (handle != nullptr && t == nullptr) {
     t = cache_.Value(handle);
   }

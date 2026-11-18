@@ -18,7 +18,9 @@
 #include "db/blob/blob_file_builder.h"
 #include "db/compaction/compaction_iterator.h"
 #include "db/dbformat.h"
+#include "db/delta_file_role.h"
 #include "db/delta_consume_projection.h"
+#include "db/delta_memtable_reclaim.h"
 #include "db/event_helpers.h"
 #include "db/internal_stats.h"
 #include "db/merge_helper.h"
@@ -158,211 +160,7 @@ class DeltaFlushNoOlderData {
   Slice blocker_first_, blocker_last_;
 };
 
-// A Delta flush already has the authoritative consume spans for all input
-// memtables. A terminal consume older than every retained snapshot makes its
-// covered values unobservable after materialization, even when a GC job holds
-// its own synthetic snapshot. Newer consumes remain verbatim.
-// Keep this filter local to one BuildTable call.
-class DeltaMemtableReclaimFilter {
- public:
-  using Run = MemTableRep::ConsumeRun;
-  DeltaMemtableReclaimFilter(const std::vector<Run>* runs,
-                             const std::vector<SequenceNumber>& snapshots,
-                             SnapshotChecker* snapshot_checker,
-                             SequenceNumber job_snapshot,
-                             bool bytewise_key_order)
-      : snapshots_(snapshots),
-        snapshot_checker_(snapshot_checker),
-        bytewise_key_order_(bytewise_key_order) {
-    if (runs == nullptr || runs->empty()) return;
-    if (!snapshots.empty())
-      oldest_snapshot_ = *std::min_element(snapshots.begin(), snapshots.end());
-    if (snapshot_checker_ && (!snapshot_checker_->UseCustomJobSnapshot() ||
-                              !snapshot_checker_->HasStableTerminalKeyStates()))
-      return;
-    frontier_ = snapshot_checker_ ? job_snapshot : kMaxSequenceNumber;
-    for (const auto& run : *runs) {
-      if (run.first > run.last || run.sequence >= oldest_snapshot_ ||
-          !DeltaConsumeVisibleInSnapshots(run.sequence, snapshots_,
-                                          snapshot_checker_) ||
-          (snapshot_checker_ &&
-           snapshot_checker_->GetKeyState(run.sequence, frontier_) !=
-               KeyState::kCommittedAndInJobSnapshot))
-        continue;
-      safe_runs_.push_back(run);
-      has_kind_[run.affine] = true;
-    }
-    // FlushJob passes spans in native key order after OrderDeltaConsumeSpans
-    // validates their disjoint ranges. Keep that order for the DATA sweep;
-    // build only the identity permutation needed by CanElide and fallback
-    // lookups.
-    identity_order_.resize(safe_runs_.size());
-    for (size_t n = 0; n < safe_runs_.size(); ++n) identity_order_[n] = n;
-    std::sort(
-        identity_order_.begin(), identity_order_.end(),
-        [&](size_t a, size_t b) { return Less(safe_runs_[a], safe_runs_[b]); });
-    enabled_ = !safe_runs_.empty();
-  }
-  bool enabled() const { return enabled_; }
-  bool CanElide(const Run& run) const {
-    if (snapshot_checker_) {
-      // Freeze eligibility before the data channel: a later successful CSN
-      // lookup must not erase a Delete after its Unknown Value was emitted.
-      const auto safe =
-          std::lower_bound(identity_order_.begin(), identity_order_.end(), run,
-                           [&](size_t index, const Run& target) {
-                             return Less(safe_runs_[index], target);
-                           });
-      if (safe == identity_order_.end() ||
-          Identity(safe_runs_[*safe], run) != 0 ||
-          safe_runs_[*safe].sequence != run.sequence ||
-          safe_runs_[*safe].first != run.first ||
-          safe_runs_[*safe].last != run.last)
-        return false;
-    }
-    return enabled_ && !blocked_ && run.first <= run.last &&
-           run.sequence < oldest_snapshot_ &&
-           DeltaConsumeVisibleInSnapshots(run.sequence, snapshots_,
-                                          snapshot_checker_) &&
-           (!snapshot_checker_ ||
-            snapshot_checker_->GetKeyState(run.sequence, frontier_) ==
-                KeyState::kCommittedAndInJobSnapshot);
-  }
-  bool Drop(const Slice& key, SequenceNumber data_sequence) {
-    if (!enabled_ || key.size() != 28) return false;
-    if (!bytewise_key_order_) return DropByIdentity(key, data_sequence);
-    if (has_last_key_ &&
-        key.compare(Slice(last_key_.data(), last_key_.size())) < 0) {
-      const auto candidate =
-          std::lower_bound(safe_runs_.begin(), safe_runs_.end(), key,
-                           [&](const Run& run, const Slice& target) {
-                             return CompareBoundary(run, true, target) < 0;
-                           });
-      coverage_cursor_ = size_t(candidate - safe_runs_.begin());
-    }
-    memcpy(last_key_.data(), key.data(), key.size());
-    has_last_key_ = true;
 
-    while (coverage_cursor_ < safe_runs_.size() &&
-           CompareBoundary(safe_runs_[coverage_cursor_], true, key) < 0) {
-      ++coverage_cursor_;
-      TEST_SYNC_POINT_CALLBACK(
-          "DeltaMemtableReclaimFilter::CoverageIndexAdvance", nullptr);
-    }
-    for (size_t n = coverage_cursor_; n < safe_runs_.size(); ++n) {
-      const auto& run = safe_runs_[n];
-      if (CompareBoundary(run, false, key) > 0) break;
-      if (CompareBoundary(run, true, key) < 0 || !Covers(run, key) ||
-          run.sequence <= data_sequence)
-        continue;
-      if (snapshot_checker_ &&
-          snapshot_checker_->GetKeyState(data_sequence, frontier_) !=
-              KeyState::kCommittedAndInJobSnapshot) {
-        blocked_ = true;
-        return false;
-      }
-      TEST_SYNC_POINT_CALLBACK("DeltaMemtableReclaimFilter::CoverageCandidate",
-                               nullptr);
-      TEST_SYNC_POINT_CALLBACK("BuildTable::DeltaMemtableReclaim", nullptr);
-      return true;
-    }
-    return false;
-  }
-
- private:
-  bool DropByIdentity(const Slice& key, SequenceNumber data_sequence) {
-    const uint32_t offset = Offset(key);
-    Run lookup;
-    memcpy(lookup.cu.data(), key.data(), 16);
-    memcpy(lookup.event.data(), key.data() + 20, lookup.event.size());
-    for (unsigned kind = 0; kind < 2; ++kind) {
-      if (!has_kind_[kind]) continue;
-      lookup.affine = kind != 0;
-      if (lookup.affine) {
-        const uint64_t label = lookup.EventAt(0) - offset;
-        for (unsigned n = 0; n < 8; ++n)
-          lookup.event[n] = char(label >> (56 - 8 * n));
-      }
-      const auto begin =
-          std::lower_bound(identity_order_.begin(), identity_order_.end(),
-                           lookup, [&](size_t index, const Run& target) {
-                             return Identity(safe_runs_[index], target) < 0;
-                           });
-      for (auto run = begin; run != identity_order_.end() &&
-                             Identity(safe_runs_[*run], lookup) == 0;
-           ++run) {
-        const auto& candidate = safe_runs_[*run];
-        if (candidate.sequence <= data_sequence) break;
-        if (offset < candidate.first || offset > candidate.last) continue;
-        if (snapshot_checker_ &&
-            snapshot_checker_->GetKeyState(data_sequence, frontier_) !=
-                KeyState::kCommittedAndInJobSnapshot) {
-          blocked_ = true;
-          return false;
-        }
-        TEST_SYNC_POINT_CALLBACK("BuildTable::DeltaMemtableReclaim", nullptr);
-        return true;
-      }
-    }
-    return false;
-  }
-  static int Identity(const Run& a, const Run& b) {
-    const int cu = memcmp(a.cu.data(), b.cu.data(), 16);
-    if (cu) return cu;
-    if (a.affine != b.affine) return a.affine ? 1 : -1;
-    return memcmp(a.event.data(), b.event.data(), 8);
-  }
-  static bool Less(const Run& a, const Run& b) {
-    const int order = Identity(a, b);
-    if (order) return order < 0;
-    if (a.sequence != b.sequence) return a.sequence > b.sequence;
-    return a.first < b.first;
-  }
-  static uint32_t Offset(const Slice& key) {
-    return (uint32_t(uint8_t(key[16])) << 24) |
-           (uint32_t(uint8_t(key[17])) << 16) |
-           (uint32_t(uint8_t(key[18])) << 8) | uint8_t(key[19]);
-  }
-  static int CompareBoundary(const Run& run, bool last, const Slice& key) {
-    const int cu = memcmp(run.cu.data(), key.data(), run.cu.size());
-    if (cu) return cu;
-    const uint32_t run_offset = last ? run.last : run.first;
-    const uint32_t key_offset = Offset(key);
-    if (run_offset != key_offset) return run_offset < key_offset ? -1 : 1;
-    char event[8];
-    if (run.affine)
-      run.EncodeEventAt(event, run_offset);
-    else
-      memcpy(event, run.event.data(), sizeof(event));
-    return memcmp(event, key.data() + 20, sizeof(event));
-  }
-  static bool Covers(const Run& run, const Slice& key) {
-    const uint32_t offset = Offset(key);
-    if (offset < run.first || offset > run.last) return false;
-    char event[8];
-    if (run.affine)
-      run.EncodeEventAt(event, offset);
-    else
-      memcpy(event, run.event.data(), sizeof(event));
-    return memcmp(event, key.data() + 20, sizeof(event)) == 0;
-  }
-  const std::vector<SequenceNumber>& snapshots_;
-  SnapshotChecker* const snapshot_checker_;
-  const bool bytewise_key_order_;
-  SequenceNumber frontier_ = kMaxSequenceNumber;
-  SequenceNumber oldest_snapshot_ = kMaxSequenceNumber;
-  std::vector<Run> safe_runs_;
-  // FlushJob validates these spans with OrderDeltaConsumeSpans before this
-  // filter is built. Its non-overlapping native-key envelopes let the data
-  // sweep advance this vector once instead of rescanning every event's full
-  // consume history for every value. Identity lookup uses a sorted permutation
-  // so the run vector itself needs only one additional size_t per safe span.
-  std::vector<size_t> identity_order_;
-  size_t coverage_cursor_ = 0;
-  std::array<char, 28> last_key_{};
-  bool has_kind_[2] = {false, false};
-  bool enabled_ = false, blocked_ = false, has_last_key_ = false;
-};
 }  // namespace
 
 class TableFactory;
@@ -398,7 +196,9 @@ Status BuildTable(
     uint64_t* memtable_garbage_bytes,
     const std::vector<MemTableRep::ConsumeRun>* consume_spans,
     bool delta_reclaim_covers_older_memtables,
-    uint64_t delta_folded_consume_entries) {
+    uint64_t delta_folded_consume_entries,
+    DeltaMemtableReclaimFilter* shared_reclaim_filter, bool delta_data_only,
+    uint64_t* delta_output_bytes) {
   assert((tboptions.column_family_id ==
           TablePropertiesCollectorFactory::Context::kUnknownColumnFamily) ==
          tboptions.column_family_name.empty());
@@ -413,6 +213,7 @@ Status BuildTable(
       /*enable_hash=*/paranoid_file_checks);
   Status s;
   meta->fd.file_size = 0;
+  if (delta_output_bytes) *delta_output_bytes = 0;
   iter->SeekToFirst();
   std::unique_ptr<CompactionRangeDelAggregator> range_del_agg(
       new CompactionRangeDelAggregator(&tboptions.internal_comparator,
@@ -542,11 +343,13 @@ Status BuildTable(
             : nullptr);
 
     const std::atomic<bool> kManualCompactionCanceledFalse{false};
-    std::unique_ptr<DeltaMemtableReclaimFilter> reclaim_filter;
-    if (consume_spans != nullptr && !consume_spans->empty()) {
-      reclaim_filter = std::make_unique<DeltaMemtableReclaimFilter>(
+    std::unique_ptr<DeltaMemtableReclaimFilter> owned_reclaim_filter;
+    auto* reclaim_filter = shared_reclaim_filter;
+    if (!reclaim_filter && consume_spans != nullptr && !consume_spans->empty()) {
+      owned_reclaim_filter = std::make_unique<DeltaMemtableReclaimFilter>(
           consume_spans, snapshots, snapshot_checker, job_snapshot,
           ucmp == BytewiseComparator());
+      reclaim_filter = owned_reclaim_filter.get();
     }
 
     CompactionIterator c_iter(
@@ -574,7 +377,7 @@ Status BuildTable(
 
     if (reclaim_filter && reclaim_filter->enabled()) {
       c_iter.SetDeltaMemtableReclaimPredicate(
-          reclaim_filter.get(),
+          reclaim_filter,
           [](void* context, const Slice& user_key,
              SequenceNumber data_sequence) {
             return static_cast<DeltaMemtableReclaimFilter*>(context)->Drop(
@@ -601,29 +404,38 @@ Status BuildTable(
     uint64_t direct_consume_entries = 0;
     if (consume_spans != nullptr && !consume_spans->empty()) {
       // Resolve the data channel before publishing consumes. Covered Values
-      // are filtered by exact identity/sequence, and any retained non-Value
-      // or unknown transaction state prevents consume elision. Never call
+      // are filtered by exact identity/sequence; retained non-Values block
+      // their CU and unknown DATA blocks its exact run's elision. Never call
       // SeekToFirst twice: it advances CompactionIterator's version state.
       const bool has_data = c_iter.Valid();
       if (has_data) builder->DisableDeltaConsumeCoverageHints();
-      bool only_values = true;
       for (; s.ok() && c_iter.Valid(); c_iter.Next()) {
         const Slice& key = c_iter.key();
         const Slice& value = c_iter.value();
         const ParsedInternalKey& ikey = c_iter.ikey();
-        only_values &= ikey.type == kTypeValue;
+        if (ioptions.user_key_has_db_rel_meta)
+          DBRelMetaEntry::AppendIfNew(collected_db_rel_metas, ikey.user_key);
+        if (ikey.type != kTypeValue && reclaim_filter)
+          reclaim_filter->RetainNonValue(ikey.user_key);
         s = output_validator.Add(key, value);
         if (!s.ok()) break;
-        builder->Add(key, value);
+        if (delta_data_only)
+          builder->Add(key, value);
+        else
+          builder->AddDeltaDataChannel(key, value);
+        if (delta_output_bytes) *delta_output_bytes = builder->EstimatedFileSize();
         s = meta->UpdateBoundaries(key, value, ikey.sequence, ikey.type);
         if (!s.ok()) break;
       }
       std::vector<std::string> consume_validator_keys;
       // Count the original input before terminal history folding or elision.
-      direct_consume_entries += delta_folded_consume_entries;
-      for (const auto& span : *consume_spans)
-        direct_consume_entries += uint64_t(span.last) - span.first + 1;
+      if (!delta_data_only) {
+        direct_consume_entries += delta_folded_consume_entries;
+        for (const auto& span : *consume_spans)
+          direct_consume_entries += uint64_t(span.last) - span.first + 1;
+      }
       for (const auto& span : *consume_spans) {
+        if (delta_data_only) break;
         // The separate consume channel bypasses CompactionIterator's aborted
         // record filter. An aborted Delete has never hidden a committed Value
         // for any valid reader, including a retained snapshot or recovery.
@@ -639,7 +451,7 @@ Status BuildTable(
         for (unsigned n = 0; n < 4; ++n)
           user[16 + n] = char(span.first >> (24 - n * 8));
         span.EncodeEventAt(user.data() + 20, span.first);
-        if (s.ok() && only_values && no_older_data && reclaim_filter &&
+        if (s.ok() && no_older_data && reclaim_filter &&
             reclaim_filter->CanElide(span)) {
           const Slice first(user.data(), user.size());
           bool absent;
@@ -669,6 +481,9 @@ Status BuildTable(
             : builder->AddConsumeSpan(cu, event, span.sequence,
                                       span.first, span.last);
         if (!s.ok()) break;
+        if (ioptions.user_key_has_db_rel_meta)
+          DBRelMetaEntry::AppendIfNew(collected_db_rel_metas,
+                                      Slice(user.data(), user.size()));
         InternalKey first_key(Slice(user.data(), user.size()), span.sequence,
                               kTypeDeletion);
         const std::string first_encoded = first_key.Encode().ToString();
@@ -719,6 +534,8 @@ Status BuildTable(
         const Slice& key = c_iter.key();
         const Slice& value = c_iter.value();
         const ParsedInternalKey& ikey = c_iter.ikey();
+        if (ioptions.user_key_has_db_rel_meta)
+          DBRelMetaEntry::AppendIfNew(collected_db_rel_metas, ikey.user_key);
         s = output_validator.Add(key, value);
         if (!s.ok()) break;
         bool is_consume = false;
@@ -781,6 +598,7 @@ Status BuildTable(
           builder->ObserveDeltaDataKey(ExtractUserKey(key));
           builder->AddOrdinary(key, value);
         }
+        if (delta_output_bytes) *delta_output_bytes = builder->EstimatedFileSize();
         s = meta->UpdateBoundaries(key, value, ikey.sequence, ikey.type);
         if (!s.ok()) break;
         if (skipped_exact_span) {
@@ -817,6 +635,7 @@ Status BuildTable(
         break;
       }
       builder->Add(key, value);
+      if (delta_output_bytes) *delta_output_bytes = builder->EstimatedFileSize();
 
       s = meta->UpdateBoundaries(key, value, ikey.sequence, ikey.type);
       if (!s.ok()) {
@@ -909,6 +728,10 @@ Status BuildTable(
       assert(meta->fd.GetFileSize() > 0);
       tp = builder
                ->GetTableProperties();  // refresh now that builder is finished
+      if (ioptions.enable_delta_local_lifecycle &&
+          tboptions.internal_comparator.user_comparator() == BytewiseComparator()) {
+        meta->delta_role = DeltaRoleFromProperties(tp);
+      }
       if (tp.num_range_deletions == 0) {
         const auto fence_it =
             tp.user_collected_properties.find("cudesc.column_cu_fences");

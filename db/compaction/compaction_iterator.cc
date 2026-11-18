@@ -1044,14 +1044,12 @@ void CompactionIterator::NextFromInput() {
 
       ++iter_stats_.num_record_drop_hidden;  // rule (A)
       AdvanceInputIter();
-    } else if ((compaction_ != nullptr || no_older_data_for_reclaim_ ||
-                no_older_data_predicate_ != nullptr) &&
+    } else if ((compaction_ != nullptr || no_older_data_predicate_ != nullptr) &&
                (ikey_.type == kTypeDeletion ||
                 (ikey_.type == kTypeDeletionWithTimestamp &&
                  cmp_with_history_ts_low_ < 0)) &&
                DefinitelyInSnapshot(ikey_.sequence, earliest_snapshot_) &&
-               (no_older_data_for_reclaim_ ||
-                (no_older_data_predicate_ &&
+               ((no_older_data_predicate_ &&
                  no_older_data_predicate_(no_older_data_context_,
                                           ikey_.user_key, ikey_.sequence)) ||
                 (compaction_ && compaction_->KeyNotExistsBeyondOutputLevel(
@@ -1432,7 +1430,7 @@ void CompactionIterator::PrepareOutput() {
     //
     // Can we do the same for levels above bottom level as long as
     // KeyNotExistsBeyondOutputLevel() return true?
-    if (Valid() && compaction_ != nullptr &&
+    if (Valid() && compaction_ != nullptr && !preserve_delta_sequences_ &&
         !compaction_->allow_ingest_behind() && bottommost_level_ &&
         KeyCommitted(ikey_.sequence) &&
         DefinitelyInSnapshot(ikey_.sequence, earliest_snapshot_) &&

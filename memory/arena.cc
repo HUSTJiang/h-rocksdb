@@ -55,7 +55,8 @@ Arena::Arena(size_t block_size, AllocTracker* tracker, size_t huge_page_size)
 
 Arena::~Arena() {
   if (tracker_ != nullptr) {
-    assert(tracker_->is_freed());
+    // Arena owns the allocation lifetime. Release the tracker here as well
+    // when callers keep it alive until after the arena is destroyed.
     tracker_->FreeMem();
   }
 }

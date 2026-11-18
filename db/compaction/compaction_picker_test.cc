@@ -253,6 +253,79 @@ TEST_F(CompactionPickerTest, Level0Trigger) {
   ASSERT_EQ(2U, compaction->input(0, 1)->fd.GetNumber());
 }
 
+TEST_F(CompactionPickerTest,
+       DeltaConsumeMaintenanceAvoidsRepeatedLargeHistory) {
+  ioptions_.enable_delta_local_lifecycle = true;
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.level0_slowdown_writes_trigger = 20;
+  for (unsigned small_files : {3U, 4U}) {
+    NewVersionStorage(6, kCompactionStyleLevel);
+    Add(0, 1, "100", "900", 64U << 20);
+    file_map_[1].first->delta_role = DeltaFileRole::kConsume;
+    for (unsigned n = 0; n < small_files; ++n) {
+      Add(0, n + 2, "100", "900", 1024);
+      file_map_[n + 2].first->delta_role = DeltaFileRole::kConsume;
+    }
+    UpdateVersionStorageInfo();
+    std::unique_ptr<Compaction> compaction(
+        level_compaction_picker.PickCompaction(cf_name_, mutable_cf_options_,
+                                               mutable_db_options_,
+                                               vstorage_.get(), &log_buffer_));
+    if (small_files == 3) {
+      ASSERT_FALSE(vstorage_->DeltaConsumeCompactionPending());
+      ASSERT_FALSE(compaction);
+    } else {
+      ASSERT_TRUE(compaction);
+      ASSERT_EQ(0, compaction->output_level());
+      ASSERT_TRUE(compaction->delta_consume_compaction());
+      ASSERT_EQ(4U, compaction->num_input_files(0));
+      for (size_t n = 0; n < compaction->num_input_files(0); ++n)
+        ASSERT_NE(1U, compaction->input(0, n)->fd.GetNumber());
+      level_compaction_picker.ReleaseCompactionFiles(compaction.get(),
+                                                     Status::OK());
+    }
+  }
+}
+
+TEST_F(CompactionPickerTest, DeltaConsumeMaintenanceBoundsPressureAndJobBytes) {
+  ioptions_.enable_delta_local_lifecycle = true;
+  mutable_cf_options_.level0_file_num_compaction_trigger = 2;
+  mutable_cf_options_.level0_slowdown_writes_trigger = 4;
+  NewVersionStorage(6, kCompactionStyleLevel);
+  for (unsigned n = 0; n < 4; ++n) {
+    Add(0, n + 1, "100", "900", uint64_t{1024} << (n * 4));
+    file_map_[n + 1].first->delta_role = DeltaFileRole::kConsume;
+  }
+  UpdateVersionStorageInfo();
+  {
+    std::unique_ptr<Compaction> compaction(
+        level_compaction_picker.PickCompaction(cf_name_, mutable_cf_options_,
+                                               mutable_db_options_,
+                                               vstorage_.get(), &log_buffer_));
+    ASSERT_TRUE(compaction);
+    ASSERT_EQ(2U, compaction->num_input_files(0));
+    ASSERT_EQ(1U, compaction->input(0, 0)->fd.GetNumber());
+    ASSERT_EQ(2U, compaction->input(0, 1)->fd.GetNumber());
+    level_compaction_picker.ReleaseCompactionFiles(compaction.get(),
+                                                   Status::OK());
+  }
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.max_compaction_bytes = 2U << 20;
+  NewVersionStorage(6, kCompactionStyleLevel);
+  for (unsigned n = 0; n < 4; ++n) {
+    Add(0, n + 1, "100", "900", 1U << 20);
+    file_map_[n + 1].first->delta_role = DeltaFileRole::kConsume;
+  }
+  UpdateVersionStorageInfo();
+  std::unique_ptr<Compaction> compaction(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_TRUE(compaction);
+  ASSERT_EQ(2U, compaction->num_input_files(0));
+  level_compaction_picker.ReleaseCompactionFiles(compaction.get(),
+                                                 Status::OK());
+}
+
 TEST_F(CompactionPickerTest, Level1Trigger) {
   NewVersionStorage(6, kCompactionStyleLevel);
   Add(1, 66U, "150", "200", 1000000000U);

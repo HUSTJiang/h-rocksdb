@@ -599,7 +599,8 @@ Status BlockBasedTableFactory::NewTableReader(
 TableBuilder* BlockBasedTableFactory::NewTableBuilder(
     const TableBuilderOptions& table_builder_options,
     WritableFileWriter* file) const {
-  if (table_builder_options.ioptions.memtable_factory->IsInstanceOf(
+  if (table_builder_options.delta_consume_only ||
+      table_builder_options.ioptions.memtable_factory->IsInstanceOf(
           DeltaCuMemTableFactory::kClassName()))
     return NewDeltaCuTableBuilder(table_options_, table_builder_options, file);
   return new BlockBasedTableBuilder(table_options_, table_builder_options,

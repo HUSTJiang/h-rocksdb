@@ -121,13 +121,20 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   bool IsSecondary() const { return is_secondary_; }
 
   inline bool IsInSnapshot(SequenceNumber unprepare_seq,
-                           CommitSequenceNumber snap_csn) const {
+                           CommitSequenceNumber snap_csn,
+                           CommitSequenceNumber* terminal_outcome = nullptr) const {
     CommitSequenceNumber csn;
+    if (terminal_outcome) *terminal_outcome = COMMITSEQNO_INVALID;
     Status s = const_cast<CSNLOGCtlData*>(&db_impl_->lsn_csn_log_)
                    ->CSNLogGetCommitSeqNo(unprepare_seq, csn);
+    TEST_SYNC_POINT("GaussdbTxnReadCallback::CsnlogLookup");
     assert(s.ok());
 
     assert(CSNIsValid(csn));
+    if (terminal_outcome && s.ok() && !is_secondary_ &&
+        (CSNIsCommitted(csn) || CSNIsAborted(csn))) {
+      *terminal_outcome = csn;
+    }
     if (CSNIsAborted(csn)) {
       return false;
     } else if (CSNIsFrozen(csn)) {
@@ -293,6 +300,7 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   friend class GaussdbTxnCommitPreReleaseCallback;
   friend class GaussdbTxnWritePreReleaseCallback;
   friend class GaussdbTxnSnapshotChecker;
+  friend class DBBasicTest_PublishedSpanCacheBusyFallsBackToCsnlog_Test;
 
   Transaction* BeginTransactionImpl(const WriteOptions& write_options,
                                     const TransactionOptions& txn_options,

@@ -239,6 +239,15 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
       PutVarint32(dst, NewFileCustomTag::kSstFilePlacement);
       PutLengthPrefixedSlice(dst, std::string(1, static_cast<char>(f.sst_file_placement)));
     }
+    if (f.delta_role != DeltaFileRole::kMixed) {
+      PutVarint32(dst, NewFileCustomTag::kDeltaFileRole);
+      const char role = static_cast<char>(f.delta_role);
+      PutLengthPrefixedSlice(dst, Slice(&role, 1));
+    }
+    if (f.delta_retired_extents) {
+      PutVarint32(dst, NewFileCustomTag::kDeltaRetiredExtents);
+      PutLengthPrefixedSlice(dst, f.delta_retired_extents->Encode());
+    }
     if (f.oldest_blob_file_number != kInvalidBlobFileNumber) {
       PutVarint32(dst, NewFileCustomTag::kOldestBlobFileNumber);
       std::string oldest_blob_file_number;
@@ -442,6 +451,19 @@ const char* VersionEdit::DecodeNewFile4From(Slice* input) {
             return "invalid oldest blob file number";
           }
           break;
+        case kDeltaRetiredExtents:
+          if (f.delta_retired_extents ||
+              !DeltaRetiredExtents::Decode(field, &f.delta_retired_extents))
+            return "invalid Delta retired extents";
+          f.delta_reclaimable_bytes = f.delta_retired_extents->retired_bytes;
+          break;
+        case kDeltaFileRole:
+          if (field.size() != 1 || uint8_t(field[0]) < 1 ||
+              uint8_t(field[0]) > 2) {
+            return "invalid Delta file role";
+          }
+          f.delta_role = static_cast<DeltaFileRole>(uint8_t(field[0]));
+          break;
         case kSstFilePlacement:
           if (field.size() != 1 ||
               static_cast<unsigned char>(field[0]) !=
@@ -482,6 +504,11 @@ const char* VersionEdit::DecodeNewFile4From(Slice* input) {
   } else {
     return "new-file4 entry";
   }
+  if (f.delta_retired_extents &&
+      (f.delta_role != DeltaFileRole::kData ||
+       f.delta_retired_extents->retired_bytes > file_size ||
+       f.oldest_blob_file_number != kInvalidBlobFileNumber))
+    return "Delta extent map requires a DATA pack without blobs";
   f.fd = FileDescriptor(number, path_id, file_size, smallest_seqno,
                         largest_seqno);
   new_files_.push_back(std::make_pair(level, f));
@@ -568,6 +595,19 @@ const char* VersionEdit::DecodeNewFile5From(Slice* input)
             return "invalid oldest blob file number";
           }
           break;
+        case kDeltaRetiredExtents:
+          if (f.delta_retired_extents ||
+              !DeltaRetiredExtents::Decode(field, &f.delta_retired_extents))
+            return "invalid Delta retired extents";
+          f.delta_reclaimable_bytes = f.delta_retired_extents->retired_bytes;
+          break;
+        case kDeltaFileRole:
+          if (field.size() != 1 || uint8_t(field[0]) < 1 ||
+              uint8_t(field[0]) > 2) {
+            return "invalid Delta file role";
+          }
+          f.delta_role = static_cast<DeltaFileRole>(uint8_t(field[0]));
+          break;
         case kSstFilePlacement:
           if (field.size() != 1 ||
               static_cast<unsigned char>(field[0]) !=
@@ -619,6 +659,11 @@ const char* VersionEdit::DecodeNewFile5From(Slice* input)
   } else {
     return "new-file5 entry";
   }
+  if (f.delta_retired_extents &&
+      (f.delta_role != DeltaFileRole::kData ||
+       f.delta_retired_extents->retired_bytes > file_size ||
+       f.oldest_blob_file_number != kInvalidBlobFileNumber))
+    return "Delta extent map requires a DATA pack without blobs";
   f.fd = FileDescriptor(number, path_id, file_size, smallest_seqno,
                         largest_seqno, non_zero_smallest_seqno);
   new_files_.push_back(std::make_pair(level, f));
@@ -1111,6 +1156,12 @@ std::string VersionEdit::DebugString(bool hex_key) const {
       }
       r.append("}");
     }
+    if (f.delta_retired_extents) {
+      r.append(" delta_retired_extents:");
+      AppendNumberTo(&r, f.delta_retired_extents->count());
+      r.append(" physical_debt_bytes:");
+      AppendNumberTo(&r, f.delta_retired_extents->retired_bytes);
+    }
     if (!f.cudesc_column_fences.empty()) {
       r.append(" cudesc_column_fences:");
       AppendNumberTo(&r, f.cudesc_column_fences.size());
@@ -1248,6 +1299,10 @@ std::string VersionEdit::DebugJSON(int edit_num, bool hex_key) const {
           first_group = false;
         }
         jw << "DbRelMetas" << metas_str;
+      }
+      if (f.delta_retired_extents) {
+        jw << "DeltaRetiredExtents" << f.delta_retired_extents->count();
+        jw << "DeltaPhysicalDebtBytes" << f.delta_retired_extents->retired_bytes;
       }
       if (!f.cudesc_column_fences.empty()) {
         jw << "CudescColumnFences" << f.cudesc_column_fences.size();

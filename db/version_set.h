@@ -78,6 +78,7 @@ class LookupKey;
 class MemTable;
 class Version;
 class VersionSet;
+class DeltaGetReadState;
 class WriteBufferManager;
 class MergeContext;
 class ColumnFamilySet;
@@ -209,8 +210,8 @@ struct CudescCuLevelRoute {
   };
   std::vector<ColumnRange> columns;
   // When every column in this level shares the first 16 bytes (the relation
-  // prefix), a query verifies that prefix once and binary-searches the 4-byte
-  // column field as an integer instead of doing 20-byte memcmp per step.
+  // prefix), a query verifies it once and tries a checked dense-column slot,
+  // then binary-searches the 4-byte field if needed instead of comparing 20B.
   bool single_relation = false;
   std::array<char, 16> relation{};
   std::vector<uint32_t> unknown_files;
@@ -581,6 +582,17 @@ class VersionStorageInfo {
     return level_files_brief_[level];
   }
 
+  const autovector<std::pair<int, FileMetaData*>>& DeltaReclaimFiles() const {
+    return delta_reclaim_files_;
+  }
+  bool HasDeltaConsumeFiles() const { return has_delta_consume_files_; }
+  bool DeltaConsumeCompactionPending() const {
+    return delta_consume_compaction_inputs_.size() >= 2;
+  }
+  const std::vector<FileMetaData*>& DeltaConsumeCompactionInputs() const {
+    return delta_consume_compaction_inputs_;
+  }
+
   // Key-sorted view of Index L0, populated only when complete user-key
   // boundaries are strictly disjoint. The normal L0 ordering is unchanged.
   const ROCKSDB_NAMESPACE::LevelFilesBrief& IndexL0Run() const {
@@ -775,6 +787,9 @@ class VersionStorageInfo {
   }
 
   void GenerateLevelFilesBrief();
+  bool has_delta_consume_files_ = false;
+  std::vector<FileMetaData*> delta_consume_compaction_inputs_;
+  autovector<std::pair<int, FileMetaData*>> delta_reclaim_files_;
   void GenerateLevel0NonOverlapping(bool prepare_index_l0_run);
   void GenerateL0IntervalRoute(bool prepare_l0_route);
   void GenerateLevelKeyRoutes(bool prepare_level_routes);
@@ -1049,7 +1064,8 @@ class Version {
            PinnedIteratorsManager* pinned_iters_mgr,
            bool* value_found = nullptr, bool* key_exists = nullptr,
            SequenceNumber* seq = nullptr, ReadCallback* callback = nullptr,
-           bool* is_blob = nullptr, bool do_merge = true);
+           bool* is_blob = nullptr, bool do_merge = true,
+           DeltaGetReadState* delta_read_state = nullptr);
 
   void MultiGet(const ReadOptions&, MultiGetRange* range,
                 ReadCallback* callback = nullptr);
@@ -1194,6 +1210,8 @@ class Version {
   // the filter block may already be cached, but we still do not access it such
   // that it eventually expires from the cache.
   bool IsFilterSkipped(int level, bool is_file_last_in_level = false);
+  Status GetDeltaUnified(const ReadOptions& options, const LookupKey& key,
+                         GetContext* context, DeltaGetReadState* state);
 
   // The helper function of UpdateAccumulatedStats, which may fill the missing
   // fields of file_meta from its associated TableProperties.

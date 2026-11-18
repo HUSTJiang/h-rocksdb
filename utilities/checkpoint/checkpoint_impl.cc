@@ -384,6 +384,7 @@ Status CheckpointImpl::ExportColumnFamily(
         live_file_metadata.oldest_blob_file_number =
             file_metadata.oldest_blob_file_number;
         live_file_metadata.epoch_number = file_metadata.epoch_number;
+        live_file_metadata.delta_retired_extents = file_metadata.delta_retired_extents;
         live_file_metadata.level = level_metadata.level;
         live_file_metadata.smallest = file_metadata.smallest;
         live_file_metadata.largest = file_metadata.largest;
