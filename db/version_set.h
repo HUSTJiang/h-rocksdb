@@ -599,6 +599,10 @@ class VersionStorageInfo {
     return index_l0_run_;
   }
 
+  const std::vector<ROCKSDB_NAMESPACE::LevelFilesBrief>& DeltaL0Runs() const {
+    return delta_l0_runs_;
+  }
+
   // L0 interval route for accelerated index/cudesc candidate-file selection.
   const L0IntervalRoute& L0Route() const { return l0_interval_route_; }
 
@@ -791,6 +795,7 @@ class VersionStorageInfo {
   std::vector<FileMetaData*> delta_consume_compaction_inputs_;
   autovector<std::pair<int, FileMetaData*>> delta_reclaim_files_;
   void GenerateLevel0NonOverlapping(bool prepare_index_l0_run);
+  void GenerateDeltaL0Runs();
   void GenerateL0IntervalRoute(bool prepare_l0_route);
   void GenerateLevelKeyRoutes(bool prepare_level_routes);
   void GenerateCudescCuFileRoute(bool prepare_cudesc_cu_route);
@@ -808,6 +813,7 @@ class VersionStorageInfo {
   // A short brief metadata of files per level
   autovector<ROCKSDB_NAMESPACE::LevelFilesBrief> level_files_brief_;
   ROCKSDB_NAMESPACE::LevelFilesBrief index_l0_run_;
+  std::vector<ROCKSDB_NAMESPACE::LevelFilesBrief> delta_l0_runs_;
   L0IntervalRoute l0_interval_route_;
   std::vector<LevelKeyRoute> level_key_routes_;
   CudescCuFileRoute cudesc_cu_file_route_;

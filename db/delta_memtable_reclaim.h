@@ -86,6 +86,12 @@ class DeltaMemtableReclaimFilter {
     enabled_ = !safe_runs_.empty();
   }
   bool enabled() const { return enabled_; }
+  void MergeBlockedRuns(const DeltaMemtableReclaimFilter& other) {
+    assert(blocked_runs_.size() == other.blocked_runs_.size());
+    for (size_t i = 0; i < blocked_runs_.size(); ++i) {
+      blocked_runs_[i] |= other.blocked_runs_[i];
+    }
+  }
   bool CanElide(const Run& run) const {
     // Freeze eligibility before the data channel: a later successful CSN
     // lookup must not erase a Delete after its Unknown Value was emitted.

@@ -54,9 +54,11 @@ class MergingIterator : public InternalIterator {
   MergingIterator(const InternalKeyComparator* comparator,
                   InternalIterator** children, int n, bool is_arena_mode,
                   bool prefix_seek_mode,
-                  const Slice* iterate_upper_bound = nullptr)
+                  const Slice* iterate_upper_bound = nullptr,
+                  bool delta_block_segments = false)
       : is_arena_mode_(is_arena_mode),
         prefix_seek_mode_(prefix_seek_mode),
+        delta_block_segments_(delta_block_segments),
         direction_(kForward),
         comparator_(comparator),
         current_(nullptr),
@@ -398,8 +400,31 @@ class MergingIterator : public InternalIterator {
     // For the heap modifications below to be correct, current_ must be the
     // current top of the heap.
     assert(current_ == CurrentForward());
+    bool advanced = false;
+    if (delta_block_segments_ && active_.empty()) {
+      if (!direct_data_block_) {
+        Slice fence;
+        if (current_->iter()->GetDataBlockUpperBound(&fence)) {
+          if (minHeap_.size() == 1) {
+            direct_data_block_ = true;
+          } else {
+            const auto* next = minHeap_.second_top();
+            const Slice limit = next->type == HeapItem::Type::ITERATOR
+                                    ? ExtractUserKey(next->iter.key())
+                                    : next->tombstone_pik.user_key;
+            direct_data_block_ = fence.compare(limit) < 0;
+          }
+          if (direct_data_block_) {
+            TEST_SYNC_POINT("MergingIterator::DeltaDataBlock");
+          }
+        }
+      }
+      advanced = direct_data_block_ && current_->TryNextInDataBlock();
+      if (advanced && current_->Valid()) return;
+      direct_data_block_ = false;
+    }
     // as the current points to the current record. move the iterator forward.
-    current_->Next();
+    if (!advanced) current_->Next();
     if (current_->Valid()) {
       // current is still valid after the Next() call above.  Call
       // replace_top() to restore the heap property.  When the same child
@@ -629,6 +654,8 @@ class MergingIterator : public InternalIterator {
 
   bool is_arena_mode_;
   bool prefix_seek_mode_;
+  bool delta_block_segments_;
+  bool direct_data_block_ = false;
   // Which direction is the iterator moving?
   enum Direction : uint8_t { kForward, kReverse };
   Direction direction_;
@@ -1461,6 +1488,7 @@ void MergingIterator::SwitchToBackward() {
 }
 
 void MergingIterator::ClearHeaps(bool clear_active) {
+  direct_data_block_ = false;
   minHeap_.clear();
   if (maxHeap_) {
     maxHeap_->clear();
@@ -1691,11 +1719,11 @@ InternalIterator* NewMergingIterator(const InternalKeyComparator* cmp,
 
 MergeIteratorBuilder::MergeIteratorBuilder(
     const InternalKeyComparator* comparator, Arena* a, bool prefix_seek_mode,
-    const Slice* iterate_upper_bound)
+    const Slice* iterate_upper_bound, bool delta_block_segments)
     : first_iter(nullptr), use_merging_iter(false), arena(a) {
   auto mem = arena->AllocateAligned(sizeof(MergingIterator));
   merge_iter = new (mem) MergingIterator(comparator, nullptr, 0, true,
-                                         prefix_seek_mode, iterate_upper_bound);
+      prefix_seek_mode, iterate_upper_bound, delta_block_segments);
 }
 
 MergeIteratorBuilder::~MergeIteratorBuilder() {

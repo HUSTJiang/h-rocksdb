@@ -1529,7 +1529,8 @@ class LevelIterator final : public InternalIterator {
       TruncatedRangeDelIterator**** range_tombstone_iter_ptr_ = nullptr,
       bool index_user_iterator = false,
       size_t max_file_size_for_l0_meta_pin = 0,
-      const LevelKeyRoute* level_key_route = nullptr)
+      const LevelKeyRoute* level_key_route = nullptr,
+      bool delta_prefix_route = false)
       : table_cache_(table_cache),
         read_options_(read_options),
         file_options_(file_options),
@@ -1552,7 +1553,8 @@ class LevelIterator final : public InternalIterator {
         range_tombstone_iter_(nullptr),
         to_return_sentinel_(false),
         max_file_size_for_l0_meta_pin_(max_file_size_for_l0_meta_pin),
-        level_key_route_(level_key_route) {
+        level_key_route_(level_key_route),
+        delta_prefix_route_(delta_prefix_route) {
     // Empty level is not supported.
     assert(flevel_ != nullptr && flevel_->num_files > 0);
     if (range_tombstone_iter_ptr_) {
@@ -1625,6 +1627,13 @@ class LevelIterator final : public InternalIterator {
   }
   bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const override {
     return file_iter_.iter()->GetCurrentConsumeSpan(span);
+  }
+  bool GetDataBlockUpperBound(Slice* bound) const override {
+    return !to_return_sentinel_ && file_iter_.Valid() &&
+           file_iter_.iter()->GetDataBlockUpperBound(bound);
+  }
+  bool TryNextInDataBlock() override {
+    return !to_return_sentinel_ && file_iter_.TryNextInDataBlock();
   }
 
   bool PrepareValue() override { return file_iter_.PrepareValue(); }
@@ -1796,6 +1805,7 @@ class LevelIterator final : public InternalIterator {
   bool prefix_exhausted_ = false;
   const size_t max_file_size_for_l0_meta_pin_;
   const LevelKeyRoute* level_key_route_;
+  const bool delta_prefix_route_;
 };
 
 void LevelIterator::TrySetDeleteRangeSentinel(const Slice& boundary_key) {
@@ -1829,6 +1839,17 @@ void LevelIterator::Seek(const Slice& target) {
         level_key_route_ != nullptr && level_key_route_->Usable()
             ? RouteLevelLowerBound(*level_key_route_, icomparator_, target)
             : FindFile(icomparator_, *flevel_, target);
+    if (delta_prefix_route_ && (target.size() == 24 || target.size() == 28) &&
+        new_file_index < flevel_->num_files) {
+      const Slice first = ExtractUserKey(file_smallest_key(new_file_index));
+      if (first.size() == 28 && memcmp(first.data(), target.data(), 16) > 0) {
+        // All remaining files start in a later CU. The full TID target was
+        // used above to route to the first possible file within this CU.
+        InitFileIterator(flevel_->num_files);
+        TEST_SYNC_POINT("LevelIterator::DeltaPrefixGap");
+        return;
+      }
+    }
     if (index_user_iterator_ &&
         user_comparator_.user_comparator()->timestamp_size() == 0 &&
         new_file_index < flevel_->num_files &&
@@ -2551,40 +2572,36 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
   bool should_sample = should_sample_file_read();
 
   auto* arena = merge_iter_builder->GetArena();
+  const auto add_sorted_run = [&](const LevelFilesBrief* file_level,
+                                  bool delta_prefix_route = false) {
+    auto* mem = arena->AllocateAligned(sizeof(LevelIterator));
+    TruncatedRangeDelIterator*** tombstone_iter_ptr = nullptr;
+    auto level_iter = new (mem) LevelIterator(
+        cfd_->table_cache(), read_options, soptions,
+        cfd_->internal_comparator(), file_level,
+        mutable_cf_options_.prefix_extractor, should_sample_file_read(),
+        cfd_->internal_stats()->GetFileReadHist(level),
+        TableReaderCaller::kUserIterator,
+        level == 0 ? false : IsFilterSkipped(level), level,
+        /*range_del_agg=*/nullptr, /*compaction_boundaries=*/nullptr,
+        allow_unprepared_value, &tombstone_iter_ptr,
+        cfd_->GetName() == "index" ||
+            (cfd_->GetName() == "cudesc" &&
+             cfd_->ioptions()->enable_cudesc_cf_acceleration),
+        level == 0 ? max_file_size_for_l0_meta_pin_ : 0,
+        level == 0 ? nullptr : &storage_info_.LevelRoute(level),
+        delta_prefix_route);
+    if (read_options.ignore_range_deletions) {
+      merge_iter_builder->AddIterator(level_iter);
+    } else {
+      merge_iter_builder->AddPointAndTombstoneIterator(
+          level_iter, nullptr /* tombstone_iter */, tombstone_iter_ptr);
+    }
+  };
   const auto& index_l0_run = storage_info_.IndexL0Run();
   const bool concatenate_l0 = level == 0 && index_l0_run.num_files > 1;
   if (level == 0 && !concatenate_l0) {
-    // If the caller supplied a bounded range, route only the L0 files whose
-    // complete bounds intersect it. This avoids opening and seeking every
-    // overlapping L0 file for a short scan while preserving the original
-    // per-file merge order and all range-tombstone lifetimes.
-    autovector<uint32_t, 8> routed_files;
-    bool use_route = false;
-    const L0IntervalRoute& l0_route = storage_info_.L0Route();
     const size_t num_l0_files = storage_info_.LevelFilesBrief(0).num_files;
-    bool all_files_intersect = false;
-    if (l0_route.Usable() && read_options.iterate_upper_bound == nullptr &&
-        read_options.iterate_lower_bound != nullptr &&
-        l0_route.min_largest != nullptr &&
-        user_comparator()->CompareWithoutTimestamp(
-            *read_options.iterate_lower_bound,
-            ExtractUserKey(*l0_route.min_largest)) <= 0) {
-      // The open-ended range [lower, infinity) intersects every file. The route
-      // could only return the complete file set, so skip its traversal/sort.
-      all_files_intersect = true;
-      TEST_SYNC_POINT("L0IntervalRoute::RangeAllFiles");
-    }
-    if (!all_files_intersect && l0_route.Usable() &&
-        (read_options.iterate_lower_bound != nullptr ||
-         read_options.iterate_upper_bound != nullptr)) {
-      CollectL0RangeCandidates(l0_route, user_comparator(),
-                               read_options.iterate_lower_bound,
-                               read_options.iterate_upper_bound, &routed_files);
-      use_route = routed_files.size() < num_l0_files;
-      if (use_route) {
-        TEST_SYNC_POINT("L0IntervalRoute::RangeCandidates");
-      }
-    }
     const bool cudesc_cf = cfd_ != nullptr && cfd_->GetName() == "cudesc";
     const bool cudesc_cu_fence =
         cudesc_cf && cfd_->ioptions()->enable_cudesc_cf_cu_fence;
@@ -2645,6 +2662,73 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
                                                          tombstone_iter);
       }
     };
+    const auto& delta_runs = storage_info_.DeltaL0Runs();
+    if (!delta_runs.empty()) {
+      const auto* cmp = user_comparator();
+      const auto& prefix = mutable_cf_options_.prefix_extractor;
+      size_t prefix_size = 0;
+      const bool route_prefix =
+          read_options.prefix_same_as_start && !read_options.total_order_seek &&
+          prefix && std::string_view(prefix->Name()) == "rocksdb.CappedPrefix" &&
+          prefix->FullLengthEnabled(&prefix_size) && prefix_size == 16;
+      for (const auto& run : delta_runs) {
+        const auto* metadata = run.files[0].file_metadata;
+        const bool safe_route = route_prefix &&
+            metadata->delta_role != DeltaFileRole::kMixed &&
+            metadata->num_range_deletions == 0;
+        if ((read_options.iterate_lower_bound != nullptr &&
+             cmp->Compare(ExtractUserKey(run.files[run.num_files - 1].largest_key),
+                          *read_options.iterate_lower_bound) < 0) ||
+            (read_options.iterate_upper_bound != nullptr &&
+             cmp->Compare(ExtractUserKey(run.files[0].smallest_key),
+                          *read_options.iterate_upper_bound) >= 0)) {
+          continue;
+        }
+        if (run.num_files == 1 && !safe_route) {
+          if (should_sample) {
+            sample_file_read_inc(run.files[0].file_metadata);
+          }
+          add_file(static_cast<size_t>(run.files -
+                                       storage_info_.LevelFilesBrief(0).files));
+        } else {
+          add_sorted_run(&run, safe_route);
+          if (run.num_files > 1) {
+            TEST_SYNC_POINT("DeltaL0Run::Iterator");
+          }
+        }
+      }
+      return;
+    }
+    // If the caller supplied a bounded range, route only the L0 files whose
+    // complete bounds intersect it. This avoids opening and seeking every
+    // overlapping L0 file for a short scan while preserving the original
+    // per-file merge order and all range-tombstone lifetimes.
+    autovector<uint32_t, 8> routed_files;
+    bool use_route = false;
+    const L0IntervalRoute& l0_route = storage_info_.L0Route();
+    bool all_files_intersect = false;
+    if (l0_route.Usable() && read_options.iterate_upper_bound == nullptr &&
+        read_options.iterate_lower_bound != nullptr &&
+        l0_route.min_largest != nullptr &&
+        user_comparator()->CompareWithoutTimestamp(
+            *read_options.iterate_lower_bound,
+            ExtractUserKey(*l0_route.min_largest)) <= 0) {
+      // The open-ended range [lower, infinity) intersects every file. The route
+      // could only return the complete file set, so skip its traversal/sort.
+      all_files_intersect = true;
+      TEST_SYNC_POINT("L0IntervalRoute::RangeAllFiles");
+    }
+    if (!all_files_intersect && l0_route.Usable() &&
+        (read_options.iterate_lower_bound != nullptr ||
+         read_options.iterate_upper_bound != nullptr)) {
+      CollectL0RangeCandidates(l0_route, user_comparator(),
+                               read_options.iterate_lower_bound,
+                               read_options.iterate_upper_bound, &routed_files);
+      use_route = routed_files.size() < num_l0_files;
+      if (use_route) {
+        TEST_SYNC_POINT("L0IntervalRoute::RangeCandidates");
+      }
+    }
     if (use_cudesc_route) {
       for (uint32_t index : cudesc_routed_files) {
         if (file_allowed(index)) {
@@ -2681,28 +2765,7 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
     const auto* file_level = concatenate_l0
                                  ? &index_l0_run
                                  : &storage_info_.LevelFilesBrief(level);
-    auto* mem = arena->AllocateAligned(sizeof(LevelIterator));
-    TruncatedRangeDelIterator*** tombstone_iter_ptr = nullptr;
-    auto level_iter = new (mem) LevelIterator(
-        cfd_->table_cache(), read_options, soptions,
-        cfd_->internal_comparator(), file_level,
-        mutable_cf_options_.prefix_extractor, should_sample_file_read(),
-        cfd_->internal_stats()->GetFileReadHist(level),
-        TableReaderCaller::kUserIterator,
-        level == 0 ? false : IsFilterSkipped(level), level,
-        /*range_del_agg=*/nullptr, /*compaction_boundaries=*/nullptr,
-        allow_unprepared_value, &tombstone_iter_ptr,
-        cfd_->GetName() == "index" ||
-            (cfd_->GetName() == "cudesc" &&
-             cfd_->ioptions()->enable_cudesc_cf_acceleration),
-        level == 0 ? max_file_size_for_l0_meta_pin_ : 0,
-        &storage_info_.LevelRoute(level));
-    if (read_options.ignore_range_deletions) {
-      merge_iter_builder->AddIterator(level_iter);
-    } else {
-      merge_iter_builder->AddPointAndTombstoneIterator(
-          level_iter, nullptr /* tombstone_iter */, tombstone_iter_ptr);
-    }
+    add_sorted_run(file_level);
   }
 }
 
@@ -4111,6 +4174,9 @@ void VersionStorageInfo::PrepareForVersionAppend(
   GenerateFileIndexer();
   GenerateLevelFilesBrief();
   GenerateLevel0NonOverlapping(prepare_index_l0_run);
+  if (immutable_options.enable_delta_local_lifecycle) {
+    GenerateDeltaL0Runs();
+  }
   GenerateL0IntervalRoute(prepare_l0_interval_route ||
                           immutable_options.enable_delta_local_lifecycle);
   GenerateLevelKeyRoutes(prepare_level_key_routes);
@@ -4706,11 +4772,8 @@ void VersionStorageInfo::ComputeCompactionScore(
 void VersionStorageInfo::ComputeFilesMarkedForCompaction() {
   files_marked_for_compaction_.clear();
   delta_cleanup_snapshot_boundary_ = kMaxSequenceNumber;
-  // Once L0 has reached the ordinary file-count trigger, the size-based
-  // picker already batches its overlapping files. Do not additionally mark
-  // each L0 consume SST for an independent cleanup compaction; keep per-file
-  // cleanup as the fallback for L0 sets that are too small to trigger a
-  // normal size-based compaction.
+  // The regular picker batches mixed L0 files above its file-count trigger.
+  // Below that threshold it can also select an individual mixed file.
   const bool l0_regular_compaction_pending =
       files_[0].size() >=
       static_cast<size_t>(std::max(1, level0_file_num_compaction_trigger_));
@@ -4728,20 +4791,19 @@ void VersionStorageInfo::ComputeFilesMarkedForCompaction() {
 
   for (int level = 0; level <= last_qualify_level; level++) {
     for (auto* f : files_[level]) {
-      // A small consume SST can overlap older DATA below it without reaching
-      // L0's file-count trigger. It is not bottommost, so bottommost-only GC
-      // would leave this debt indefinitely. Use the ordinary overlap-expanded
-      // compaction picker once its pinned visibility boundary has advanced.
+      // Dedicated consume SSTs are handled by overlay maintenance. A
+      // generic collector mark cannot make one a DATA compaction input.
+      if (delta_local_lifecycle_ && f->delta_role == DeltaFileRole::kConsume) {
+        continue;
+      }
       const bool delta_cleanup = delta_local_lifecycle_ &&
-          f->delta_role != DeltaFileRole::kConsume &&
           f->num_deletions != 0 &&
           (level > 0 || !l0_regular_compaction_pending) &&
           f->fd.largest_seqno < oldest_snapshot_seqnum_ &&
           f->bottommost_reclaim_snapshot < oldest_snapshot_seqnum_;
       if (!f->being_compacted && (f->marked_for_compaction || delta_cleanup)) {
         files_marked_for_compaction_.emplace_back(level, f);
-      } else if (delta_local_lifecycle_ &&
-                 f->delta_role != DeltaFileRole::kConsume && !f->being_compacted &&
+      } else if (delta_local_lifecycle_ && !f->being_compacted &&
                  !f->marked_for_compaction && f->num_deletions != 0) {
         // Eligibility changes only when the oldest snapshot moves beyond
         // both sequence boundaries. Keep the earliest such boundary so the
@@ -5268,6 +5330,65 @@ void VersionStorageInfo::GenerateLevel0NonOverlapping(bool prepare_index_l0_run)
     std::copy(level0_sorted_file.begin(), level0_sorted_file.end(),
               index_l0_run_.files);
     index_l0_run_.num_files = count;
+  }
+}
+
+void VersionStorageInfo::GenerateDeltaL0Runs() {
+  delta_l0_runs_.clear();
+  if (level_files_brief_.empty() || user_comparator_->timestamp_size() != 0) {
+    return;
+  }
+  const auto& l0 = level_files_brief_[0];
+  std::vector<FdWithKeyRange> sorted;
+  bool has_native_range = false;
+  for (size_t first = 0; first < l0.num_files;) {
+    size_t last = first + 1;
+    const auto eligible = [](const FileMetaData* file) {
+      return file->delta_role == DeltaFileRole::kData &&
+             file->epoch_number != kUnknownEpochNumber &&
+             file->num_range_deletions == 0;
+    };
+    const auto* head = l0.files[first].file_metadata;
+    has_native_range |= head->delta_role != DeltaFileRole::kMixed &&
+                        head->num_range_deletions == 0;
+    if (eligible(head)) {
+      while (last < l0.num_files &&
+             eligible(l0.files[last].file_metadata) &&
+             l0.files[last].file_metadata->epoch_number == head->epoch_number) {
+        ++last;
+      }
+    }
+
+    if (last - first > 1) {
+      sorted.assign(l0.files + first, l0.files + last);
+      const auto compare = [&](const Slice& a, const Slice& b) {
+        return user_comparator_->Compare(ExtractUserKey(a), ExtractUserKey(b));
+      };
+      std::sort(sorted.begin(), sorted.end(), [&](const auto& a, const auto& b) {
+        return compare(a.smallest_key, b.smallest_key) < 0;
+      });
+      const auto overlap = std::adjacent_find(
+          sorted.begin(), sorted.end(), [&](const auto& a, const auto& b) {
+            return compare(a.largest_key, b.smallest_key) >= 0;
+          });
+      if (overlap == sorted.end()) {
+        auto& run = delta_l0_runs_.emplace_back();
+        run.num_files = sorted.size();
+        run.files = new (arena_.AllocateAligned(run.num_files * sizeof(FdWithKeyRange)))
+            FdWithKeyRange[run.num_files];
+        std::copy(sorted.begin(), sorted.end(), run.files);
+        first = last;
+        continue;
+      }
+    }
+    for (; first < last; ++first) {
+      auto& run = delta_l0_runs_.emplace_back();
+      run.num_files = 1;
+      run.files = &l0.files[first];
+    }
+  }
+  if (!has_native_range) {
+    delta_l0_runs_.clear();
   }
 }
 

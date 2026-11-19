@@ -300,6 +300,7 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   friend class GaussdbTxnCommitPreReleaseCallback;
   friend class GaussdbTxnWritePreReleaseCallback;
   friend class GaussdbTxnSnapshotChecker;
+  friend class GaussdbTxnReadCallback;
   friend class DBBasicTest_PublishedSpanCacheBusyFallsBackToCsnlog_Test;
 
   Transaction* BeginTransactionImpl(const WriteOptions& write_options,
@@ -371,6 +372,9 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   std::array<PublishedVersionSpan, 64> published_spans_{};
   size_t next_published_span_ = 0;
   uint64_t next_publish_id_ = 1;
+
+  static uint64_t NewDeltaReadCacheId();
+  const uint64_t delta_read_cache_id_ = NewDeltaReadCacheId();
 
   // manage all two phase(2PC) transactions
   TwoPhaseTxnManager two_phase_txn_mgr_;

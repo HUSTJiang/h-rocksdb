@@ -136,6 +136,12 @@ class InternalIteratorBase : public Cleanable {
   // REQUIRES: Valid()
   virtual bool PrepareValue() { return true; }
 
+  // Forward-only proof for an already loaded DATA block. A successful advance
+  // stays in the block and may surface a decoding error. False leaves the
+  // iterator untouched. Bounds include every user key in the block.
+  virtual bool GetDataBlockUpperBound(Slice*) const { return false; }
+  virtual bool TryNextInDataBlock() { return false; }
+
   // Keys return from this iterator can be smaller than iterate_lower_bound.
   virtual bool MayBeOutOfLowerBound() { return true; }
 

@@ -1331,6 +1331,41 @@ Status WriteBatchInternal::Delete(WriteBatch* b, uint32_t column_family_id,
   return save.commit();
 }
 
+void WriteBatchInternal::AppendDeltaDeleteRun(
+    WriteBatch* batch, uint32_t cf, const Slice& cu, uint32_t offset,
+    uint64_t event, uint32_t count, bool affine) {
+  assert(batch->max_bytes_ == 0 && cu.size() == 16 && count > 0);
+  char record[35];
+  char* next = record;
+  *next++ = static_cast<char>(cf ? kTypeColumnFamilyDeletion : kTypeDeletion);
+  if (cf) next = EncodeVarint32(next, cf);
+  *next++ = 28;
+  char* key = next;
+  memcpy(key, cu.data(), cu.size());
+  const size_t size = DeltaDeleteRecordBytes(cf);
+  for (uint32_t i = 0; i < count; ++i, ++offset) {
+    for (unsigned byte = 0; byte < 4; ++byte) {
+      key[16 + byte] = static_cast<char>(offset >> (24 - 8 * byte));
+    }
+    const uint64_t current_event = event + (affine ? i : 0);
+    for (unsigned byte = 0; byte < 8; ++byte) {
+      key[20 + byte] = static_cast<char>(current_event >> (56 - 8 * byte));
+    }
+    batch->rep_.append(record, size);
+    if (batch->prot_info_ != nullptr) {
+      batch->prot_info_->entries_.emplace_back(
+          ProtectionInfo64()
+              .ProtectKVO(Slice(key, 28), "", kTypeDeletion)
+              .ProtectC(cf));
+    }
+  }
+  SetCount(batch, Count(batch) + count);
+  batch->content_flags_.store(
+      batch->content_flags_.load(std::memory_order_relaxed) |
+          ContentFlags::HAS_DELETE,
+      std::memory_order_relaxed);
+}
+
 Status WriteBatch::Delete(ColumnFamilyHandle* column_family, const Slice& key) {
   size_t ts_sz = 0;
   uint32_t cf_id = 0;

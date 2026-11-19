@@ -297,6 +297,7 @@ struct BlockBasedTableBuilder::Rep {
   std::unique_ptr<DeltaCuConsumePagesBuilder> cu_consume;
   std::string cu_data_block_first_key;
   std::vector<DeltaCuPage> cu_data_blocks;
+  uint64_t cu_consume_page_bytes = 0;
   DeltaCuDirectoryNode cu_data_directory, cu_consume_directory;
 
   InternalKeySliceTransform internal_prefix_transform;
@@ -1872,7 +1873,9 @@ void BlockBasedTableBuilder::WritePropertiesBlock(
       if (has_consume_directory) {
         // Audit physical affine encoding separately from logical deletions.
         for (const auto& metric :
-             {std::make_pair("rocksdb.delta.consume.encoded.entries",
+             {std::make_pair("rocksdb.delta.consume.page.bytes",
+                             rep_->cu_consume_page_bytes),
+              std::make_pair("rocksdb.delta.consume.encoded.entries",
                              rep_->cu_consume->NumEntries()),
               std::make_pair("rocksdb.delta.consume.affine.entries",
                              rep_->cu_consume->AffineEntries()),
@@ -2201,7 +2204,9 @@ Status BlockBasedTableBuilder::Finish() {
                                                  r->get_offset());
         r->pc_rep->file_size_estimator.SetCurrBlockUncompSize(page_data.size());
       }
+      const uint64_t start = r->get_offset();
       WriteBlock(page_data, &buffer.page.handle, BlockType::kData);
+      r->cu_consume_page_bytes += r->get_offset() - start;
       // This is the separate consumption channel, not a native payload block.
       r->props.data_size = data_size;
       r->props.num_data_blocks = data_blocks;

@@ -2785,6 +2785,11 @@ class DeltaCuRep final : public MemTableRep {
                          : operator new(sizeof(DataIter));
     return new (memory) DataIter(this);
   }
+  Iterator* GetConsumeIterator(Arena* arena) override {
+    void* memory = arena ? arena->AllocateAligned(sizeof(Iter))
+                         : operator new(sizeof(Iter));
+    return new (memory) Iter(this);
+  }
   bool GetConsumeRuns(std::vector<ConsumeRun>* runs) const override {
     runs->clear();
     // The direct flush DATA channel keeps empty Puts as ordinary Values,
@@ -2968,9 +2973,7 @@ class DeltaCuRep final : public MemTableRep {
       }
       if (!has_data_.load(std::memory_order_relaxed)) {
         TEST_SYNC_POINT("DeltaCuRep::SealedConsumeIterator");
-        void* memory = arena ? arena->AllocateAligned(sizeof(Iter))
-                             : operator new(sizeof(Iter));
-        return new (memory) Iter(this);
+        return GetConsumeIterator(arena);
       }
     }
     void* memory = arena ? arena->AllocateAligned(sizeof(MergedIter))

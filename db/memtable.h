@@ -218,6 +218,8 @@ class MemTable {
   // Data-only iterator and exact Delta consume units used by direct flush.
   InternalIterator* NewDataIterator(const ReadOptions& read_options,
                                     Arena* arena);
+  InternalIterator* NewConsumeIterator(const ReadOptions& read_options,
+                                       Arena* arena);
   void AppendDeltaLifecycleSegments(
       std::vector<MemTableRep::DeltaLifecycleSegment>* output) const {
     table_->AppendDeltaLifecycleSegments(output);

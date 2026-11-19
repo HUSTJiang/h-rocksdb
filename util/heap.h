@@ -59,6 +59,11 @@ class BinaryHeap {
     return data_.front();
   }
 
+  const T& second_top() const {
+    assert(size() >= 2);
+    return size() > 2 && cmp_(data_[1], data_[2]) ? data_[2] : data_[1];
+  }
+
   void replace_top(const T& value) {
     assert(!empty());
     data_.front() = value;

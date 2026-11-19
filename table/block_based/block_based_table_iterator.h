@@ -146,6 +146,21 @@ class BlockBasedTableIterator final : public InternalIteratorBase<Slice> {
     block_upper_bound_check_ = BlockUpperBound::kUnknown;
   }
   void BeginInternalAsyncSeek() { internal_async_seek_ = true; }
+  bool GetDataBlockUpperBound(Slice* bound) const override {
+    if (!block_iter_points_to_real_block_ || data_block_anchor_active_ ||
+        !index_iter_->Valid() || !block_iter_.HasNextInBlock() ||
+        (read_options_.iterate_upper_bound != nullptr &&
+         block_upper_bound_check_ != BlockUpperBound::kUpperBoundBeyondCurBlock)) {
+      return false;
+    }
+    *bound = index_iter_->user_key();
+    return true;
+  }
+  bool TryNextInDataBlock() override {
+    if (!block_iter_.HasNextInBlock()) return false;
+    block_iter_.Next();
+    return true;
+  }
   bool PendingBlockBefore(const Slice& bound) const {
     return index_iter_->Valid() &&
            user_comparator_.Compare(index_iter_->user_key(),

@@ -246,9 +246,11 @@ inline uint64_t FoldDeltaConsumeHistory(
 
 // Direct consume pages require disjoint native internal-key envelopes. Event
 // order is after offset in a Delta key, not before it as in the RAM index.
-// Interleaved events/unsafe versions fall back to the normal merged iterator.
+// Interleaved events need an ordered point stream for their CU.
 template <class Span>
-inline bool OrderDeltaConsumeSpans(std::vector<Span>* spans) {
+inline bool OrderDeltaConsumeSpans(
+    std::vector<Span>* spans,
+    std::vector<std::array<char, 16>>* conflicts = nullptr) {
   auto compare = [](const Span& a, bool last, const Span& b) {
     const int cu = memcmp(a.cu.data(), b.cu.data(), a.cu.size());
     if (cu) return cu;
@@ -263,18 +265,37 @@ inline bool OrderDeltaConsumeSpans(std::vector<Span>* spans) {
   std::sort(spans->begin(), spans->end(), [&](const auto& a, const auto& b) {
     return compare(a, false, b) < 0;
   });
-  for (size_t n = 0; n < spans->size(); ++n) {
-    const auto& span = (*spans)[n];
-    if (span.first > span.last ||
-        (DeltaConsumeAffine(span) && DeltaConsumeEventAt(span, span.first) >
-             UINT64_MAX - (uint64_t(span.last) - span.first))) return false;
-    // A compressed affine page cannot interleave offsets with another run.
-    // Preserve the full native iterator for crossing histories instead.
-    if (n && span.cu == (*spans)[n - 1].cu &&
-        (DeltaConsumeAffine(span) || DeltaConsumeAffine((*spans)[n - 1])) &&
-        (*spans)[n - 1].last >= span.first) return false;
-    if (n && compare((*spans)[n - 1], true, (*spans)[n]) >= 0) return false;
+  size_t write = 0;
+  for (size_t begin = 0; begin < spans->size();) {
+    size_t end = begin;
+    bool ordered = true;
+    do {
+      const auto& span = (*spans)[end];
+      ordered &= span.first <= span.last &&
+                 (!DeltaConsumeAffine(span) ||
+                  DeltaConsumeEventAt(span, span.first) <=
+                      UINT64_MAX - (uint64_t(span.last) - span.first));
+      if (end != begin) {
+        const auto& previous = (*spans)[end - 1];
+        ordered &= compare(previous, true, span) < 0 &&
+                   (!(DeltaConsumeAffine(span) || DeltaConsumeAffine(previous)) ||
+                    previous.last < span.first);
+      }
+      ++end;
+    } while (end < spans->size() &&
+             (*spans)[end].cu == (*spans)[begin].cu);
+    if (ordered) {
+      if (conflicts) {
+        for (size_t i = begin; i < end; ++i) (*spans)[write++] = (*spans)[i];
+      }
+    } else if (conflicts) {
+      conflicts->push_back((*spans)[begin].cu);
+    } else {
+      return false;
+    }
+    begin = end;
   }
+  if (conflicts) spans->resize(write);
   return true;
 }
 

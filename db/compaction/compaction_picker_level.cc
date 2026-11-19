@@ -95,6 +95,7 @@ class LevelCompactionBuilder {
 
   // Return true if a L0 trivial move is picked up.
   bool TryPickL0TrivialMove();
+  bool TryPickDeltaL0Promotion();
 
   // For L0->L0, picks the longest span of files that aren't currently
   // undergoing compaction for which work-per-deleted-file decreases. The span
@@ -691,6 +692,86 @@ bool LevelCompactionBuilder::TryPickL0TrivialMove() {
   return false;
 }
 
+bool LevelCompactionBuilder::TryPickDeltaL0Promotion() {
+  const int base = vstorage_->base_level();
+  const auto* cmp = compaction_picker_->icmp()->user_comparator();
+  if (base <= 0 || cmp->timestamp_size() != 0 ||
+      ioptions_.cf_paths.size() != 1 || ioptions_.sst_partitioner_factory ||
+      Compaction::EvaluatePenultimateLevel(vstorage_, ioptions_, 0, base) !=
+          Compaction::kInvalidLevel ||
+      GetCompressionType(vstorage_, mutable_cf_options_, 0, base) !=
+          GetCompressionType(vstorage_, mutable_cf_options_, base, base)) {
+    return false;
+  }
+
+  const auto& files = vstorage_->LevelFiles(0);
+  const auto overlaps = [&](const FileMetaData* a, const FileMetaData* b) {
+    return cmp->CompareWithoutTimestamp(a->largest.user_key(),
+                                        b->smallest.user_key()) >= 0 &&
+           cmp->CompareWithoutTimestamp(b->largest.user_key(),
+                                        a->smallest.user_key()) >= 0;
+  };
+  uint64_t remaining_bytes = mutable_cf_options_.max_compaction_bytes;
+  CompactionInputFiles candidate;
+  candidate.level = 0;
+  std::vector<FileMetaData*> grandparents;
+  for (size_t pos = files.size(); pos > 0; --pos) {
+    const size_t i = pos - 1;
+    auto* file = files[i];
+    if (file->delta_role != DeltaFileRole::kData || file->being_compacted ||
+        file->marked_for_compaction || file->num_deletions != 0 ||
+        file->num_range_deletions != 0 || file->fd.GetPathId() != 0 ||
+        file->fd.GetFileSize() > remaining_bytes) {
+      continue;
+    }
+
+    // L0 still precedes base on point reads. A remaining overlapping DATA
+    // or legacy file must be newer in both L0 order and sequence numbers.
+    // Dedicated consume overlays stay in L0 as in ordinary DATA compaction.
+    bool can_move = true;
+    for (size_t j = 0; j < files.size(); ++j) {
+      const auto* other = files[j];
+      if (i != j && other->delta_role != DeltaFileRole::kConsume &&
+          (j > i || other->fd.smallest_seqno <= file->fd.largest_seqno) &&
+          overlaps(file, other)) {
+        can_move = false;
+        break;
+      }
+    }
+    if (!can_move) {
+      continue;
+    }
+
+    grandparents.clear();
+    vstorage_->GetOverlappingInputs(base + 1, &file->smallest, &file->largest,
+                                    &grandparents);
+    if (TotalFileSize(grandparents) >
+        mutable_cf_options_.max_compaction_bytes - file->fd.GetFileSize()) {
+      continue;
+    }
+
+    candidate.files.push_back(file);
+    InternalKey smallest, largest;
+    compaction_picker_->GetRange(candidate, &smallest, &largest);
+    const Slice lower = smallest.user_key();
+    const Slice upper = largest.user_key();
+    if (vstorage_->OverlapInLevel(base, &lower, &upper) ||
+        compaction_picker_->FilesRangeOverlapWithCompaction(
+            {candidate}, base, Compaction::kInvalidLevel)) {
+      candidate.files.pop_back();
+      continue;
+    }
+    remaining_bytes -= file->fd.GetFileSize();
+  }
+  if (candidate.empty()) {
+    return false;
+  }
+
+  start_level_inputs_ = std::move(candidate);
+  is_l0_trivial_move_ = true;
+  return true;
+}
+
 bool LevelCompactionBuilder::TryExtendNonL0TrivialMove(int start_index) {
   if (start_level_inputs_.size() == 1 &&
       (ioptions_.db_paths.empty() || ioptions_.db_paths.size() == 1) &&
@@ -761,8 +842,9 @@ bool LevelCompactionBuilder::PickFileToCompact() {
 
   assert(start_level_ >= 0);
 
-  if (!(start_level_ == 0 && vstorage_->HasDeltaConsumeFiles()) &&
-      TryPickL0TrivialMove()) {
+  if (start_level_ == 0 &&
+      (ioptions_.enable_delta_local_lifecycle ? TryPickDeltaL0Promotion()
+                                             : TryPickL0TrivialMove())) {
     return true;
   }
 
@@ -851,6 +933,68 @@ bool LevelCompactionBuilder::PickFileToCompact() {
   return start_level_inputs_.size() > 0;
 }
 
+// Intra-L0 outputs inherit the oldest input epoch. Include every unselected
+// file of that epoch whose range overlaps the potential output range.
+static bool ExpandDeltaIntraL0Inputs(const VersionStorageInfo& vstorage,
+                                    uint64_t max_compaction_bytes,
+                                    CompactionInputFiles* inputs) {
+  const auto& level_files = vstorage.LevelFiles(0);
+  const auto* icmp = vstorage.InternalComparator();
+  const size_t prefix_size = inputs->size();
+  const InternalKey* smallest = &(*inputs)[0]->smallest;
+  const InternalKey* largest = &(*inputs)[0]->largest;
+  uint64_t output_epoch = (*inputs)[0]->epoch_number;
+  uint64_t remaining_bytes = max_compaction_bytes;
+  for (auto* file : inputs->files) {
+    output_epoch = std::min(output_epoch, file->epoch_number);
+    if (icmp->Compare(file->smallest, *smallest) < 0) {
+      smallest = &file->smallest;
+    }
+    if (icmp->Compare(file->largest, *largest) > 0) {
+      largest = &file->largest;
+    }
+    remaining_bytes -= file->fd.GetFileSize();
+  }
+  if (output_epoch == kUnknownEpochNumber) {
+    return true;
+  }
+
+  std::vector<bool> added(level_files.size() - prefix_size, false);
+  bool expanded;
+  do {
+    expanded = false;
+    for (size_t i = prefix_size; i < level_files.size(); ++i) {
+      auto* file = level_files[i];
+      if (file->epoch_number != output_epoch || added[i - prefix_size] ||
+          icmp->Compare(file->smallest, *largest) > 0 ||
+          icmp->Compare(file->largest, *smallest) < 0) {
+        continue;
+      }
+      if (file->being_compacted || file->fd.GetFileSize() > remaining_bytes) {
+        return false;
+      }
+      remaining_bytes -= file->fd.GetFileSize();
+      added[i - prefix_size] = true;
+      if (icmp->Compare(file->smallest, *smallest) < 0) {
+        smallest = &file->smallest;
+        expanded = true;
+      }
+      if (icmp->Compare(file->largest, *largest) > 0) {
+        largest = &file->largest;
+        expanded = true;
+      }
+    }
+  } while (expanded);
+
+  // FindIntraL0Compaction picked a prefix, so append in Version order.
+  for (size_t i = prefix_size; i < level_files.size(); ++i) {
+    if (added[i - prefix_size]) {
+      inputs->files.push_back(level_files[i]);
+    }
+  }
+  return true;
+}
+
 bool LevelCompactionBuilder::PickIntraL0Compaction() {
   if (vstorage_->HasDeltaConsumeFiles()) return false;
   start_level_inputs_.clear();
@@ -864,10 +1008,20 @@ bool LevelCompactionBuilder::PickIntraL0Compaction() {
     // resort to L0->L0 compaction yet.
     return false;
   }
-  return FindIntraL0Compaction(level_files, kMinFilesForIntraL0Compaction,
-                               std::numeric_limits<uint64_t>::max(),
+  if (!FindIntraL0Compaction(level_files, kMinFilesForIntraL0Compaction,
+                             std::numeric_limits<uint64_t>::max(),
+                             mutable_cf_options_.max_compaction_bytes,
+                             &start_level_inputs_)) {
+    return false;
+  }
+  if (ioptions_.enable_delta_local_lifecycle &&
+      !ExpandDeltaIntraL0Inputs(*vstorage_,
                                mutable_cf_options_.max_compaction_bytes,
-                               &start_level_inputs_);
+                               &start_level_inputs_)) {
+    start_level_inputs_.clear();
+    return false;
+  }
+  return true;
 }
 }  // namespace
 

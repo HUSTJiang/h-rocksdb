@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <vector>
 
@@ -49,9 +50,37 @@
 #include "util/coding.h"
 #include "util/mutexlock.h"
 #include "util/stop_watch.h"
+#include "util/thread_guard.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
+constexpr unsigned kMaxExtraDeltaFlushWorkers = 4;
+std::atomic<unsigned> delta_flush_workers{0};
+
+// A flush already has one worker. Reserve at most two more for an individual
+// flush and bound the extra threads across concurrent DBs and flush jobs.
+class DeltaFlushWorkerReservation {
+ public:
+  explicit DeltaFlushWorkerReservation(bool allow_parallel) {
+    if (!allow_parallel) return;
+    unsigned in_use = delta_flush_workers.load(std::memory_order_relaxed);
+    do {
+      count_ = std::min(2U, kMaxExtraDeltaFlushWorkers - in_use);
+    } while (count_ != 0 && !delta_flush_workers.compare_exchange_weak(
+                                in_use, in_use + count_,
+                                std::memory_order_relaxed));
+  }
+  ~DeltaFlushWorkerReservation() {
+    if (count_ != 0) {
+      delta_flush_workers.fetch_sub(count_, std::memory_order_relaxed);
+    }
+  }
+  unsigned count() const { return count_; }
+
+ private:
+  unsigned count_ = 0;
+};
+
 // A forward window over the immutable DATA stream, not an extra materialized
 // copy. Keep each CU in one output file; target bytes are a soft boundary.
 class DeltaCuFlushWindow final : public InternalIterator {
@@ -61,6 +90,11 @@ class DeltaCuFlushWindow final : public InternalIterator {
       : input_(input), target_(std::max(uint64_t{1}, target)), comparator_(comparator) {
     input_->SeekToFirst();
   }
+  DeltaCuFlushWindow(InternalIterator* input,
+                     const InternalKeyComparator* comparator,
+                     const Slice& first, const Slice& limit)
+      : input_(input), target_(0), start_(first.ToString()), limit_(limit),
+        comparator_(comparator) {}
   bool More() const { return input_->Valid(); }
   // BuildTable reports the encoded output size through this pointer. Keep it
   // separate from the input-byte counter used for the next CU boundary.
@@ -79,10 +113,23 @@ class DeltaCuFlushWindow final : public InternalIterator {
     bytes_ = 0;
     output_bytes_ = 0;
     stopped_ = false;
-    if (!start_.empty()) input_->Seek(start_);
+    if (!start_.empty()) {
+      input_->Seek(start_);
+    } else if (target_ == 0) {
+      input_->SeekToFirst();
+    }
+    if (target_ == 0 && input_->Valid() && !limit_.empty()) {
+      stopped_ = comparator_->Compare(input_->key(), limit_) >= 0;
+    }
   }
   void Next() override {
     if (!input_->Valid()) return;
+    if (target_ == 0) {
+      input_->Next();
+      stopped_ = input_->Valid() && !limit_.empty() &&
+                 comparator_->Compare(input_->key(), limit_) >= 0;
+      return;
+    }
     // Account for the entry being consumed before deciding whether the next
     // user key is a safe CU boundary. BuildTable may filter this entry, but
     // using the input bytes keeps the window bounded without a second pass.
@@ -110,7 +157,102 @@ class DeltaCuFlushWindow final : public InternalIterator {
   uint64_t output_bytes_ = 0;
   bool stopped_ = false;
   std::string start_;
+  Slice limit_;
   const InternalKeyComparator* comparator_;
+};
+
+// The immutable CU directory supplies a soft byte estimate. It chooses only
+// fences: each builder still enumerates all DATA between consecutive fences.
+std::vector<std::string> PlanDeltaFlushWindows(
+    const autovector<MemTable*>& mems, uint64_t target) {
+  std::vector<MemTableRep::DeltaLifecycleSegment> segments;
+  for (auto* mem : mems) mem->AppendDeltaLifecycleSegments(&segments);
+  if (segments.empty()) return {};
+  const auto less = [](const auto& a, const auto& b) {
+    return memcmp(a.cu.data(), b.cu.data(), a.cu.size()) < 0;
+  };
+  std::sort(segments.begin(), segments.end(), less);
+  std::vector<std::string> windows(1);
+  uint64_t bytes = 0;
+  for (size_t i = 0; i < segments.size();) {
+    const auto& cu = segments[i].cu;
+    uint64_t cu_bytes = 0;
+    do {
+      cu_bytes += segments[i++].allocated_data_bytes;
+    } while (i < segments.size() && segments[i].cu == cu);
+    if (cu_bytes == 0) continue;
+    if (bytes >= target) {
+      InternalKey fence(Slice(cu.data(), cu.size()), kMaxSequenceNumber,
+                        kValueTypeForSeek);
+      windows.push_back(fence.Encode().ToString());
+      bytes = 0;
+    }
+    bytes += cu_bytes;
+  }
+  if (bytes == 0) windows.clear();
+  return windows;
+}
+
+// Use the existing native consume stream for CUs whose runs interleave. Seek
+// past every other CU, keeping their compressed runs on the direct path.
+class DeltaFlushConsumeConflicts final : public InternalIterator {
+ public:
+  DeltaFlushConsumeConflicts(
+      InternalIterator* input, const std::vector<std::array<char, 16>>& cus)
+      : input_(input), cus_(cus) {}
+
+  bool Valid() const override { return next_cu_ < cus_.size() && input_->Valid(); }
+  Slice key() const override { return input_->key(); }
+  Slice value() const override { return input_->value(); }
+  Status status() const override { return input_->status(); }
+  bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const override {
+    if (!input_->GetCurrentConsumeSpan(span)) return false;
+    // Other histories in this CU can interleave with the source span.
+    span->exact_coverage = false;
+    return true;
+  }
+  void SeekToFirst() override {
+    next_cu_ = 0;
+    SeekToCu();
+    SelectCu();
+  }
+  void Seek(const Slice& target) override {
+    next_cu_ = 0;
+    input_->Seek(target);
+    SelectCu();
+  }
+  void Next() override {
+    input_->Next();
+    SelectCu();
+  }
+  void Prev() override { assert(false); }
+  void SeekForPrev(const Slice&) override { assert(false); }
+  void SeekToLast() override { assert(false); }
+
+ private:
+  void SeekToCu() {
+    if (next_cu_ == cus_.size()) return;
+    const auto& cu = cus_[next_cu_];
+    InternalKey target(Slice(cu.data(), cu.size()), kMaxSequenceNumber,
+                       kValueTypeForSeek);
+    input_->Seek(target.Encode());
+  }
+  void SelectCu() {
+    while (next_cu_ < cus_.size() && input_->Valid()) {
+      const auto& cu = cus_[next_cu_];
+      const int order = memcmp(input_->key().data(), cu.data(), cu.size());
+      if (order == 0) return;
+      if (order > 0) {
+        ++next_cu_;
+      } else {
+        SeekToCu();
+      }
+    }
+  }
+
+  InternalIterator* input_;
+  const std::vector<std::array<char, 16>>& cus_;
+  size_t next_cu_ = 0;
 };
 }  // namespace
 
@@ -896,6 +1038,7 @@ Status FlushJob::WriteLevel0Table() {
   db_mutex_->AssertHeld();
   const uint64_t start_micros = clock_->NowMicros();
   const uint64_t start_cpu_micros = clock_->CPUMicros();
+  uint64_t parallel_cpu_micros = 0;
   Status s;
 
   // Capture under DB mutex: a concurrent flush must not hide older input
@@ -950,6 +1093,7 @@ Status FlushJob::WriteLevel0Table() {
     ro.total_order_seek = true;
     Arena arena;
     std::vector<MemTableRep::ConsumeRun> direct_consume_spans;
+    std::vector<std::array<char, 16>> consume_conflicts;
     // Delta reclaim now installs through the ordinary flush protocol too.
     // Keep consume spans encoded through this path instead of expanding them
     // into per-key deletion iterators solely because maintenance requested it.
@@ -962,25 +1106,45 @@ Status FlushJob::WriteLevel0Table() {
         cfd_->ioptions()->merge_operator == nullptr &&
         !mutable_cf_options_.paranoid_file_checks;
     uint64_t folded_consume_entries = 0;
-    if (direct_consume) {
+    auto collect_consume_runs = [&]() {
       for (MemTable* mem : mems_) {
         if (mem->HasRangeDeletions() || !mem->SupportsDirectConsume()) {
-          direct_consume = false;
-          break;
+          return false;
         }
         std::vector<MemTableRep::ConsumeRun> local;
         if (!mem->GetConsumeRuns(&local)) {
-          direct_consume = false;
-          break;
+          return false;
         }
         direct_consume_spans.insert(direct_consume_spans.end(), local.begin(),
                                     local.end());
       }
+      return true;
+    };
+    if (direct_consume) {
+      direct_consume = collect_consume_runs();
       if (direct_consume && !direct_consume_spans.empty()) {
         folded_consume_entries = FoldDeltaConsumeHistory(
             &direct_consume_spans, existing_snapshots_, snapshot_checker_,
             job_context_->GetJobSnapshotSequence());
         direct_consume = OrderDeltaConsumeSpans(&direct_consume_spans);
+        if (!direct_consume && separate_consumes) {
+          // The compatibility stream reads the original history. Rebuild its
+          // partition before counting folds or dropping any DATA.
+          direct_consume_spans.clear();
+          folded_consume_entries = 0;
+          direct_consume = collect_consume_runs() &&
+              OrderDeltaConsumeSpans(&direct_consume_spans, &consume_conflicts);
+          if (direct_consume && !direct_consume_spans.empty()) {
+            auto folded = direct_consume_spans;
+            const auto removed = FoldDeltaConsumeHistory(
+                &folded, existing_snapshots_, snapshot_checker_,
+                job_context_->GetJobSnapshotSequence());
+            if (removed != 0 && OrderDeltaConsumeSpans(&folded)) {
+              direct_consume_spans.swap(folded);
+              folded_consume_entries = removed;
+            }
+          }
+        }
       }
     }
     uint64_t total_num_entries = 0, total_num_deletes = 0;
@@ -1078,45 +1242,192 @@ Status FlushJob::WriteLevel0Table() {
         DeltaMemtableReclaimFilter reclaim(
             &direct_consume_spans, existing_snapshots_, snapshot_checker_,
             job_snapshot_seq, true);
-        DeltaCuFlushWindow window(iter.get(), mutable_cf_options_.target_file_size_base,
-                                   &cfd_->internal_comparator());
+        struct DataOutput {
+          FileMetaData metadata;
+          TableProperties properties;
+          uint64_t input_entries = 0;
+          uint64_t payload = 0;
+          uint64_t garbage = 0;
+        };
         bool first_output = true;
-        while (s.ok() && window.More()) {
-          FileMetaData next;
-          TableProperties next_properties;
-          auto* output = first_output ? &meta_ : &next;
-          auto* properties = first_output ? &table_properties_ : &next_properties;
-          if (!first_output) {
-            output->fd = FileDescriptor(versions_->NewFileNumber(), 0, 0);
-            output->epoch_number = meta_.epoch_number;
-            output->oldest_ancester_time = oldest_ancester_time;
-            output->file_creation_time = current_time;
+        const auto prepare_output = [&](DataOutput* output) {
+          if (first_output) {
+            output->metadata = meta_;
+          } else {
+            output->metadata.fd = FileDescriptor(versions_->NewFileNumber(), 0, 0);
+            output->metadata.epoch_number = meta_.epoch_number;
+            output->metadata.oldest_ancester_time = oldest_ancester_time;
+            output->metadata.file_creation_time = current_time;
           }
-          window.Begin();
+          first_output = false;
+        };
+        const auto collect_output = [&](DataOutput* output) {
+          num_input_entries += output->input_entries;
+          memtable_payload_bytes += output->payload;
+          memtable_garbage_bytes += output->garbage;
+          if (output->metadata.fd.GetNumber() == meta_.fd.GetNumber()) {
+            meta_ = std::move(output->metadata);
+            table_properties_ = std::move(output->properties);
+          } else {
+            extra_data_outputs_.emplace_back(std::move(output->metadata),
+                                             std::move(output->properties));
+          }
+        };
+        const auto build_data = [&](DeltaCuFlushWindow* input, DataOutput* output,
+                                    DeltaMemtableReclaimFilter* filter,
+                                    std::vector<BlobFileAddition>* blobs,
+                                    IOStatus* io_status) {
           TableBuilderOptions output_options(
               *cfd_->ioptions(), mutable_cf_options_, cfd_->internal_comparator(),
               cfd_->int_tbl_prop_collector_factories(), output_compression_,
               mutable_cf_options_.compression_opts, cfd_->GetID(), cfd_->GetName(),
               0, false, TableFileCreationReason::kFlush, oldest_key_time,
-              current_time, db_id_, db_session_id_, 0, output->fd.GetNumber());
-          uint64_t input_entries = 0, payload = 0, garbage = 0;
-          s = BuildTable(
+              current_time, db_id_, db_session_id_, 0,
+              output->metadata.fd.GetNumber());
+          return BuildTable(
               dbname_, versions_, db_options_, output_options, file_options_,
-              cfd_->table_cache(), &window, {}, output, &blob_file_additions,
-              existing_snapshots_, earliest_write_conflict_snapshot_, job_snapshot_seq,
-              snapshot_checker_, mutable_cf_options_.paranoid_file_checks,
-              cfd_->internal_stats(), &io_s, io_tracer_,
-              BlobFileCreationReason::kFlush, seqno_to_time_mapping_, event_logger_,
-              job_context_->job_id, io_priority, properties, write_hint,
-              full_history_ts_low, blob_callback_, base_, &input_entries,
-              &payload, &garbage, &direct_consume_spans, false, 0,
-              &reclaim, true, window.OutputBytes());
-          num_input_entries += input_entries;
-          memtable_payload_bytes += payload;
-          memtable_garbage_bytes += garbage;
-          if (!first_output) extra_data_outputs_.emplace_back(std::move(next),
-                                                               std::move(next_properties));
-          first_output = false;
+              cfd_->table_cache(), input, {}, &output->metadata, blobs,
+              existing_snapshots_, earliest_write_conflict_snapshot_,
+              job_snapshot_seq, snapshot_checker_,
+              mutable_cf_options_.paranoid_file_checks, cfd_->internal_stats(),
+              io_status, io_tracer_, BlobFileCreationReason::kFlush,
+              seqno_to_time_mapping_, event_logger_, job_context_->job_id,
+              io_priority, &output->properties, write_hint, full_history_ts_low,
+              blob_callback_, base_, &output->input_entries, &output->payload,
+              &output->garbage, &direct_consume_spans, false, 0, filter, true,
+              input->OutputBytes());
+        };
+        const uint64_t target = mutable_cf_options_.target_file_size_base;
+        const auto windows =
+            PlanDeltaFlushWindows(mems_, std::max(uint64_t{1}, target));
+        size_t next_window = 0;
+        const auto planned_start = [&]() -> const std::string& {
+          return windows[next_window];
+        };
+        const auto planned_limit = [&]() -> Slice {
+          return next_window + 1 == windows.size() ? Slice()
+                                                  : Slice(windows[next_window + 1]);
+        };
+        if (!windows.empty()) {
+          TEST_SYNC_POINT("FlushJob::DeltaCuDirectoryPlan");
+        }
+        DeltaFlushWorkerReservation workers(
+            target != 0 && total_data_size / target >= 2 &&
+            !mutable_cf_options_.enable_blob_files);
+        DeltaCuFlushWindow window(iter.get(), target, &cfd_->internal_comparator());
+        const auto more = [&]() {
+          return windows.empty() ? window.More() : next_window < windows.size();
+        };
+        while (s.ok() && more()) {
+          if (workers.count() == 0) {
+            DataOutput output;
+            prepare_output(&output);
+            if (windows.empty()) {
+              window.Begin();
+              s = build_data(&window, &output, &reclaim, &blob_file_additions,
+                             &io_s);
+            } else {
+              DeltaCuFlushWindow range(iter.get(), &cfd_->internal_comparator(),
+                                       planned_start(), planned_limit());
+              ++next_window;
+              s = build_data(&range, &output, &reclaim, &blob_file_additions,
+                             &io_s);
+            }
+            collect_output(&output);
+            continue;
+          }
+
+          struct Task {
+            std::string first, limit;
+            DataOutput output;
+            Status status;
+            uint64_t cpu_micros = 0;
+            uint64_t bytes_written = 0;
+            uint64_t write_nanos = 0;
+            uint64_t range_sync_nanos = 0;
+            uint64_t fsync_nanos = 0;
+            uint64_t prepare_write_nanos = 0;
+            std::unique_ptr<DeltaMemtableReclaimFilter> filter;
+          };
+          std::array<Task, 3> tasks;
+          unsigned task_count = 0;
+          // Each task owns complete CUs and reopens the same pinned inputs.
+          while (task_count <= workers.count() && more()) {
+            auto& task = tasks[task_count++];
+            if (windows.empty()) {
+              task.first = iter->key().ToString();
+              window.Begin();
+              while (window.Valid()) window.Next();
+              if (window.More()) task.limit = iter->key().ToString();
+            } else {
+              task.first = planned_start();
+              task.limit = planned_limit().ToString();
+              ++next_window;
+            }
+            prepare_output(&task.output);
+          }
+          if (!window.status().ok()) {
+            s = window.status();
+            break;
+          }
+          const auto perf_level = GetPerfLevel();
+          const auto build_window = [&](Task& task, bool background) {
+            if (background) SetPerfLevel(perf_level);
+            const uint64_t cpu_start = clock_->CPUMicros();
+            Arena local_arena;
+            std::vector<InternalIterator*> data_inputs;
+            data_inputs.reserve(mems_.size());
+            for (auto* mem : mems_) {
+              data_inputs.push_back(mem->NewDataIterator(ro, &local_arena));
+            }
+            ScopedArenaIterator data_iter(NewMergingIterator(
+                &cfd_->internal_comparator(), data_inputs.data(),
+                static_cast<int>(data_inputs.size()), &local_arena));
+            DeltaCuFlushWindow range(data_iter.get(), &cfd_->internal_comparator(),
+                                     task.first, task.limit);
+            IOStatus task_io;
+            task.status = build_data(&range, &task.output,
+                                     background ? task.filter.get() : &reclaim,
+                                     nullptr, &task_io);
+            assert(!task.status.ok() || task_io.ok());
+            task_io.PermitUncheckedError();
+            if (background) {
+              task.cpu_micros = clock_->CPUMicros() - cpu_start;
+              task.bytes_written = IOSTATS(bytes_written);
+              task.write_nanos = IOSTATS(write_nanos);
+              task.range_sync_nanos = IOSTATS(range_sync_nanos);
+              task.fsync_nanos = IOSTATS(fsync_nanos);
+              task.prepare_write_nanos = IOSTATS(prepare_write_nanos);
+            }
+          };
+          if (task_count > 1) {
+            TEST_SYNC_POINT("FlushJob::DeltaCuParallelBuild");
+          }
+          std::vector<port::Thread> threads;
+          threads.reserve(task_count - 1);
+          for (unsigned i = 1; i < task_count; ++i) {
+            tasks[i].filter =
+                std::make_unique<DeltaMemtableReclaimFilter>(reclaim);
+            threads.emplace_back([&, i]() {
+              auto cleanup = MakeThreadCleanupScopeGuard();
+              build_window(tasks[i], true);
+            });
+          }
+          build_window(tasks[0], false);
+          for (auto& thread : threads) thread.join();
+          for (unsigned i = 0; i < task_count; ++i) {
+            auto& task = tasks[i];
+            if (task.filter) reclaim.MergeBlockedRuns(*task.filter);
+            parallel_cpu_micros += task.cpu_micros;
+            IOSTATS_ADD(bytes_written, task.bytes_written);
+            IOSTATS_ADD(write_nanos, task.write_nanos);
+            IOSTATS_ADD(range_sync_nanos, task.range_sync_nanos);
+            IOSTATS_ADD(fsync_nanos, task.fsync_nanos);
+            IOSTATS_ADD(prepare_write_nanos, task.prepare_write_nanos);
+            if (s.ok()) s = task.status;
+            task.status.PermitUncheckedError();
+            collect_output(&task.output);
+          }
         }
         if (s.ok()) s = window.status();
         if (s.ok() && !direct_consume_spans.empty()) {
@@ -1143,6 +1454,45 @@ Status FlushJob::WriteLevel0Table() {
               delta_reclaim_covers_older_memtables, folded_consume_entries,
               &reclaim);
           num_input_entries += consume_entries;
+        }
+        if (s.ok() && !consume_conflicts.empty()) {
+          TEST_SYNC_POINT("FlushJob::DeltaCuConsumeConflicts");
+          ROCKS_LOG_INFO(db_options_.info_log,
+                         "[%s] [JOB %d] Split Delta consume fallback for %zu CUs",
+                         cfd_->GetName().c_str(), job_context_->job_id,
+                         consume_conflicts.size());
+          std::vector<InternalIterator*> inputs;
+          inputs.reserve(mems_.size());
+          for (auto* mem : mems_) inputs.push_back(mem->NewConsumeIterator(ro, &arena));
+          ScopedArenaIterator consume_iter(NewMergingIterator(
+              &cfd_->internal_comparator(), inputs.data(),
+              static_cast<int>(inputs.size()), &arena));
+          DeltaFlushConsumeConflicts conflicts(consume_iter.get(), consume_conflicts);
+          FileMetaData metadata;
+          metadata.fd = FileDescriptor(versions_->NewFileNumber(), 0, 0);
+          metadata.epoch_number = cfd_->NewEpochNumber();
+          metadata.oldest_ancester_time = oldest_ancester_time;
+          metadata.file_creation_time = current_time;
+          TableProperties properties;
+          TableBuilderOptions consume_options(
+              *cfd_->ioptions(), mutable_cf_options_, cfd_->internal_comparator(),
+              cfd_->int_tbl_prop_collector_factories(), output_compression_,
+              mutable_cf_options_.compression_opts, cfd_->GetID(), cfd_->GetName(),
+              0, false, TableFileCreationReason::kFlush, oldest_key_time,
+              current_time, db_id_, db_session_id_, 0, metadata.fd.GetNumber());
+          uint64_t consume_entries = 0;
+          s = BuildTable(
+              dbname_, versions_, db_options_, consume_options, file_options_,
+              cfd_->table_cache(), &conflicts, {}, &metadata, nullptr,
+              existing_snapshots_, earliest_write_conflict_snapshot_,
+              job_snapshot_seq, snapshot_checker_,
+              mutable_cf_options_.paranoid_file_checks, cfd_->internal_stats(),
+              &io_s, io_tracer_, BlobFileCreationReason::kFlush,
+              seqno_to_time_mapping_, event_logger_, job_context_->job_id,
+              io_priority, &properties, write_hint, nullptr, nullptr, base_,
+              &consume_entries);
+          num_input_entries += consume_entries;
+          extra_data_outputs_.emplace_back(std::move(metadata), std::move(properties));
         }
       } else {
         s = BuildTable(
@@ -1234,7 +1584,8 @@ Status FlushJob::WriteLevel0Table() {
   // Note that here we treat flush as level 0 compaction in internal stats
   InternalStats::CompactionStats stats(CompactionReason::kFlush, 1);
   const uint64_t micros = clock_->NowMicros() - start_micros;
-  const uint64_t cpu_micros = clock_->CPUMicros() - start_cpu_micros;
+  const uint64_t cpu_micros = clock_->CPUMicros() - start_cpu_micros +
+                              parallel_cpu_micros;
   stats.micros = micros;
   stats.cpu_micros = cpu_micros;
 

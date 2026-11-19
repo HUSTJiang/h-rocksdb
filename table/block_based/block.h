@@ -461,6 +461,10 @@ class BlockIter : public InternalIteratorBase<TValue> {
 
   size_t TEST_CurrentEntrySize() { return NextEntryOffset() - current_; }
 
+  bool HasNextInBlock() const {
+    return Valid() && NextEntryOffset() < restarts_;
+  }
+
   uint32_t ValueOffset() const {
     return static_cast<uint32_t>(value_.data() - data_);
   }

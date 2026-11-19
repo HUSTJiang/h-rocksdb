@@ -156,6 +156,16 @@ class WriteBatchInternal {
   // Set the count for the number of entries in the batch.
   static void SetCount(WriteBatch* batch, uint32_t n);
 
+  // Append exact Delta deletes in native WAL format. Only the transaction's
+  // private staging representation is compressed.
+  static void AppendDeltaDeleteRun(WriteBatch* batch, uint32_t cf,
+                                   const Slice& cu, uint32_t offset,
+                                   uint64_t event, uint32_t count,
+                                   bool affine);
+  static size_t DeltaDeleteRecordBytes(uint32_t cf) {
+    return 30 + (cf ? VarintLength(cf) : 0);
+  }
+
   // Return the sequence number for the start of this batch.
   static SequenceNumber Sequence(const WriteBatch* batch);
 

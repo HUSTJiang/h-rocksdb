@@ -10,6 +10,7 @@
 #include "logging/logging.h"
 #include "rocksdb/status.h"
 #include "util/cast_util.h"
+#include "util/math.h"
 #include "utilities/transactions/gaussdb/callback.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 #include "utilities/transactions/gaussdb/gaussdb_utils.h"
@@ -104,6 +105,8 @@ GaussdbTxn::~GaussdbTxn() {
 
 void GaussdbTxn::Initialize(const TransactionOptions& txn_options) {
   PessimisticTransaction::Initialize(txn_options);
+  delta_deletes_.count = 0;
+  stage_delta_deletes_ = txn_options.max_write_batch_size == 0 && !derived_txn_;
   if (txn_options.write_batch_flush_threshold < 0) {
     write_batch_flush_threshold_ =
         txn_db_impl_->GetTxnDBOptions().default_write_batch_flush_threshold;
@@ -159,12 +162,22 @@ Status GaussdbTxn::Merge(ColumnFamilyHandle* column_family, const Slice& key,
 Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
                           const bool assume_tracked) {
   return HandleWrite([&]() {
-    Status s = GetBatchForWrite()->Delete(column_family, key);
+    auto* cfd = column_family
+        ? static_cast<ColumnFamilyHandleImpl*>(column_family)->cfd()
+        : nullptr;
+    const bool cleanup = cfd && cfd->ioptions()->enable_delta_local_lifecycle &&
+                         cfd->GetName() == "delta";
+    Status s;
+    if (cleanup && cfd->GetID() != 0 && stage_delta_deletes_ && !write_batch_exposed_ &&
+        !IndexingEnabled() && key.size() == 28 &&
+        cfd->user_comparator() == BytewiseComparator()) {
+      StageDeltaDelete(cfd->GetID(), key);
+    } else {
+      s = GetBatchForWrite()->Delete(column_family, key);
+    }
     if (s.ok()) {
       num_deletes_++;
-      auto* cfd = static_cast<ColumnFamilyHandleImpl*>(column_family)->cfd();
-      if (cfd->ioptions()->enable_delta_local_lifecycle &&
-          cfd->GetName() == "delta") {
+      if (cleanup) {
         delta_cleanup_cf_id_ = cfd->GetID();
         ++delta_cleanup_count_;
       }
@@ -176,12 +189,17 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
 Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
                           const SliceParts& key,
                           const bool assume_tracked) {
+  if (key.num_parts == 1) {
+    return Delete(column_family, key.parts[0], assume_tracked);
+  }
   return HandleWrite([&]() {
     Status s = GetBatchForWrite()->Delete(column_family, key);
     if (s.ok()) {
       num_deletes_++;
-      auto* cfd = static_cast<ColumnFamilyHandleImpl*>(column_family)->cfd();
-      if (cfd->ioptions()->enable_delta_local_lifecycle &&
+      auto* cfd = column_family
+          ? static_cast<ColumnFamilyHandleImpl*>(column_family)->cfd()
+          : nullptr;
+      if (cfd && cfd->ioptions()->enable_delta_local_lifecycle &&
           cfd->GetName() == "delta") {
         delta_cleanup_cf_id_ = cfd->GetID();
         ++delta_cleanup_count_;
@@ -189,6 +207,63 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
     }
     return s;
   });
+}
+
+void GaussdbTxn::StageDeltaDelete(uint32_t cf, const Slice& key) {
+  auto& run = delta_deletes_;
+  const uint32_t offset = EndianSwapValue(DecodeFixed32(key.data() + 16));
+  const uint64_t event = EndianSwapValue(DecodeFixed64(key.data() + 20));
+  if (run.count != 0 && run.count < 65536 && run.cf == cf &&
+      uint64_t(run.offset) + run.count == offset &&
+      memcmp(run.cu.data(), key.data(), run.cu.size()) == 0) {
+    const bool next_affine = run.event <= UINT64_MAX - run.count &&
+                             event == run.event + run.count;
+    if (run.count == 1 && next_affine) run.affine = true;
+    if (run.affine ? next_affine : event == run.event) {
+      ++run.count;
+      return;
+    }
+  }
+  MaterializeDeltaDeletes();
+  memcpy(run.cu.data(), key.data(), run.cu.size());
+  run.cf = cf;
+  run.offset = offset;
+  run.event = event;
+  run.count = 1;
+  run.affine = false;
+}
+
+void GaussdbTxn::MaterializeDeltaDeletes() {
+  auto& run = delta_deletes_;
+  if (run.count == 0) return;
+  if (run.count > 1) {
+    TEST_SYNC_POINT_CALLBACK("GaussdbTxn::DeltaDeleteRun", &run.count);
+  }
+  WriteBatchInternal::AppendDeltaDeleteRun(
+      write_batch_.GetWriteBatch(), run.cf, Slice(run.cu.data(), run.cu.size()),
+      run.offset, run.event, run.count, run.affine);
+  run.count = 0;
+}
+
+WriteBatchBase* GaussdbTxn::GetBatchForWrite() {
+  MaterializeDeltaDeletes();
+  return TransactionBaseImpl::GetBatchForWrite();
+}
+
+WriteBatchWithIndex* GaussdbTxn::GetWriteBatch() {
+  MaterializeDeltaDeletes();
+  write_batch_exposed_ = true;
+  return TransactionBaseImpl::GetWriteBatch();
+}
+
+void GaussdbTxn::PutLogData(const Slice& blob) {
+  MaterializeDeltaDeletes();
+  TransactionBaseImpl::PutLogData(blob);
+}
+
+void GaussdbTxn::EnableIndexing() {
+  MaterializeDeltaDeletes();
+  TransactionBaseImpl::EnableIndexing();
 }
 
 Status GaussdbTxn::SingleDelete(ColumnFamilyHandle* column_family,
@@ -306,8 +381,11 @@ Status GaussdbTxn::MaybeFlushWriteBatchToDB() {
   const bool kPrepared = true;
   Status s;
   if (write_batch_flush_threshold_ > 0 &&
-      write_batch_.GetWriteBatch()->Count() > 0 &&
-      write_batch_.GetDataSize() >
+      (delta_deletes_.count != 0 || write_batch_.GetWriteBatch()->Count() > 0) &&
+      write_batch_.GetDataSize() +
+          (delta_deletes_.count == 0 ? 0 :
+              delta_deletes_.count *
+              WriteBatchInternal::DeltaDeleteRecordBytes(delta_deletes_.cf)) >
           static_cast<size_t>(write_batch_flush_threshold_)) {
     assert(GetState() != PREPARED);
     s = FlushWriteBatchToDB(!kPrepared);
@@ -316,6 +394,7 @@ Status GaussdbTxn::MaybeFlushWriteBatchToDB() {
 }
 
 Status GaussdbTxn::FlushWriteBatchToDB(bool prepared) {
+  MaterializeDeltaDeletes();
   // If the current write batch contains savepoints, then some special handling
   // is required so that RollbackToSavepoint can work.
   //
@@ -345,7 +424,7 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
     }
   }
 
-  WriteBatch* batch = GetWriteBatch()->GetWriteBatch();
+  WriteBatch* batch = write_batch_.GetWriteBatch();
 
   // There is two cases in which no need to flush batch to db:
   // 1. for unprepare batch which has no data
@@ -797,6 +876,7 @@ Status GaussdbTxn::RollbackInternal() {
 }
 
 void GaussdbTxn::Clear() {
+  delta_deletes_.count = 0;
   delta_cleanup_cf_id_ = 0;
   delta_cleanup_count_ = 0;
   if (!recovered_txn_) {
@@ -822,6 +902,7 @@ void GaussdbTxn::Clear() {
 }
 
 void GaussdbTxn::SetSavePoint() {
+  MaterializeDeltaDeletes();
   InvariantCheckForSavePoint();
 
   PessimisticTransaction::SetSavePoint();
@@ -832,6 +913,7 @@ void GaussdbTxn::SetSavePoint() {
 }
 
 Status GaussdbTxn::RollbackToSavePoint() {
+  MaterializeDeltaDeletes();
   InvariantCheckForSavePoint();
 
   if (unflushed_save_points_ != nullptr && unflushed_save_points_->size() > 0) {
@@ -950,6 +1032,7 @@ Status GaussdbTxn::RollbackToSavePointInternal() {
 }
 
 Status GaussdbTxn::PopSavePoint() {
+  MaterializeDeltaDeletes();
   InvariantCheckForSavePoint();
 
   if (unflushed_save_points_ != nullptr && unflushed_save_points_->size() > 0) {
@@ -1314,7 +1397,8 @@ Status GaussdbTxn::FlushWriteBufferToDB() { return FlushWriteBatchToDB(false); }
 Status GaussdbTxn::CommitWithoutPrepareInternalWithCsn(
     CommitSequenceNumber csn) {
   // Let WriteInternal count the actual records, including unindexed writes.
-  return CommitBatchInternal(GetWriteBatch()->GetWriteBatch(), 0, csn);
+  MaterializeDeltaDeletes();
+  return CommitBatchInternal(write_batch_.GetWriteBatch(), 0, csn);
 }
 
 Status GaussdbTxn::CommitBatchInternal(WriteBatch* batch, size_t batch_cnt,

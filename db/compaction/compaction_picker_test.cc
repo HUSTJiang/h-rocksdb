@@ -253,6 +253,37 @@ TEST_F(CompactionPickerTest, Level0Trigger) {
   ASSERT_EQ(2U, compaction->input(0, 1)->fd.GetNumber());
 }
 
+TEST_F(CompactionPickerTest, DeltaPromotesCleanRangePastBlockedFiles) {
+  ioptions_.enable_delta_local_lifecycle = true;
+  mutable_cf_options_.level0_file_num_compaction_trigger = 2;
+  mutable_cf_options_.max_compaction_bytes = 10000;
+  mutable_cf_options_.compression_per_level.assign(6, kNoCompression);
+  NewVersionStorage(6, kCompactionStyleLevel);
+  Add(0, 1, "a", "z", 1000, 0, 400, 400);
+  Add(0, 2, "m", "z", 1000, 0, 300, 300);
+  Add(0, 3, "a", "e", 1000, 0, 200, 200);
+  Add(0, 4, "m", "z", 1000, 0, 100, 100);
+  Add(1, 5, "m", "z", 1000, 0, 50, 50);
+  file_map_.at(1).first->delta_role = DeltaFileRole::kConsume;
+  for (uint32_t n : {2, 3, 4}) {
+    auto* file = file_map_.at(n).first;
+    file->delta_role = DeltaFileRole::kData;
+    file->epoch_number = 5 - n;
+  }
+  file_map_.at(1).first->epoch_number = 4;
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> compaction(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_TRUE(compaction);
+  ASSERT_EQ(1, compaction->output_level());
+  ASSERT_TRUE(compaction->IsTrivialMove());
+  ASSERT_EQ(1U, compaction->num_input_levels());
+  ASSERT_EQ(1U, compaction->num_input_files(0));
+  ASSERT_EQ(3U, compaction->input(0, 0)->fd.GetNumber());
+}
+
 TEST_F(CompactionPickerTest,
        DeltaConsumeMaintenanceAvoidsRepeatedLargeHistory) {
   ioptions_.enable_delta_local_lifecycle = true;
@@ -324,6 +355,21 @@ TEST_F(CompactionPickerTest, DeltaConsumeMaintenanceBoundsPressureAndJobBytes) {
   ASSERT_EQ(2U, compaction->num_input_files(0));
   level_compaction_picker.ReleaseCompactionFiles(compaction.get(),
                                                  Status::OK());
+}
+
+TEST_F(CompactionPickerTest, MarkedConsumeFileDoesNotAdvertiseDataWork) {
+  ioptions_.enable_delta_local_lifecycle = true;
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  NewVersionStorage(6, kCompactionStyleLevel);
+  Add(0, 1, "100", "200", 1024);
+  auto* consume = file_map_[1].first;
+  consume->delta_role = DeltaFileRole::kConsume;
+  consume->marked_for_compaction = true;
+  Add(1, 2, "300", "400", 1024);
+  UpdateVersionStorageInfo();
+
+  ASSERT_FALSE(vstorage_->DeltaConsumeCompactionPending());
+  ASSERT_FALSE(level_compaction_picker.NeedsCompaction(vstorage_.get()));
 }
 
 TEST_F(CompactionPickerTest, Level1Trigger) {
@@ -2941,6 +2987,54 @@ TEST_F(CompactionPickerTest, IntraL0MaxCompactionBytesHit) {
   ASSERT_EQ(CompactionReason::kLevelL0FilesNum,
             compaction->compaction_reason());
   ASSERT_EQ(0, compaction->output_level());
+}
+
+TEST_F(CompactionPickerTest, DeltaIntraL0IncludesOverlappingEpochSibling) {
+  ioptions_.enable_delta_local_lifecycle = true;
+  mutable_cf_options_.level0_file_num_compaction_trigger = 3;
+
+  for (auto scenario : {"available", "compacting", "over budget"}) {
+    SCOPED_TRACE(scenario);
+    const bool over_budget = std::string(scenario) == "over budget";
+    const bool compacting = std::string(scenario) == "compacting";
+    mutable_cf_options_.max_compaction_bytes = over_budget ? 1199999 : 1200000;
+    NewVersionStorage(6, kCompactionStyleLevel);
+    auto add_l0 = [&](uint32_t number, const char* smallest, const char* largest,
+                      uint64_t size, SequenceNumber seq, uint64_t epoch) {
+      Add(0, number, smallest, largest, size, 0, seq, seq, 0, false,
+          Temperature::kUnknown, kUnknownOldestAncesterTime, Slice(), Slice(),
+          epoch);
+    };
+    add_l0(1, "100", "150", 200000, 108, 8);
+    add_l0(2, "351", "400", 200000, 107, 7);
+    add_l0(3, "250", "300", 200000, 106, 6);
+    add_l0(4, "151", "200", 200000, 105, 5);
+    // The cost heuristic stops before #5, but its range intersects the
+    // output of files #1–#4, which inherits its epoch from #4.
+    add_l0(5, "201", "249", 400000, 105, 5);
+    add_l0(6, "401", "450", 200000, 105, 5);
+    Add(1, 7, "100", "450");
+    file_map_.at(7).first->being_compacted = true;
+    file_map_.at(5).first->being_compacted = compacting;
+    UpdateVersionStorageInfo();
+
+    std::unique_ptr<Compaction> compaction(level_compaction_picker.PickCompaction(
+        cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+        &log_buffer_));
+    if (over_budget || compacting) {
+      ASSERT_FALSE(compaction);
+      continue;
+    }
+    ASSERT_TRUE(compaction);
+    ASSERT_EQ(0, compaction->output_level());
+    ASSERT_EQ(1U, compaction->num_input_levels());
+    ASSERT_EQ(5U, compaction->num_input_files(0));
+    for (size_t i = 0; i < 5; ++i) {
+      ASSERT_EQ(i + 1, compaction->input(0, i)->fd.GetNumber());
+    }
+    level_compaction_picker.ReleaseCompactionFiles(compaction.get(),
+                                                   Status::OK());
+  }
 }
 
 TEST_F(CompactionPickerTest, UniversalMarkedCompactionFullOverlap) {

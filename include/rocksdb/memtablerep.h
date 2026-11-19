@@ -379,6 +379,7 @@ class MemTableRep {
   virtual Iterator* GetDataIterator(Arena* arena = nullptr) {
     return GetIterator(arena);
   }
+  virtual Iterator* GetConsumeIterator(Arena*) { return nullptr; }
   // Maintenance hints, not deletion proofs. One entry covers 16 existing
   // 256-offset Pages. Storage belongs to the rep, outside its payload Arena.
   struct DeltaLifecycleSegment {

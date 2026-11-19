@@ -59,7 +59,8 @@ class GaussdbTxnReadCallback : public ReadCallback {
   GaussdbTxnReadCallback(GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq,
                          CommitSequenceNumber csn, SequenceNumber oldest_lsn,
                          const std::map<SequenceNumber, size_t>& unprep_seqs,
-                         bool is_secondary = false);
+                         bool is_secondary = false,
+                         bool reuse_delta_outcomes = false);
 
   virtual ~GaussdbTxnReadCallback() {}
 
@@ -78,6 +79,7 @@ class GaussdbTxnReadCallback : public ReadCallback {
   SequenceNumber oldest_lsn_;
   bool snap_released_ = false;
   bool is_secondary_ = false;
+  uint64_t delta_cache_id_ = 0;
   // Safety check to ensure that the caller has checked invalid statuses
   bool valid_checked_ = false;
   // Private to this read view. Only immutable CSNLOG outcomes are admitted;

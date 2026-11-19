@@ -1967,7 +1967,9 @@ InternalIterator* DBImpl::NewInternalIterator(
       &cfd->internal_comparator(), arena,
       !read_options.total_order_seek &&
           super_version->mutable_cf_options.prefix_extractor != nullptr,
-      read_options.iterate_upper_bound);
+      read_options.iterate_upper_bound,
+      cfd->ioptions()->enable_delta_local_lifecycle &&
+          cfd->user_comparator() == BytewiseComparator());
   if ((cfd->GetName() == "index" &&
        cfd->ioptions()->enable_index_cf_acceleration) ||
       (cfd->GetName() == "cudesc" &&

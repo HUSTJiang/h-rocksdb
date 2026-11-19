@@ -31,6 +31,7 @@
 #include "rocksdb/table.h"
 #include "rocksdb/utilities/delta_cu_memtable.h"
 #include "rocksdb/utilities/checkpoint.h"
+#include "rocksdb/utilities/transaction_db.h"
 #include "table/block_based/block_based_table_builder.h"
 #include "table/block_based/delta_cu_consume.h"
 #include "test_util/sync_point.h"
@@ -4642,6 +4643,340 @@ TEST_F(DeltaCuRepTest, ConsumeSstGetAndPrefixOverlapAsyncReadsAndFallback) {
     db.reset();
     ASSERT_OK(DestroyDB(path, options));
   }
+}
+
+TEST_F(DeltaCuRepTest, ParallelFlushPublishesReadableL0Runs) {
+  const auto path = test::PerThreadDBPath("delta_parallel_l0_runs");
+  Options options;
+  options.create_if_missing = true;
+  options.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+  options.enable_delta_local_lifecycle = true;
+  options.prefix_extractor.reset(NewCappedPrefixTransform(16));
+  options.disable_auto_compactions = true;
+  options.target_file_size_base = 4096;
+  options.compression = kNoCompression;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  static_cast_with_check<DBImpl>(raw)->StopDeltaReclamation();
+
+  auto* sync = SyncPoint::GetInstance();
+  struct ResetSyncPoints {
+    ~ResetSyncPoints() {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    }
+  } reset;
+  unsigned parallel_batches = 0;
+  unsigned run_children = 0;
+  unsigned directory_plans = 0;
+  unsigned direct_blocks = 0;
+  unsigned prefix_gaps = 0;
+  sync->SetCallBack("FlushJob::DeltaCuParallelBuild",
+                    [&](void*) { ++parallel_batches; });
+  sync->SetCallBack("DeltaL0Run::Iterator",
+                    [&](void*) { ++run_children; });
+  sync->SetCallBack("FlushJob::DeltaCuDirectoryPlan",
+                    [&](void*) { ++directory_plans; });
+  sync->SetCallBack("MergingIterator::DeltaDataBlock",
+                    [&](void*) { ++direct_blocks; });
+  sync->SetCallBack("LevelIterator::DeltaPrefixGap",
+                    [&](void*) { ++prefix_gaps; });
+  sync->EnableProcessing();
+
+  const std::string before(512, 'a');
+  const std::string after(512, 'b');
+  WriteBatch first;
+  for (uint32_t cu = 1; cu <= 6; ++cu) {
+    for (uint32_t row = 0; row < 16; ++row) {
+      ASSERT_OK(first.Put(CuKey(cu, row), before));
+    }
+  }
+  ASSERT_OK(db->Write(WriteOptions(), &first));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  const Snapshot* snapshot = db->GetSnapshot();
+  WriteBatch second;
+  for (uint32_t cu = 1; cu <= 6; ++cu) {
+    ASSERT_OK(second.Delete(CuKey(cu, 0)));
+    for (uint32_t row = 1; row < 16; ++row) {
+      ASSERT_OK(second.Put(CuKey(cu, row), after));
+    }
+  }
+  for (uint32_t row = 0; row < 16; ++row) {
+    ASSERT_OK(second.Put(CuKey(7, row), after));
+  }
+  ASSERT_OK(db->Write(WriteOptions(), &second));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_GE(parallel_batches, 2U);
+  ASSERT_GE(directory_plans, 2U);
+
+  ReadOptions routed_read;
+  routed_read.prefix_same_as_start = true;
+  routed_read.auto_prefix_mode = true;
+  std::unique_ptr<Iterator> routed(db->NewIterator(routed_read));
+  routed->Seek(CuKey(0, 0).substr(0, 16));
+  ASSERT_FALSE(routed->Valid());
+  ASSERT_OK(routed->status());
+  ASSERT_GT(prefix_gaps, 0U);
+  routed->Seek(CuKey(2, 1).substr(0, 20));
+  for (unsigned row = 1; row < 16; ++row, routed->Next()) {
+    ASSERT_TRUE(routed->Valid());
+    ASSERT_EQ(CuKey(2, row), routed->key());
+    ASSERT_EQ(after, routed->value());
+  }
+  ASSERT_FALSE(routed->Valid());
+  ASSERT_OK(routed->status());
+  routed->Seek(CuKey(7, 0).substr(0, 16));
+  for (unsigned row = 0; row < 16; ++row, routed->Next()) {
+    ASSERT_TRUE(routed->Valid());
+    ASSERT_EQ(CuKey(7, row), routed->key());
+    ASSERT_EQ(after, routed->value());
+  }
+  ASSERT_FALSE(routed->Valid());
+  ASSERT_OK(routed->status());
+  ASSERT_GT(direct_blocks, 0U);
+  routed.reset();
+
+  const std::string lower_key = CuKey(2, 0);
+  const std::string upper_key = CuKey(5, 0);
+  const Slice lower(lower_key), upper(upper_key);
+  const auto check_scan = [&](const Snapshot* view) {
+    ReadOptions read;
+    read.snapshot = view;
+    read.iterate_lower_bound = &lower;
+    read.iterate_upper_bound = &upper;
+    std::unique_ptr<Iterator> it(db->NewIterator(read));
+    it->Seek(lower);
+    for (uint32_t cu = 2; cu < 5; ++cu) {
+      for (uint32_t row = view ? 0 : 1; row < 16; ++row, it->Next()) {
+        ASSERT_TRUE(it->Valid());
+        ASSERT_EQ(CuKey(cu, row), it->key());
+        ASSERT_EQ(view ? before : after, it->value());
+      }
+    }
+    ASSERT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+    it->SeekForPrev(CuKey(4, 15));
+    for (uint32_t cu = 4; cu >= 2; --cu) {
+      for (int row = 15; row >= (view ? 0 : 1); --row, it->Prev()) {
+        ASSERT_TRUE(it->Valid());
+        ASSERT_EQ(CuKey(cu, row), it->key());
+      }
+    }
+    ASSERT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+  };
+  ASSERT_NO_FATAL_FAILURE(check_scan(snapshot));
+  ASSERT_NO_FATAL_FAILURE(check_scan(nullptr));
+  ASSERT_GE(run_children, 4U);
+  db->ReleaseSnapshot(snapshot);
+  ASSERT_OK(db->VerifyChecksum());
+  db.reset();
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  ASSERT_NO_FATAL_FAILURE(check_scan(nullptr));
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+
+TEST_F(DeltaCuRepTest, FlushSeparatesInterleavedConsumeHistories) {
+  const auto path = test::PerThreadDBPath("delta_interleaved_flush");
+  Options options;
+  options.create_if_missing = true;
+  options.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+  options.enable_delta_local_lifecycle = true;
+  options.disable_auto_compactions = true;
+  options.flush_verify_memtable_count = true;
+  options.allow_2pc = true;
+  std::vector<ColumnFamilyDescriptor> families{
+      {kDefaultColumnFamilyName, options}};
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = WRITE_PREPARED;
+  std::vector<ColumnFamilyHandle*> handles;
+  TransactionDB* raw = nullptr;
+  ASSERT_OK(DestroyDB(path, options));
+  ASSERT_OK(TransactionDB::Open(options, txn_options, path, families, &handles,
+                                &raw));
+  std::unique_ptr<TransactionDB> db(raw);
+  std::unique_ptr<ColumnFamilyHandle> handle(handles[0]);
+  auto* impl = static_cast<DBImpl*>(raw->GetRootDB());
+  impl->StopDeltaReclamation();
+  const auto write = [&](WriteBatch* batch) {
+    return db->Write(WriteOptions(), batch);
+  };
+  WriteBatch setup;
+  for (uint32_t row = 0; row < 32; ++row) {
+    ASSERT_OK(setup.Put(CuKey(1, row, 100 + row), "first"));
+    ASSERT_OK(setup.Put(CuKey(1, row, 200 + row), "second"));
+    ASSERT_OK(setup.Put(CuKey(2, row, 300 + row), "other"));
+  }
+  ASSERT_OK(write(&setup));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  const auto* snapshot = db->GetSnapshot();
+  for (uint64_t event : {100U, 200U, 300U}) {
+    auto cu = event == 300 ? 2U : 1U;
+    WriteBatch changes;
+    for (uint32_t row = 0; row < 32; ++row) {
+      ASSERT_OK(changes.Delete(CuKey(cu, row, event + row)));
+    }
+    ASSERT_OK(write(&changes));
+  }
+  WriteBatch reinsert;
+  ASSERT_OK(reinsert.Put(CuKey(1, 0, 100), "reinserted"));
+  ASSERT_OK(reinsert.Put(CuKey(3, 0), "survivor"));
+  ASSERT_OK(write(&reinsert));
+  unsigned conflicts = 0;
+  auto* sync = SyncPoint::GetInstance();
+  struct ResetSyncPoints {
+    ~ResetSyncPoints() {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    }
+  } reset_sync;
+  sync->SetCallBack("FlushJob::DeltaCuConsumeConflicts",
+                    [&](void*) { ++conflicts; });
+  sync->EnableProcessing();
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_EQ(conflicts, 1);
+  auto* cfd = static_cast<ColumnFamilyHandleImpl*>(handle.get())->cfd();
+  unsigned consume_ssts = 0;
+  for (const auto* file : cfd->current()->storage_info()->LevelFiles(0)) {
+    ASSERT_NE(file->delta_role, DeltaFileRole::kMixed);
+    consume_ssts += file->delta_role == DeltaFileRole::kConsume;
+  }
+  ASSERT_EQ(consume_ssts, 2);
+  const auto check_latest = [&]() {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), CuKey(1, 0, 100), &value));
+    ASSERT_EQ(value, "reinserted");
+    ASSERT_TRUE(db->Get(ReadOptions(), CuKey(1, 5, 105), &value).IsNotFound());
+    ASSERT_TRUE(db->Get(ReadOptions(), CuKey(1, 5, 205), &value).IsNotFound());
+    ASSERT_TRUE(db->Get(ReadOptions(), CuKey(2, 5, 305), &value).IsNotFound());
+    ASSERT_OK(db->Get(ReadOptions(), CuKey(3, 0), &value));
+    ASSERT_EQ(value, "survivor");
+  };
+  ReadOptions old;
+  old.snapshot = snapshot;
+  std::string value;
+  ASSERT_OK(db->Get(old, CuKey(1, 5, 105), &value));
+  ASSERT_EQ(value, "first");
+  ASSERT_OK(db->Get(old, CuKey(1, 0, 100), &value));
+  ASSERT_EQ(value, "first");
+  ASSERT_NO_FATAL_FAILURE(check_latest());
+  db->ReleaseSnapshot(snapshot);
+  ASSERT_OK(db->VerifyChecksum());
+  handle.reset();
+  db.reset();
+  handles.clear();
+  ASSERT_OK(TransactionDB::Open(options, txn_options, path, families, &handles,
+                                &raw));
+  db.reset(raw);
+  handle.reset(handles[0]);
+  ASSERT_NO_FATAL_FAILURE(check_latest());
+  handle.reset();
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+
+TEST_F(DeltaCuRepTest, TransactionBatchesCleanupRunsAcrossSavepointsAndRecovery) {
+  const auto path = test::PerThreadDBPath("delta_txn_cleanup_run");
+  DBOptions db_options;
+  db_options.create_if_missing = true;
+  db_options.create_missing_column_families = true;
+  db_options.allow_2pc = true;
+  db_options.avoid_flush_during_shutdown = true;
+  db_options.enable_delta_cf_acceleration = true;
+  ColumnFamilyOptions delta;
+  delta.enable_delta_local_lifecycle = true;
+  delta.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+  delta.disable_auto_compactions = true;
+  std::vector<ColumnFamilyDescriptor> families{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions()}, {"delta", delta}};
+  TransactionDBOptions txn_db_options;
+  txn_db_options.write_policy = GAUSSDB;
+  txn_db_options.get_oldest_xid_callback = [] { return 1; };
+  txn_db_options.get_dws_csn_callback = [](uint64_t) { return 500; };
+  txn_db_options.interrupt_callback = [] { return false; };
+  txn_db_options.dws_sync_xid_callback = [](uint64_t) { return false; };
+  txn_db_options.transaction_sync_timeout_callback = [](uint64_t, uint64_t) {};
+  txn_db_options.rollback_deletion_type_callback =
+      [](TransactionDB*, ColumnFamilyHandle*, const Slice&) { return false; };
+  std::vector<ColumnFamilyHandle*> handles;
+  TransactionDB* raw = nullptr;
+  ASSERT_OK(DestroyDB(path, Options(db_options, ColumnFamilyOptions()), families));
+  ASSERT_OK(TransactionDB::Open(db_options, txn_db_options, path, families,
+                                &handles, &raw));
+  std::unique_ptr<TransactionDB> db(raw);
+  WriteOptions write;
+  write.protection_bytes_per_key = 8;
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(write));
+  ASSERT_OK(txn->SetName("100"));
+  txn->DisableIndexing();
+  for (uint32_t row = 0; row < 12; ++row) {
+    ASSERT_OK(txn->Put(handles[1], CuKey(7, row, 200 + row), "present"));
+  }
+  ASSERT_OK(txn->CommitWithCsn(500));
+  txn.reset();
+
+  std::vector<uint32_t> runs;
+  auto* sync = SyncPoint::GetInstance();
+  struct ResetSyncPoints {
+    ~ResetSyncPoints() {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    }
+  } reset_sync;
+  sync->SetCallBack("GaussdbTxn::DeltaDeleteRun", [&](void* count) {
+    runs.push_back(*static_cast<uint32_t*>(count));
+  });
+  sync->EnableProcessing();
+  txn.reset(db->BeginTransaction(write));
+  ASSERT_OK(txn->SetName("101"));
+  txn->DisableIndexing();
+  for (uint32_t row = 0; row < 4; ++row) {
+    ASSERT_OK(txn->Delete(handles[1], CuKey(7, row, 200 + row)));
+  }
+  txn->SetSavePoint();
+  for (uint32_t row = 4; row < 8; ++row) {
+    ASSERT_OK(txn->Delete(handles[1], CuKey(7, row, 200 + row)));
+  }
+  ASSERT_OK(txn->RollbackToSavePoint());
+  for (uint32_t row = 8; row < 12; ++row) {
+    ASSERT_OK(txn->Delete(handles[1], CuKey(7, row, 200 + row)));
+  }
+  ASSERT_OK(txn->CommitWithCsn(501));
+  txn.reset();
+  ASSERT_EQ(runs, (std::vector<uint32_t>{4, 4, 4}));
+  auto verify = [&] {
+    std::unique_ptr<Transaction> reader(db->BeginTransaction(write));
+    ReadOptions read;
+    read.snapshot_csn = 600;
+    read.xmin = 1;
+    for (uint32_t row = 0; row < 12; ++row) {
+      std::string value;
+      const Status status =
+          reader->Get(read, handles[1], CuKey(7, row, 200 + row), &value);
+      if (row >= 4 && row < 8) {
+        ASSERT_OK(status);
+        ASSERT_EQ(value, "present");
+      } else {
+        ASSERT_TRUE(status.IsNotFound());
+      }
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(verify());
+  for (auto* handle : handles) ASSERT_OK(db->DestroyColumnFamilyHandle(handle));
+  handles.clear();
+  ASSERT_OK(db->Close());
+  db.reset();
+  ASSERT_OK(TransactionDB::Open(db_options, txn_db_options, path, families,
+                                &handles, &raw));
+  db.reset(raw);
+  ASSERT_NO_FATAL_FAILURE(verify());
+  for (auto* handle : handles) ASSERT_OK(db->DestroyColumnFamilyHandle(handle));
+  db.reset();
+  ASSERT_OK(DestroyDB(path, Options(db_options, ColumnFamilyOptions()), families));
 }
 
 TEST_F(DeltaCuRepTest, PersistedDataDirectorySkipsRepeatedIndexSeek) {

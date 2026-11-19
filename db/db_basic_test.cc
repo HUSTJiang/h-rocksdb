@@ -10967,6 +10967,20 @@ TEST_F(DBBasicTest, ReadCallbackReusesOnlyAuthoritativeTerminalOutcomes) {
   ASSERT_TRUE(secondary.IsVisibleFullCheck(10));
   ASSERT_TRUE(secondary.IsVisibleFullCheck(10));
   ASSERT_EQ(15U, lookups);  // Secondary reads never reuse primary hints.
+
+  GaussdbTxnReadCallback delta_scan(engine, 1000, 1000, 200, 0, empty,
+                                   false, true);
+  ASSERT_TRUE(delta_scan.IsVisibleFullCheck(10));
+  ASSERT_EQ(16U, lookups);
+  GaussdbTxnReadCallback delta_other_view(engine, 1000, 1000, 100, 0, empty,
+                                         false, true);
+  ASSERT_FALSE(delta_other_view.IsVisibleFullCheck(10));
+  ASSERT_EQ(16U, lookups);  // A new iterator reuses the CSN, then tests its view.
+  ASSERT_OK(state(31, PackXidInProgress(102)));
+  ASSERT_FALSE(delta_scan.IsVisibleFullCheck(31));
+  ASSERT_OK(state(31, 99));
+  ASSERT_TRUE(delta_other_view.IsVisibleFullCheck(31));
+  ASSERT_EQ(18U, lookups);
 }
 
 // Param 0: If true, set read_options.deadline

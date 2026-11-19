@@ -636,10 +636,10 @@ bool GaussdbTxnDB::DestructTransactionInvariantCheck(bool derived_txn,
 struct GaussdbTxnDB::IteratorState {
   IteratorState(GaussdbTxnDB* txn_db, SequenceNumber sequence, SequenceNumber command_seq,
                 CommitSequenceNumber csn, SequenceNumber oldest_lsn,
-                GaussdbTxn* txn)
+                GaussdbTxn* txn, bool reuse_delta_outcomes = false)
       : callback(txn_db, sequence, command_seq, csn, oldest_lsn,
                  txn ? txn->GetUnpreparedSequenceNumbers() : kEmptyUnprepSeqs,
-                 txn_db->IsSecondary()) {}
+                 txn_db->IsSecondary(), reuse_delta_outcomes) {}
   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
 
   GaussdbTxnReadCallback callback;
@@ -898,8 +898,9 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
 
   auto* cfd =
       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
-  auto* state =
-      new IteratorState(this, snapshot_seq, command_seq, snapshot_csn, oldest_lsn, txn);
+  auto* state = new IteratorState(
+      this, snapshot_seq, command_seq, snapshot_csn, oldest_lsn, txn,
+      cfd->ioptions()->enable_delta_local_lifecycle);
   auto* db_iter = db_impl_->NewIteratorImpl(
       options_cpy, cfd, state->MaxVisibleSeq(), &state->callback,
       expose_blob_index, allow_refresh);

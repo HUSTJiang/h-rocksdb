@@ -3,11 +3,38 @@
 #include "utilities/transactions/gaussdb/callback.h"
 
 namespace ROCKSDB_NAMESPACE {
+namespace {
+
+struct DeltaTerminalOutcome {
+  uint64_t db_id = 0;
+  SequenceNumber sequence = 0;
+  CommitSequenceNumber csn = kInvalidCsn;
+};
+
+// Repeated CU seeks on one query worker open fresh iterators. Retain only
+// authoritative terminal results across those iterators, with a fixed memory
+// cost and no shared cache lock. The id is never reused on reopen.
+DeltaTerminalOutcome& DeltaOutcomeSlot(uint64_t db_id, SequenceNumber seq) {
+  static thread_local std::array<DeltaTerminalOutcome, 4096> outcomes;
+  return outcomes[(seq ^ (seq >> 12) ^ (db_id * 1319)) % outcomes.size()];
+}
+
+bool TerminalVisible(CommitSequenceNumber csn, CommitSequenceNumber snapshot) {
+  return CSNIsFrozen(csn) || (CSNIsCommitted(csn) && GetCSN(csn) < snapshot);
+}
+
+}  // namespace
+
+uint64_t GaussdbTxnDB::NewDeltaReadCacheId() {
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
 
 GaussdbTxnReadCallback::GaussdbTxnReadCallback(
     GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq, CommitSequenceNumber csn,
     SequenceNumber oldest_lsn,
-    const std::map<SequenceNumber, size_t>& unprep_seqs, bool is_secondary)
+    const std::map<SequenceNumber, size_t>& unprep_seqs, bool is_secondary,
+    bool reuse_delta_outcomes)
     // Pass our last uncommitted seq as the snapshot to the parent class to
     // ensure that the parent will not prematurely filter out own writes. We
     // will do the exact comparison against snapshots in IsVisibleFullCheck
@@ -19,7 +46,10 @@ GaussdbTxnReadCallback::GaussdbTxnReadCallback(
       command_seq_(command_seq),
       csn_(csn),
       oldest_lsn_(oldest_lsn),
-      is_secondary_(is_secondary) {}
+      is_secondary_(is_secondary),
+      delta_cache_id_(reuse_delta_outcomes && !is_secondary
+                          ? db->delta_read_cache_id_
+                          : 0) {}
 
 bool GaussdbTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
   // Secondary has no transaction writes, skip unprep_seqs check.
@@ -38,12 +68,26 @@ bool GaussdbTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
   if (is_secondary_) return gaussdb_->IsInSnapshot(seq, csn_);
   auto& outcome = terminal_outcomes_[seq % terminal_outcomes_.size()];
   if (outcome.sequence == seq && outcome.csn != COMMITSEQNO_INVALID) {
-    return CSNIsFrozen(outcome.csn) ||
-           (CSNIsCommitted(outcome.csn) && GetCSN(outcome.csn) < csn_);
+    return TerminalVisible(outcome.csn, csn_);
+  }
+  DeltaTerminalOutcome* shared_outcome = nullptr;
+  if (delta_cache_id_ != 0) {
+    shared_outcome = &DeltaOutcomeSlot(delta_cache_id_, seq);
+    if (shared_outcome->db_id == delta_cache_id_ &&
+        shared_outcome->sequence == seq &&
+        seq >= gaussdb_->GetTruncateSequenceNumber()) {
+      outcome = {seq, shared_outcome->csn};
+      return TerminalVisible(outcome.csn, csn_);
+    }
   }
   CommitSequenceNumber terminal;
   const bool visible = gaussdb_->IsInSnapshot(seq, csn_, &terminal);
-  if (terminal != COMMITSEQNO_INVALID) outcome = {seq, terminal};
+  if (terminal != COMMITSEQNO_INVALID) {
+    outcome = {seq, terminal};
+    if (shared_outcome != nullptr) {
+      *shared_outcome = {delta_cache_id_, seq, terminal};
+    }
+  }
   return visible;
 }
 

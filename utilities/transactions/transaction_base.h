@@ -295,7 +295,7 @@ class TransactionBaseImpl : public Transaction {
     assert(s.ok());
   }
 
-  WriteBatchBase* GetBatchForWrite();
+  virtual WriteBatchBase* GetBatchForWrite();
 
   DB* db_;
   DBImpl* dbimpl_;

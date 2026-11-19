@@ -692,6 +692,26 @@ class DeltaCuSstIterator final : public InternalIterator {
     Choose();
   }
   void Next() override { Advance(false); }
+  bool GetDataBlockUpperBound(Slice* bound) const override {
+    if (current_ != 0 || reverse_ || !directory_provider_ ||
+        !children_[0].iter()->GetDataBlockUpperBound(bound)) {
+      return false;
+    }
+    if (consume_pending_) {
+      return !consume_bound_exists_ ||
+             bound->compare(ExtractUserKey(consume_bound_)) < 0;
+    }
+    return !children_[1].Valid() ||
+           bound->compare(ExtractUserKey(children_[1].key())) < 0;
+  }
+  bool TryNextInDataBlock() override {
+    if (!children_[0].TryNextInDataBlock()) return false;
+    if (!children_[0].Valid()) {
+      Check(children_[0]);
+      current_ = -1;
+    }
+    return true;
+  }
   bool NextAndGetResult(IterateResult* result) override {
     Advance(false);
     if (!Valid()) return false;
@@ -708,6 +728,7 @@ class DeltaCuSstIterator final : public InternalIterator {
     if (!child.Valid() && status_.ok()) status_ = child.status();
   }
   void Choose() {
+    data_interval_ = false;
     if (!status_.ok()) {
       current_ = -1;
       return;
@@ -833,6 +854,16 @@ class DeltaCuSstIterator final : public InternalIterator {
   }
   void Advance(bool reverse) {
     assert(Valid());
+    if (!reverse && !reverse_ && current_ == 0 && directory_provider_) {
+      if (!data_interval_) {
+        Slice bound;
+        data_interval_ = GetDataBlockUpperBound(&bound);
+        if (data_interval_) {
+          TEST_SYNC_POINT("DeltaCuSstIterator::DataInterval");
+        }
+      }
+      if (data_interval_ && TryNextInDataBlock()) return;
+    }
     if (reverse != reverse_) {
       IterKey target;
       target.SetInternalKey(key());
@@ -856,6 +887,7 @@ class DeltaCuSstIterator final : public InternalIterator {
   std::unique_ptr<ReadOptions> data_options_;
   const bool internal_async_;
   bool async_supported_ = true;
+  bool data_interval_ = false;
   bool consume_pending_ = false, retrying_data_ = false;
   bool consume_bound_exists_ = false;
   std::string consume_target_, consume_bound_;
@@ -999,6 +1031,20 @@ class DeltaCuTableReader final : public BlockBasedTable,
                                 bool skip_filters, TableReaderCaller caller,
                                 size_t readahead = 0,
                                 bool unprepared = false) override {
+    if (caller == TableReaderCaller::kUserIterator &&
+        options.prefix_same_as_start && rep_->table_properties) {
+      // A prefix cursor on a one-channel SST can route straight to its native
+      // index. Mixed and generic total-order cursors keep their union cursor.
+      if (consume_.NumPages() == 0) {
+        return BlockBasedTable::NewIterator(options, prefix, arena,
+                                            skip_filters, caller, readahead,
+                                            unprepared);
+      }
+      if (rep_->table_properties->num_data_blocks == 0) {
+        return consume_.NewIterator(this, rep_->internal_comparator, options,
+            arena, rep_->get_global_seqno(BlockType::kData));
+      }
+    }
     const bool internal_async =
         !options.async_io && async_supported_.load(std::memory_order_relaxed) &&
         rep_->ioptions.fs->use_async_io() && !rep_->ioptions.allow_mmap_reads &&

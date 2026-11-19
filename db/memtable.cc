@@ -386,7 +386,8 @@ class MemTableIterator : public InternalIterator {
  public:
   MemTableIterator(const MemTable& mem, const ReadOptions& read_options,
                    Arena* arena, bool use_range_del_table = false,
-                   bool data_only = false, bool append_seek_hint = false)
+                   bool data_only = false, bool append_seek_hint = false,
+                   bool consume_only = false)
       : mem_(&mem),
         bloom_(nullptr),
         prefix_extractor_(mem.prefix_extractor_),
@@ -402,6 +403,9 @@ class MemTableIterator : public InternalIterator {
         logger_(mem.moptions_.info_log) {
     if (use_range_del_table) {
       iter_ = mem.range_del_table_->GetIterator(arena);
+    } else if (consume_only) {
+      iter_ = mem.table_->GetConsumeIterator(arena);
+      assert(iter_);
     } else if (data_only) {
       iter_ = mem.table_->GetDataIterator(arena);
     } else if (prefix_extractor_ != nullptr && !read_options.total_order_seek &&
@@ -636,6 +640,19 @@ InternalIterator* MemTable::NewDataIterator(const ReadOptions& read_options,
   auto memory = arena->AllocateAligned(sizeof(MemTableIterator<false>));
   return new (memory) MemTableIterator<false>(*this, read_options, arena,
                                               false, true);
+}
+
+InternalIterator* MemTable::NewConsumeIterator(const ReadOptions& read_options,
+                                               Arena* arena) {
+  assert(arena != nullptr && table_->SupportsDirectConsume());
+  if (table_->HasTransientKeys()) {
+    auto memory = arena->AllocateAligned(sizeof(MemTableIterator<true>));
+    return new (memory) MemTableIterator<true>(*this, read_options, arena,
+                                              false, false, false, true);
+  }
+  auto memory = arena->AllocateAligned(sizeof(MemTableIterator<false>));
+  return new (memory) MemTableIterator<false>(*this, read_options, arena,
+                                              false, false, false, true);
 }
 
 FragmentedRangeTombstoneIterator* MemTable::NewRangeTombstoneIterator(

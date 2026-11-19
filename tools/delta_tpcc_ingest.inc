@@ -118,6 +118,60 @@
                     job_stats_->compaction_input_records.load()};
     };
     const Counts before = counts();
+#ifdef DELTA_TPCC_IO_ATTRIBUTION
+    const auto initial_io = job_stats_->GetIO();
+    const auto manifest_bytes = [&] {
+      return local_->manifest_bytes.load() + remote_->manifest_bytes.load();
+    };
+    const uint64_t initial_manifest = manifest_bytes();
+    const uint64_t initial_compact_read = statistics_->getTickerCount(COMPACT_READ_BYTES);
+    const uint64_t initial_compact_write = statistics_->getTickerCount(COMPACT_WRITE_BYTES);
+    const uint64_t initial_flush_write = statistics_->getTickerCount(FLUSH_WRITE_BYTES);
+    auto report_io = [&](const char* phase, const Counts& phase_counts) {
+      const auto io = job_stats_->GetIO();
+      printf("delta_tpcc_io phase=%s delta_sst_append_bytes=%" PRIu64
+             " data_sst_bytes=%" PRIu64 " consume_sst_bytes=%" PRIu64
+             " mixed_sst_bytes=%" PRIu64 " consume_page_bytes=%" PRIu64
+             " flush_output_bytes=%" PRIu64 " compaction_input_file_bytes=%" PRIu64
+             " compaction_output_file_bytes=%" PRIu64 " wal_append_bytes=%" PRIu64
+             " manifest_append_bytes=%" PRIu64 " sst_created=%" PRIu64
+             " sst_deleted=%" PRIu64 " all_cf_compaction_read_bytes=%" PRIu64
+             " all_cf_compaction_write_bytes=%" PRIu64
+             " all_cf_flush_write_bytes=%" PRIu64 " vacuum_jobs=%" PRIu64
+             " vacuum_input_file_bytes=%" PRIu64
+             " vacuum_output_file_bytes=%" PRIu64 "\n",
+             phase, phase_counts.delta - before.delta, io.data_sst - initial_io.data_sst,
+             io.consume_sst - initial_io.consume_sst, io.mixed_sst - initial_io.mixed_sst,
+             io.consume_pages - initial_io.consume_pages, io.flush_output - initial_io.flush_output,
+             io.compaction_input - initial_io.compaction_input,
+             io.compaction_output - initial_io.compaction_output,
+             phase_counts.wal - before.wal, manifest_bytes() - initial_manifest,
+             io.files_created - initial_io.files_created, io.files_deleted - initial_io.files_deleted,
+             statistics_->getTickerCount(COMPACT_READ_BYTES) - initial_compact_read,
+             statistics_->getTickerCount(COMPACT_WRITE_BYTES) - initial_compact_write,
+             statistics_->getTickerCount(FLUSH_WRITE_BYTES) - initial_flush_write,
+             io.vacuum_jobs - initial_io.vacuum_jobs, io.vacuum_input - initial_io.vacuum_input,
+             io.vacuum_output - initial_io.vacuum_output);
+    };
+    auto report_live_sst = [&](const char* phase) {
+      std::vector<LiveFileMetaData> files;
+      db_->GetLiveFilesMetaData(&files);
+      uint64_t bytes = 0, partial_debt = 0, count = 0;
+      for (const auto& file : files) {
+        if (file.column_family_name != "delta") continue;
+        ++count;
+        bytes += file.size;
+        if (file.delta_retired_extents.empty()) continue;
+        std::shared_ptr<const DeltaRetiredExtents> extents;
+        Require(DeltaRetiredExtents::Decode(file.delta_retired_extents, &extents),
+                "Delta live extent mask");
+        partial_debt += extents->retired_bytes;
+      }
+      printf("delta_tpcc_live_sst phase=%s files=%" PRIu64 " bytes=%" PRIu64
+             " partial_extent_debt_bytes=%" PRIu64 "\n",
+             phase, count, bytes, partial_debt);
+    };
+#endif
     printf("delta_tpcc_config clients=%u batches_per_client=%u warehouses=%u "
            "logical_rows_per_batch=1200 delta_puts_per_batch=1200 index_puts_per_batch=900 "
            "stock_update=partial_event stock_base=columnar index_baseline=full "
@@ -313,6 +367,11 @@
     for (auto& thread : threads) thread.join();
     const double ingest_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - begin).count();
+#ifdef DELTA_TPCC_IO_ATTRIBUTION
+    report_io("ingest_end", counts());
+    report_live_sst("ingest_end");
+    fflush(stdout);
+#endif
     { std::lock_guard<std::mutex> lock(state_mutex); writers_done = true; }
     state_changed.notify_all(); merger.join();
     const double drain_seconds = std::chrono::duration<double>(
@@ -337,19 +396,24 @@
     for (;;) {
       Check(db_->PauseBackgroundWork());
       bool pending = false;
+      const bool expired = std::chrono::steady_clock::now() >= background_deadline;
       for (unsigned cf = 0; cf < handles_.size(); ++cf) {
         for (const auto* name : {&DB::Properties::kCompactionPending,
                                  &DB::Properties::kMemTableFlushPending}) {
           uint64_t value = 0;
           Require(db_->GetIntProperty(handles_[cf], *name, &value),
                   "TPC-C background drain property");
+          if (expired && value != 0) {
+            fprintf(stderr, "TPC-C drain pending cf=%s property=%s value=%llu\n",
+                    handles_[cf]->GetName().c_str(), name->c_str(),
+                    static_cast<unsigned long long>(value));
+          }
           pending |= value != 0;
         }
       }
       if (!pending) break;
       Check(db_->ContinueBackgroundWork());
-      Require(std::chrono::steady_clock::now() < background_deadline,
-              "TPC-C background work failed to drain");
+      Require(!expired, "TPC-C background work failed to drain");
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     uint64_t delta_compaction_debt = 0, index_compaction_debt = 0;
@@ -368,11 +432,17 @@
       property(cf, DB::Properties::kLiveSstFilesSize, &live_bytes);
       all_live_sst_bytes += live_bytes;
     }
+#ifdef DELTA_TPCC_IO_ATTRIBUTION
+    report_live_sst("drained");
+#endif
     CloseEngine();
     const double seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - begin).count();
     const uint64_t cpu_ns = CpuNanos() - cpu;
     const Counts after = counts();
+#ifdef DELTA_TPCC_IO_ATTRIBUTION
+    report_io("drained", after);
+#endif
     OpenEngine();
     auto reader = Begin();
     ReadOptions read;

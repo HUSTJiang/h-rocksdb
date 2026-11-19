@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
@@ -23,14 +24,18 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <vector>
 
+#include "db/delta_file_role.h"
+#include "db/delta_retired_extents.h"
 #include "env/env_chroot.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
 #include "rocksdb/listener.h"
+#include "rocksdb/statistics.h"
 #include "rocksdb/gaussdb/all_versions_iterator.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "rocksdb/write_buffer_manager.h"
@@ -106,9 +111,9 @@ class CountedBackend : public FileSystemWrapper {
   class Writer : public FSWritableFileOwnerWrapper {
    public:
     Writer(std::unique_ptr<FSWritableFile> file, CountedBackend* owner,
-           bool delta, bool sst, bool wal)
+           bool delta, bool sst, bool wal, bool manifest)
         : FSWritableFileOwnerWrapper(std::move(file)), owner_(owner),
-          delta_(delta), sst_(sst), wal_(wal) {}
+          delta_(delta), sst_(sst), wal_(wal), manifest_(manifest) {}
     using FSWritableFileOwnerWrapper::Append;
     IOStatus Append(const Slice& data, const IOOptions& io,
                     IODebugContext* dbg) override {
@@ -121,13 +126,16 @@ class CountedBackend : public FileSystemWrapper {
           owner_->sst_bytes.fetch_add(data.size(), std::memory_order_relaxed);
         if (wal_)
           owner_->wal_bytes.fetch_add(data.size(), std::memory_order_relaxed);
+        if (manifest_) {
+          owner_->manifest_bytes.fetch_add(data.size(), std::memory_order_relaxed);
+        }
       }
       return s;
     }
 
    private:
     CountedBackend* owner_;
-    bool delta_, sst_, wal_;
+    bool delta_, sst_, wal_, manifest_;
   };
   IOStatus NewWritableFile(const std::string& name, const FileOptions& fo,
                            std::unique_ptr<FSWritableFile>* out,
@@ -151,12 +159,15 @@ class CountedBackend : public FileSystemWrapper {
   }
   std::atomic<uint64_t> bytes{0}, opens{0};
   std::atomic<uint64_t> engine_bytes{0}, sst_bytes{0}, wal_bytes{0};
+  std::atomic<uint64_t> manifest_bytes{0};
 
  private:
   void Wrap(const std::string& name, std::unique_ptr<FSWritableFile>* out) {
     const auto suffix = name.size() >= 4 ? name.substr(name.size() - 4) : "";
+    const auto filename = std::string_view(name).substr(name.rfind('/') + 1);
     out->reset(new Writer(std::move(*out), this, DeltaSst(name),
-                           suffix == ".sst", suffix == ".log"));
+                          suffix == ".sst", suffix == ".log",
+                          filename.substr(0, 9) == "MANIFEST-"));
   }
   const bool count_io_;
 };
@@ -165,6 +176,33 @@ class CountedBackend : public FileSystemWrapper {
 class DeltaJobTrace : public EventListener {
  public:
   explicit DeltaJobTrace(bool trace = true) : trace_(trace) {}
+  struct IO {
+    uint64_t data_sst = 0;
+    uint64_t consume_sst = 0;
+    uint64_t mixed_sst = 0;
+    uint64_t consume_pages = 0;
+    uint64_t flush_output = 0;
+    uint64_t compaction_input = 0;
+    uint64_t compaction_output = 0;
+    uint64_t vacuum_jobs = 0;
+    uint64_t vacuum_input = 0;
+    uint64_t vacuum_output = 0;
+    uint64_t files_created = 0;
+    uint64_t files_deleted = 0;
+  };
+
+  IO GetIO() const {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    return io_;
+  }
+
+  void OnTableFileDeleted(const TableFileDeletionInfo& info) override {
+    if (info.status.ok() && DeltaSst(info.file_path)) {
+      std::lock_guard<std::mutex> lock(io_mutex_);
+      ++io_.files_deleted;
+    }
+  }
+
   void OnFlushCompleted(DB*, const FlushJobInfo& info) override {
     if (info.cf_name != "delta") return;
     flush_entries += info.table_properties.num_entries;
@@ -182,6 +220,17 @@ class DeltaJobTrace : public EventListener {
     if (info.cf_name != "delta") return;
     Check(info.status);
     compaction_input_records += info.stats.num_input_records;
+    {
+      std::lock_guard<std::mutex> lock(io_mutex_);
+      io_.compaction_input += info.stats.total_input_bytes;
+      io_.compaction_output += info.stats.total_output_bytes;
+      if (info.compaction_reason == CompactionReason::kFilesMarkedForCompaction &&
+          info.base_input_level == info.output_level) {
+        ++io_.vacuum_jobs;
+        io_.vacuum_input += info.stats.total_input_bytes;
+        io_.vacuum_output += info.stats.total_output_bytes;
+      }
+    }
     if (!trace_) return;
     printf("delta_job_compaction job=%d reason=%d input_level=%d "
            "output_level=%d input_bytes=%llu output_bytes=%llu "
@@ -201,6 +250,28 @@ class DeltaJobTrace : public EventListener {
     sst_entries += info.table_properties.num_entries;
     sst_deletions += info.table_properties.num_deletions;
     const auto& props = info.table_properties.user_collected_properties;
+    {
+      std::lock_guard<std::mutex> lock(io_mutex_);
+      switch (DeltaRoleFromProperties(info.table_properties)) {
+        case DeltaFileRole::kData:
+          io_.data_sst += info.file_size;
+          break;
+        case DeltaFileRole::kConsume:
+          io_.consume_sst += info.file_size;
+          break;
+        default:
+          io_.mixed_sst += info.file_size;
+          break;
+      }
+      const auto consume_pages = props.find("rocksdb.delta.consume.page.bytes");
+      if (consume_pages != props.end()) {
+        io_.consume_pages += std::stoull(consume_pages->second);
+      }
+      if (info.reason == TableFileCreationReason::kFlush) {
+        io_.flush_output += info.file_size;
+      }
+      ++io_.files_created;
+    }
     auto entries = props.find("rocksdb.delta.consume.affine.entries");
     auto runs = props.find("rocksdb.delta.consume.affine.runs");
     if (entries != props.end()) affine_entries += std::stoull(entries->second);
@@ -219,6 +290,8 @@ class DeltaJobTrace : public EventListener {
   std::atomic<uint64_t> affine_entries{0}, affine_runs{0};
 
  private:
+  mutable std::mutex io_mutex_;
+  IO io_;
   bool trace_;
 };
 
@@ -252,6 +325,9 @@ class Simulation {
     command_snapshot_ = command_snapshot;
     memory_ = std::make_shared<WriteBufferManager>(uint64_t{1} << 50);
     Options options;
+    statistics_ = CreateDBStatistics();
+    statistics_->set_stats_level(StatsLevel::kExceptHistogramOrTimers);
+    options.statistics = statistics_;
     job_stats_ = std::make_shared<DeltaJobTrace>(trace_jobs);
     options.listeners.push_back(job_stats_);
     options.env = env_.get();
@@ -326,7 +402,9 @@ class Simulation {
     CloseEngine();
     std::filesystem::remove_all(root_);
   }
+#define DELTA_TPCC_IO_ATTRIBUTION
 #include "tools/delta_tpcc_ingest.inc"
+#undef DELTA_TPCC_IO_ATTRIBUTION
  private:
   void OpenEngine() {
     TransactionDB* raw = nullptr;
@@ -421,6 +499,7 @@ class Simulation {
   TransactionDBOptions txn_options_;
   std::vector<ColumnFamilyDescriptor> descriptors_;
   std::shared_ptr<DeltaJobTrace> job_stats_;
+  std::shared_ptr<Statistics> statistics_;
   std::vector<ColumnFamilyHandle*> handles_;
   std::atomic<Xid> oldest_{100000};
   std::atomic<Xid> next_xid_{100001};

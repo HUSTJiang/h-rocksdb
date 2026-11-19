@@ -96,6 +96,9 @@ class GaussdbTxn : public PessimisticTransaction {
   virtual void ClearSnapshot() override;
 
   virtual Status FlushWriteBufferToDB() override;
+  WriteBatchWithIndex* GetWriteBatch() override;
+  void PutLogData(const Slice& blob) override;
+  void EnableIndexing() override;
 
   // Write the batch to the underlying DB and mark it as committed. Could be
   // used by both directly from TxnDB or through a transaction.
@@ -183,6 +186,18 @@ class GaussdbTxn : public PessimisticTransaction {
   Status FlushWriteBatchToDBInternal(bool prepared);
   Status FlushWriteBatchWithSavePointToDB();
   Status RollbackToSavePointInternal();
+  WriteBatchBase* GetBatchForWrite() override;
+  void MaterializeDeltaDeletes();
+  void StageDeltaDelete(uint32_t cf, const Slice& key);
+  struct DeltaDeleteRun {
+    std::array<char, 16> cu;
+    uint64_t event;
+    uint32_t cf, offset;
+    uint32_t count = 0;
+    bool affine = false;
+  } delta_deletes_;
+  bool stage_delta_deletes_ = false;
+  bool write_batch_exposed_ = false;
   // This path is exercised once per row by COPY/merge workloads. A concrete
   // callable avoids std::function type erasure and possible allocation while
   // preserving the existing flush-before-write rule.
