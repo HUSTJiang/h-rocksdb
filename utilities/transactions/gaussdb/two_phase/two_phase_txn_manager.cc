@@ -512,7 +512,7 @@ Status TwoPhaseTxnManager::CreateTwoPhaseTxnFile(TwoPhaseTxnHandle *handle) {
       &io_s);
   if (!io_s.ok()) return io_s;
 
-  ROCKS_LOG_INFO(logger_.get(), "Create two phase file %s success, ",
+  ROCKS_LOG_DEBUG(logger_.get(), "Create two phase file %s success, ",
                  two_phase_file_path.c_str());
 
   return Status::OK();
@@ -524,7 +524,7 @@ Status TwoPhaseTxnManager::DeleteTwoPhaseTxnFile(Xid xid) {
   IOStatus io_s =
       fs_->DeleteFile(two_phase_file_path, default_io_opts_, nullptr);
   if (io_s.ok()) {
-    ROCKS_LOG_INFO(logger_.get(), "Delete two phase file %s success",
+    ROCKS_LOG_DEBUG(logger_.get(), "Delete two phase file %s success",
                    two_phase_file_path.c_str());
   } else {
     ROCKS_LOG_WARN(logger_.get(), "Delete two phase file %s failed, error = %s",

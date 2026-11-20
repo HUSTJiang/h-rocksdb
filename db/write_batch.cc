@@ -77,6 +77,7 @@
 #include "util/autovector.h"
 #include "util/cast_util.h"
 #include "util/coding.h"
+#include "util/math.h"
 #include "util/duplicate_detector.h"
 #include "util/string_util.h"
 #include "utilities/transactions/gaussdb/gaussdb_utils.h"
@@ -1331,35 +1332,41 @@ Status WriteBatchInternal::Delete(WriteBatch* b, uint32_t column_family_id,
   return save.commit();
 }
 
-void WriteBatchInternal::AppendDeltaDeleteRun(
-    WriteBatch* batch, uint32_t cf, const Slice& cu, uint32_t offset,
-    uint64_t event, uint32_t count, bool affine) {
-  assert(batch->max_bytes_ == 0 && cu.size() == 16 && count > 0);
-  char record[35];
-  char* next = record;
-  *next++ = static_cast<char>(cf ? kTypeColumnFamilyDeletion : kTypeDeletion);
-  if (cf) next = EncodeVarint32(next, cf);
-  *next++ = 28;
-  char* key = next;
-  memcpy(key, cu.data(), cu.size());
-  const size_t size = DeltaDeleteRecordBytes(cf);
-  for (uint32_t i = 0; i < count; ++i, ++offset) {
-    for (unsigned byte = 0; byte < 4; ++byte) {
-      key[16 + byte] = static_cast<char>(offset >> (24 - 8 * byte));
+void WriteBatchInternal::AppendDeltaDeleteRuns(WriteBatch* batch,
+                                              const DeltaDeleteRuns& runs,
+                                              size_t encoded_bytes) {
+  assert(batch->max_bytes_ == 0 && !runs.empty());
+  const size_t start = batch->rep_.size();
+  batch->rep_.resize(start + encoded_bytes);
+  char* out = &batch->rep_[start];
+  uint32_t count = Count(batch);
+  for (const auto& run : runs) {
+    assert(run.count > 0);
+    char prefix[23];
+    char* end = prefix;
+    *end++ = static_cast<char>(run.cf ? kTypeColumnFamilyDeletion : kTypeDeletion);
+    if (run.cf) end = EncodeVarint32(end, run.cf);
+    *end++ = 28;
+    const size_t header_size = static_cast<size_t>(end - prefix);
+    memcpy(end, run.cu.data(), run.cu.size());
+    const size_t prefix_size = header_size + run.cu.size();
+    for (uint32_t i = 0; i < run.count; ++i) {
+      memcpy(out, prefix, prefix_size);
+      char* key = out + header_size;
+      EncodeFixed32(key + 16, EndianSwapValue(run.offset + i));
+      EncodeFixed64(key + 20, EndianSwapValue(run.event + (run.affine ? i : 0)));
+      if (batch->prot_info_ != nullptr) {
+        batch->prot_info_->entries_.emplace_back(
+            ProtectionInfo64()
+                .ProtectKVO(Slice(key, 28), "", kTypeDeletion)
+                .ProtectC(run.cf));
+      }
+      out = key + 28;
     }
-    const uint64_t current_event = event + (affine ? i : 0);
-    for (unsigned byte = 0; byte < 8; ++byte) {
-      key[20 + byte] = static_cast<char>(current_event >> (56 - 8 * byte));
-    }
-    batch->rep_.append(record, size);
-    if (batch->prot_info_ != nullptr) {
-      batch->prot_info_->entries_.emplace_back(
-          ProtectionInfo64()
-              .ProtectKVO(Slice(key, 28), "", kTypeDeletion)
-              .ProtectC(cf));
-    }
+    count += run.count;
   }
-  SetCount(batch, Count(batch) + count);
+  assert(out == batch->rep_.data() + batch->rep_.size());
+  SetCount(batch, count);
   batch->content_flags_.store(
       batch->content_flags_.load(std::memory_order_relaxed) |
           ContentFlags::HAS_DELETE,
@@ -2504,6 +2511,7 @@ class MemTableInserter : public WriteBatch::Handler {
     return true;
   }
 
+  template <bool ScheduleFlush = true>
   Status PutCFImpl(uint32_t column_family_id, const Slice& key,
                    const Slice& value, ValueType value_type,
                    const ProtectionInfoKVOS64* kv_prot_info) {
@@ -2651,7 +2659,7 @@ class MemTableInserter : public WriteBatch::Handler {
       MaybeAdvanceSeq(kBatchBoundary);
     } else if (ret_status.ok()) {
       MaybeAdvanceSeq();
-      CheckMemtableFull();
+      if constexpr (ScheduleFlush) CheckMemtableFull();
     }
     // optimize for non-recovery mode
     // If `ret_status` is `TryAgain` then the next (successful) try will add
@@ -2669,6 +2677,36 @@ class MemTableInserter : public WriteBatch::Handler {
 
   Status PutCF(uint32_t column_family_id, const Slice& key,
                const Slice& value) override {
+    return PutValue<true>(column_family_id, key, value);
+  }
+
+  Status PutDeltaCopyRecords(const DeltaCopyBatch& copy, const Slice& contents,
+                             const Slice& xid) {
+    Status s = MarkBeginPrepare(true);
+    if (!s.ok()) return s;
+    bool inserted = false;
+    for (const auto& record : copy.records) {
+      const Slice key(contents.data() + record.key_offset, 28);
+      const Slice value(contents.data() + record.value_offset, record.value_size);
+      s = PutValue<false>(copy.column_family, key, value);
+      if (UNLIKELY(s.IsTryAgain())) {
+        s = PutValue<false>(copy.column_family, key, value);
+        if (s.IsTryAgain()) {
+          s = Status::Corruption("two consecutive TryAgain in COPY");
+        }
+      }
+      if (!s.ok()) break;
+      inserted |= selected_;
+    }
+    // This worker holds one memtable/CU batch context for the whole span.
+    // Schedule once for the installed prefix, including after a partial error.
+    if (inserted) CheckMemtableFull();
+    return s.ok() ? MarkEndPrepare(xid) : s;
+  }
+
+  template <bool ScheduleFlush>
+  Status PutValue(uint32_t column_family_id, const Slice& key,
+                  const Slice& value) {
     PrepareDeltaProjectionWrite();
     const auto* kv_prot_info = NextProtectionInfo();
     Status ret_status;
@@ -2676,11 +2714,11 @@ class MemTableInserter : public WriteBatch::Handler {
       // Memtable needs seqno, doesn't need CF ID
       auto mem_kv_prot_info =
           kv_prot_info->StripC(column_family_id).ProtectS(sequence_);
-      ret_status = PutCFImpl(column_family_id, key, value, kTypeValue,
-                             &mem_kv_prot_info);
+      ret_status = PutCFImpl<ScheduleFlush>(column_family_id, key, value,
+                                           kTypeValue, &mem_kv_prot_info);
     } else {
-      ret_status = PutCFImpl(column_family_id, key, value, kTypeValue,
-                             nullptr /* kv_prot_info */);
+      ret_status = PutCFImpl<ScheduleFlush>(column_family_id, key, value,
+                                           kTypeValue, nullptr);
     }
     // TODO: this assumes that if TryAgain status is returned to the caller,
     // the operation is actually tried again. The proper way to do this is to
@@ -3618,6 +3656,32 @@ Status TryInsertSingleTxnPut(const WriteBatch* batch, MemTableInserter* inserter
   return s;
 }
 
+Status InsertWriterBatch(const WriteThread::Writer& writer,
+                         MemTableInserter* inserter, bool live_write) {
+  const auto* copy = writer.delta_copy_records;
+  const auto* batch = writer.batch;
+  if (copy != nullptr && live_write &&
+      inserter->CanHandleSingleUnpreparedPut()) {
+    const Slice contents = WriteBatchInternal::Contents(batch);
+    if (copy->end_offset < contents.size() &&
+        contents[WriteBatchInternal::kHeader] ==
+            static_cast<char>(kTypeBeginUnprepareXID) &&
+        contents[copy->end_offset] == static_cast<char>(kTypeEndPrepareXID)) {
+      Slice tail(contents.data() + copy->end_offset + 1,
+                 contents.size() - copy->end_offset - 1);
+      Slice xid;
+      if (GetLengthPrefixedSlice(&tail, &xid) && tail.empty()) {
+        TEST_SYNC_POINT("WriteBatch::InsertDeltaCopyRecords");
+        return inserter->PutDeltaCopyRecords(*copy, contents, xid);
+      }
+    }
+  }
+  bool handled_single_put = false;
+  Status s =
+      TryInsertSingleTxnPut(batch, inserter, &handled_single_put, live_write);
+  return s.ok() && !handled_single_put ? batch->Iterate(inserter) : s;
+}
+
 }  // anonymous namespace
 
 // This function can only be called in these conditions:
@@ -3652,13 +3716,7 @@ Status WriteBatchInternal::InsertInto(
     inserter.BeginBatch(
         w->batch, w->batch->content_flags_.load(std::memory_order_relaxed) &
                       ContentFlags::DELTA_ATOMIC_PROJECTION);
-    bool handled_single_put = false;
-    w->status = TryInsertSingleTxnPut(w->batch, &inserter,
-                                      &handled_single_put,
-                                      recovery_log_number == 0);
-    if (w->status.ok() && !handled_single_put) {
-      w->status = w->batch->Iterate(&inserter);
-    }
+    w->status = InsertWriterBatch(*w, &inserter, recovery_log_number == 0);
     if (!w->status.ok()) {
       return w->status;
     }
@@ -3691,12 +3749,7 @@ Status WriteBatchInternal::InsertInto(
   inserter.BeginBatch(writer->batch, writer->batch->content_flags_.load(
                                          std::memory_order_relaxed) &
                                          ContentFlags::DELTA_ATOMIC_PROJECTION);
-  bool handled_single_put = false;
-  Status s = TryInsertSingleTxnPut(writer->batch, &inserter,
-                                   &handled_single_put, log_number == 0);
-  if (s.ok() && !handled_single_put) {
-    s = writer->batch->Iterate(&inserter);
-  }
+  Status s = InsertWriterBatch(*writer, &inserter, log_number == 0);
   assert(!seq_per_batch || batch_cnt != 0);
   assert(!seq_per_batch || inserter.sequence() - sequence == batch_cnt);
   if (concurrent_memtable_writes) {

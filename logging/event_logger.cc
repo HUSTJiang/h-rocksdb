@@ -14,10 +14,11 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-EventLoggerStream::EventLoggerStream(Logger* logger)
+EventLoggerStream::EventLoggerStream(Logger* logger, InfoLogLevel level)
     : logger_(logger),
       log_buffer_(nullptr),
       max_log_size_(0),
+      level_(level),
       json_writer_(nullptr) {}
 
 EventLoggerStream::EventLoggerStream(LogBuffer* log_buffer,
@@ -25,6 +26,7 @@ EventLoggerStream::EventLoggerStream(LogBuffer* log_buffer,
     : logger_(nullptr),
       log_buffer_(log_buffer),
       max_log_size_(max_log_size),
+      level_(InfoLogLevel::INFO_LEVEL),
       json_writer_(nullptr) {}
 
 EventLoggerStream::~EventLoggerStream() {
@@ -34,7 +36,7 @@ EventLoggerStream::~EventLoggerStream() {
     printf("%s\n", json_writer_->Get().c_str());
 #else
     if (logger_) {
-      EventLogger::Log(logger_, *json_writer_);
+      EventLogger(logger_).Log(*json_writer_, level_);
     } else if (log_buffer_) {
       assert(max_log_size_);
       EventLogger::LogToBuffer(log_buffer_, *json_writer_, max_log_size_);
@@ -45,6 +47,25 @@ EventLoggerStream::~EventLoggerStream() {
 }
 
 void EventLogger::Log(const JSONWriter& jwriter) { Log(logger_, jwriter); }
+
+bool EventLogger::IsEnabled(InfoLogLevel level) const {
+#ifdef ROCKSDB_PRINT_EVENTS_TO_STDOUT
+  (void)level;
+  return true;
+#else
+  return logger_ && logger_->GetInfoLogLevel() <= level;
+#endif
+}
+
+void EventLogger::Log(const JSONWriter& jwriter, InfoLogLevel level) {
+#ifdef ROCKSDB_PRINT_EVENTS_TO_STDOUT
+  (void)level;
+  printf("%s\n", jwriter.Get().c_str());
+#else
+  ROCKSDB_NAMESPACE::Log(level, logger_, "%s %s", Prefix(),
+                         jwriter.Get().c_str());
+#endif
+}
 
 void EventLogger::Log(Logger* logger, const JSONWriter& jwriter) {
 #ifdef ROCKSDB_PRINT_EVENTS_TO_STDOUT

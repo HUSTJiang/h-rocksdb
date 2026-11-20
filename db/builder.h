@@ -44,6 +44,12 @@ class BlobFileCompletionCallback;
 TableBuilder* NewTableBuilder(const TableBuilderOptions& tboptions,
                               WritableFileWriter* file);
 
+// Select a codec for a standalone Delta DATA SST. Keep the original codec
+// when a build lacks Zstd or the caller supplied tuned compression options.
+CompressionType SelectDeltaDataCompression(CompressionType compression,
+                                           CompressionOptions* options,
+                                           bool sample_dictionary);
+
 // Build a Table file from the contents of *iter.  The generated file
 // will be named according to number specified in meta. On success, the rest of
 // *meta will be filled with metadata about the generated table.
@@ -81,6 +87,7 @@ extern Status BuildTable(
     uint64_t delta_folded_consume_entries = 0,
     DeltaMemtableReclaimFilter* shared_reclaim_filter = nullptr,
     bool delta_data_only = false,
-    uint64_t* delta_output_bytes = nullptr);
+    uint64_t* delta_output_bytes = nullptr,
+    SequenceNumber delta_flush_min_sequence = kMaxSequenceNumber);
 
 }  // namespace ROCKSDB_NAMESPACE

@@ -156,12 +156,20 @@ class WriteBatchInternal {
   // Set the count for the number of entries in the batch.
   static void SetCount(WriteBatch* batch, uint32_t n);
 
-  // Append exact Delta deletes in native WAL format. Only the transaction's
-  // private staging representation is compressed.
-  static void AppendDeltaDeleteRun(WriteBatch* batch, uint32_t cf,
-                                   const Slice& cu, uint32_t offset,
-                                   uint64_t event, uint32_t count,
-                                   bool affine);
+  struct DeltaDeleteRun {
+    std::array<char, 16> cu;
+    uint64_t event;
+    uint32_t cf;
+    uint32_t offset;
+    uint32_t count;
+    bool affine;
+  };
+  using DeltaDeleteRuns = autovector<DeltaDeleteRun, 1>;
+
+  // Materialize staged deletes in transaction order in the native WAL format.
+  static void AppendDeltaDeleteRuns(WriteBatch* batch,
+                                    const DeltaDeleteRuns& runs,
+                                    size_t encoded_bytes);
   static size_t DeltaDeleteRecordBytes(uint32_t cf) {
     return 30 + (cf ? VarintLength(cf) : 0);
   }

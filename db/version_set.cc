@@ -6288,6 +6288,24 @@ void VersionStorageInfo::CalculateBaseBytes(const ImmutableOptions& ioptions,
 
       // Try whether we can make last level's target size to be max_level_size
       uint64_t cur_level_size = max_level_size;
+      if (ioptions.enable_delta_local_lifecycle &&
+          compaction_style_ == kCompactionStyleLevel &&
+          !ioptions.allow_ingest_behind && first_non_empty_level > 1 &&
+          first_non_empty_level == num_levels_ - 1 &&
+          max_level_size <= base_bytes_max && base_bytes_max != UINT64_MAX) {
+        // Choose the next base level before an influx of DATA overfills
+        // the bottom. Dropping these files directly onto an already full
+        // bottom can rewrite both levels before the normal base transition.
+        uint64_t headroom = base_bytes_max - max_level_size;
+        for (const auto* file : files_[0]) {
+          if (file->delta_role != DeltaFileRole::kData) continue;
+          if (file->fd.GetFileSize() > headroom) {
+            cur_level_size = base_bytes_max + 1;
+            break;
+          }
+          headroom -= file->fd.GetFileSize();
+        }
+      }
       for (int i = num_levels_ - 2; i >= first_non_empty_level; i--) {
         // Round up after dividing
         cur_level_size = static_cast<uint64_t>(
@@ -7079,7 +7097,7 @@ Status VersionSet::ProcessManifestWrites(
           break;
         }
 
-        ROCKS_LOG_INFO(db_options_->info_log, "Write manifest %lu and update log lsn %lu succeed",
+        ROCKS_LOG_DEBUG(db_options_->info_log, "Write manifest %lu and update log lsn %lu succeed",
                        new_descriptor_log ? pending_manifest_file_number_ : manifest_file_number_, e->GetXlogLsn());
       }
 

@@ -409,7 +409,7 @@ Status ManifestApplyer::ApplyVersionEdit(const Slice& record,
     return io_s;
   }
 
-  ROCKS_LOG_INFO(db_options_->info_log, "Sync manifest %lu and update last xlog lsn from %lu to %lu",
+  ROCKS_LOG_DEBUG(db_options_->info_log, "Sync manifest %lu and update last xlog lsn from %lu to %lu",
                  manifest_file_number_, last_xlog_lsn_, xlog_lsn);
 
   last_xlog_lsn_ = xlog_lsn;

@@ -77,7 +77,8 @@ void EventHelpers::LogAndNotifyTableFileCreationFinished(
     TableFileCreationReason reason, const Status& s,
     const std::string& file_checksum,
     const std::string& file_checksum_func_name) {
-  if (s.ok() && event_logger) {
+  if (s.ok() && event_logger &&
+      event_logger->IsEnabled(InfoLogLevel::DEBUG_LEVEL)) {
     JSONWriter jwriter;
     AppendCurrentTime(&jwriter);
     jwriter << "cf_name" << cf_name << "job" << job_id << "event"
@@ -165,7 +166,7 @@ void EventHelpers::LogAndNotifyTableFileCreationFinished(
 
     jwriter.EndObject();
 
-    event_logger->Log(jwriter);
+    event_logger->Log(jwriter, InfoLogLevel::DEBUG_LEVEL);
   }
 
   if (listeners.empty()) {
@@ -193,19 +194,20 @@ void EventHelpers::LogAndNotifyTableFileDeletion(
     const std::string& file_path, const Status& status,
     const std::string& dbname,
     const std::vector<std::shared_ptr<EventListener>>& listeners) {
-  JSONWriter jwriter;
-  AppendCurrentTime(&jwriter);
-
-  jwriter << "job" << job_id << "event"
-          << "table_file_deletion"
-          << "file_number" << file_number;
-  if (!status.ok()) {
-    jwriter << "status" << status.ToString();
+  const auto level = status.ok() ? InfoLogLevel::DEBUG_LEVEL
+                                 : InfoLogLevel::INFO_LEVEL;
+  if (event_logger->IsEnabled(level)) {
+    JSONWriter jwriter;
+    AppendCurrentTime(&jwriter);
+    jwriter << "job" << job_id << "event"
+            << "table_file_deletion"
+            << "file_number" << file_number;
+    if (!status.ok()) {
+      jwriter << "status" << status.ToString();
+    }
+    jwriter.EndObject();
+    event_logger->Log(jwriter, level);
   }
-
-  jwriter.EndObject();
-
-  event_logger->Log(jwriter);
 
   if (listeners.empty()) {
     return;

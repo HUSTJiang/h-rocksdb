@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <thread>
 
 #include "db/db_test_util.h"
@@ -320,6 +321,68 @@ TEST_F(DBBasicTest, DeltaAccelerationAndMemtableSelection) {
       Destroy(options);
     }
   }
+}
+
+TEST_F(DBBasicTest, DeltaCuDataFlushCompression) {
+  if (!LZ4_Supported() || !ZSTD_Supported()) {
+    ROCKSDB_GTEST_SKIP("This test requires both SST codecs");
+  }
+  auto options = NativePointOptions();
+  options.merge_operator.reset();
+  options.compression = kLZ4HCCompression;
+  options.compression_opts.enabled = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"delta", "cudesc"}, options);
+  const std::string value(512, 'x');
+  const auto old_key = DeltaCuTestKey(1, 0, 1);
+  const auto new_key = DeltaCuTestKey(2, 0, 1);
+  ASSERT_OK(Put(1, old_key, value));
+  ASSERT_OK(Flush(1));
+
+  options.compression_opts.enabled = false;
+  ReopenWithColumnFamilies({"default", "delta", "cudesc"}, options);
+  ASSERT_OK(Put(1, new_key, value));
+  ASSERT_OK(Put(2, DeltaCuCudescTestKey(2, 0), value));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Flush(2));
+
+  TablePropertiesCollection data;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(handles_[1], &data));
+  ASSERT_EQ(2U, data.size());
+  std::multiset<std::string> codecs;
+  for (const auto& file : data) {
+    codecs.insert(file.second->compression_name);
+  }
+  const std::multiset<std::string> expected{
+      CompressionTypeToString(kLZ4HCCompression),
+      CompressionTypeToString(kZSTD)};
+  ASSERT_EQ(expected, codecs);
+
+  TablePropertiesCollection cudesc;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(handles_[2], &cudesc));
+  ASSERT_EQ(1U, cudesc.size());
+  ASSERT_EQ(CompressionTypeToString(kLZ4HCCompression),
+            cudesc.begin()->second->compression_name);
+
+  ReopenWithColumnFamilies({"default", "delta", "cudesc"}, options);
+  ASSERT_EQ(value, Get(1, old_key));
+  ASSERT_EQ(value, Get(1, new_key));
+#ifndef NDEBUG
+  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr, handles_[1],
+                                        /*disallow_trivial_move=*/true));
+  data.clear();
+  ASSERT_OK(db_->GetPropertiesOfAllTables(handles_[1], &data));
+  ASSERT_FALSE(data.empty());
+  for (const auto& file : data) {
+    ASSERT_EQ(CompressionTypeToString(kZSTD), file.second->compression_name);
+  }
+  ASSERT_EQ(value, Get(1, old_key));
+  ASSERT_EQ(value, Get(1, new_key));
+#endif
+  ASSERT_OK(Delete(1, old_key));
+  ASSERT_OK(Flush(1));
+  ASSERT_EQ("NOT_FOUND", Get(1, old_key));
+  ASSERT_EQ(value, Get(1, new_key));
 }
 
 TEST_F(DBBasicTest, DeltaCuConcurrentLifecycleStress) {

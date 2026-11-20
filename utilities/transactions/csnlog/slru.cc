@@ -1204,7 +1204,7 @@ restart:
 
     shared->controlLock.UnLock();
 
-    ROCKS_LOG_INFO(log, "remove old segments(<%lld) under %s", cutoffPage, this->Dir);
+    ROCKS_LOG_DEBUG(log, "remove old segments(<%lld) under %s", cutoffPage, this->Dir);
 
     /* Now we can remove the old segment(s) */
     SlruScanDirectory(SlruScanDirCbDeleteCutoff, &cutoffPage);
@@ -1224,7 +1224,7 @@ bool SlruCtlData::SlruScanDirCbDeleteCutoff(SlruCtlData *ctl,
   if (segpage < cutoffPage) {
     snprintf(path, MAXPGPATH, "%s/%s", ctl->Dir, filename);
 
-    ROCKS_LOG_INFO(logger, "removing file \"%s\"", path);
+    ROCKS_LOG_DEBUG(logger, "removing file \"%s\"", path);
     unlink(path);
   }
 
@@ -1262,7 +1262,7 @@ Status SlruCtlData::SlruScanDirectory(SlruScanCallback callback, const void *dat
             int64_t segno = (int64_t)strtoul(csn_seg_filename_str, NULL, 16);
             int64_t segpage = segno * SLRU_PAGES_PER_SEGMENT;
 
-            ROCKS_LOG_INFO(log, "SlruScanDirectory invoking callback on %s/%s", this->Dir, csn_seg_filename_str);
+            ROCKS_LOG_DEBUG(log, "SlruScanDirectory invoking callback on %s/%s", this->Dir, csn_seg_filename_str);
             if (callback(this, csn_seg_filename_str, segpage, data, log)) {
                 break;
             }

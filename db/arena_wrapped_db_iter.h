@@ -60,11 +60,21 @@ class ArenaWrappedDBIter : public Iterator {
   }
 
   bool Valid() const override { return db_iter_->Valid(); }
-  void SeekToFirst() override { db_iter_->SeekToFirst(); }
+  void SeekToFirst() override {
+    db_iter_->SeekToFirst();
+    if (delta_scan_preview_ && read_options_.iterate_lower_bound != nullptr) {
+      PreviewDeltaScan(*read_options_.iterate_lower_bound);
+    }
+  }
   void SeekToLast() override { db_iter_->SeekToLast(); }
   // 'target' does not contain timestamp, even if user timestamp feature is
   // enabled.
-  void Seek(const Slice& target) override { db_iter_->Seek(target); }
+  void Seek(const Slice& target) override {
+    db_iter_->Seek(target);
+    if (delta_scan_preview_) {
+      PreviewDeltaScan(target);
+    }
+  }
   void SeekForPrev(const Slice& target) override {
     db_iter_->SeekForPrev(target);
   }
@@ -80,6 +90,12 @@ class ArenaWrappedDBIter : public Iterator {
   Status GetProperty(std::string prop_name, std::string* prop) override;
 
   Status Refresh() override;
+
+  void EnableDeltaScanPreview(DBImpl* db_impl, ColumnFamilyData* cfd) {
+    db_impl_ = db_impl;
+    cfd_ = cfd;
+    delta_scan_preview_ = true;
+  }
 
   void Init(Env* env, const ReadOptions& read_options,
             const ImmutableOptions& ioptions,
@@ -100,6 +116,8 @@ class ArenaWrappedDBIter : public Iterator {
   }
 
  private:
+  void PreviewDeltaScan(const Slice& cu);
+
   DBIter* db_iter_ = nullptr;
   Arena arena_;
   uint64_t sv_number_;
@@ -109,6 +127,7 @@ class ArenaWrappedDBIter : public Iterator {
   ReadCallback* read_callback_;
   bool expose_blob_index_ = false;
   bool allow_refresh_ = true;
+  bool delta_scan_preview_ = false;
   // If this is nullptr, it means the mutable memtable does not contain range
   // tombstone when added under this DBIter.
   TruncatedRangeDelIterator** memtable_range_tombstone_iter_ = nullptr;

@@ -1173,6 +1173,12 @@ TEST_F(DBBlockCacheTest, CacheEntryRoleStats) {
       // Different things that might trigger a scan, with mock sleeps to
       // force a miss.
       env_->MockSleepForSeconds(10000);
+      const auto logger = db_->GetDBOptions().info_log;
+      ASSERT_NE(logger, nullptr);
+      logger->SetInfoLogLevel(InfoLogLevel::INFO_LEVEL);
+      dbfull()->DumpStats();
+      ASSERT_EQ(scan_count, 0);
+      logger->SetInfoLogLevel(InfoLogLevel::DEBUG_LEVEL);
       dbfull()->DumpStats();
       ASSERT_EQ(scan_count, 1);
 
@@ -1205,8 +1211,8 @@ TEST_F(DBBlockCacheTest, CacheEntryRoleStats) {
 
       ASSERT_TRUE(db_->GetProperty(DB::Properties::kCFStats, &value_str));
       // To match historical speed, querying this property no longer triggers
-      // a scan, even if results are old. But periodic dump stats should keep
-      // things reasonably updated.
+      // a scan, even if results are old. Periodic dumps refresh these counts
+      // when debug logging is enabled.
       ASSERT_EQ(scan_count, /*unchanged*/ 5);
 
       SyncPoint::GetInstance()->DisableProcessing();

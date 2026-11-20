@@ -19,81 +19,151 @@
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
-// Monotonic keys cannot repeat after leaving their equal-key group.
-// No field offsets or CUID arithmetic are needed. All records still pass the
-// original parser; an order/CF change restarts with the original full counter.
+// Monotonic keys cannot repeat after leaving their equal-key group. Delta
+// cleanup can also update CUDesc in the same batch. All records still pass
+// the original parser and unsupported orders use the full counter.
 class CfOrderedBatchCounter final : public SubBatchCounter {
  public:
   CfOrderedBatchCounter(
       std::map<uint32_t, const Comparator*>& comparators,
       const std::map<uint32_t, ColumnFamilyHandle*>& handles,
-      const ImmutableDBOptions& options)
-      : SubBatchCounter(comparators), handles_(handles), options_(options) {}
+      const ImmutableDBOptions& options,
+      DeltaCopyBatch* copy_records, const char* batch_data)
+      : SubBatchCounter(comparators),
+        handles_(handles),
+        options_(options),
+        bulk_delta_(copy_records != nullptr),
+        copy_records_(copy_records),
+        batch_data_(batch_data) {}
 
   bool Continue() override { return eligible_; }
-  bool eligible() const { return eligible_ && seen_; }
-  bool cudesc() const { return cudesc_; }
-  Status PutCF(uint32_t cf, const Slice& key, const Slice&) override {
-    return CountKey(cf, key);
+  bool eligible() const { return eligible_ && primary_.comparator != nullptr; }
+  bool cudesc() const {
+    return primary_.kind == Kind::kCudesc && secondary_.comparator == nullptr;
+  }
+  bool bulk_delta() const { return bulk_delta_ && primary_.direction == -1; }
+  Status PutCF(uint32_t cf, const Slice& key, const Slice& value) override {
+    if (bulk_delta_ &&
+        (key.size() != 28 ||
+         (primary_.comparator != nullptr &&
+          memcmp(primary_.previous.data(), key.data(), 16) != 0))) {
+      bulk_delta_ = false;
+    }
+    Status status = CountKey(cf, key);
+    if (bulk_delta_ && copy_records_ != nullptr) {
+      const auto key_offset = static_cast<uint32_t>(key.data() - batch_data_);
+      const auto value_offset =
+          static_cast<uint32_t>(value.data() - batch_data_);
+      // Certify a pure Put envelope. Even uncounted records such as LogData
+      // leave a gap between consecutive serialized Put records.
+      const size_t record_prefix =
+          1 + VarintLength(cf) + VarintLength(key.size());
+      if (copy_records_->end_offset + record_prefix != key_offset) {
+        copy_records_ = nullptr;
+      } else {
+        copy_records_->records.push_back(
+            {key_offset, value_offset, static_cast<uint32_t>(value.size())});
+        copy_records_->column_family = cf;
+        copy_records_->end_offset = value_offset + value.size();
+      }
+    }
+    return status;
   }
   Status DeleteCF(uint32_t cf, const Slice& key) override {
+    bulk_delta_ = false;
     return CountKey(cf, key);
   }
   Status SingleDeleteCF(uint32_t cf, const Slice& key) override {
+    bulk_delta_ = false;
     return CountKey(cf, key);
   }
   Status MergeCF(uint32_t cf, const Slice& key, const Slice&) override {
+    bulk_delta_ = false;
     return CountKey(cf, key);
   }
 
  private:
+  enum class Kind { kUnsupported, kDelta, kIndex, kCudesc };
+  struct OrderedKeys {
+    const Comparator* comparator = nullptr;
+    Slice previous;
+    Kind kind = Kind::kUnsupported;
+    uint32_t cf = 0;
+    int direction = 0;
+    size_t last_batch = 0;
+  };
+
+  bool StartTracking(OrderedKeys* keys, uint32_t cf) const {
+    const auto it = handles_.find(cf);
+    if (it == handles_.end()) return false;
+    const auto& name = it->second->GetName();
+    const auto* comparator = it->second->GetComparator();
+    if (comparator->timestamp_size() != 0) return false;
+    if (name == "delta" && options_.enable_delta_cf_acceleration) {
+      keys->kind = Kind::kDelta;
+    } else if (name == "index" && options_.enable_index_cf_acceleration) {
+      keys->kind = Kind::kIndex;
+    } else if (name == "cudesc" && options_.enable_cudesc_cf_acceleration &&
+               comparator == BytewiseComparator()) {
+      keys->kind = Kind::kCudesc;
+    } else {
+      return false;
+    }
+    keys->cf = cf;
+    keys->comparator = comparator;
+    return true;
+  }
+
   Status CountKey(uint32_t cf, const Slice& key) {
-    if (!seen_) {
-      const auto it = handles_.find(cf);
-      if (it == handles_.end()) {
-        eligible_ = false;
+    OrderedKeys* keys = &primary_;
+    if (primary_.comparator != nullptr && primary_.cf != cf) {
+      bulk_delta_ = false;
+      keys = &secondary_;
+    }
+    if (keys->comparator == nullptr) {
+      eligible_ = StartTracking(keys, cf);
+      if (keys == &secondary_) {
+        eligible_ = eligible_ &&
+            ((primary_.kind == Kind::kDelta && keys->kind == Kind::kCudesc) ||
+             (primary_.kind == Kind::kCudesc && keys->kind == Kind::kDelta));
       } else {
-        const auto& name = it->second->GetName();
-        comparator_ = it->second->GetComparator();
-        cudesc_ = name == "cudesc";
-        eligible_ = comparator_->timestamp_size() == 0 &&
-            ((name == "delta" && options_.enable_delta_cf_acceleration) ||
-             (name == "index" && options_.enable_index_cf_acceleration) ||
-             (cudesc_ && options_.enable_cudesc_cf_acceleration &&
-              comparator_ == BytewiseComparator()));
+        bulk_delta_ = bulk_delta_ && keys->kind == Kind::kDelta &&
+                      keys->comparator == BytewiseComparator();
       }
-      cf_ = cf;
-      seen_ = true;
-    } else if (cf != cf_) {
+    } else if (keys->cf != cf) {
       eligible_ = false;
     } else {
-      const int cmp = comparator_->Compare(previous_, key);
+      const int cmp = keys->comparator->Compare(keys->previous, key);
       if (cmp == 0) {
-        ++batches_;
+        // A repeat in either CF opens a new sub-batch for both CFs.
+        if (keys->last_batch == batches_) ++batches_;
       } else {
         const int direction = cmp < 0 ? -1 : 1;
-        if (direction_ != 0 && direction_ != direction) eligible_ = false;
-        direction_ = direction;
+        if (keys->direction != 0 && keys->direction != direction) {
+          eligible_ = false;
+        }
+        keys->direction = direction;
       }
     }
-    previous_ = key;
+    keys->previous = key;
+    keys->last_batch = batches_;
     return Status::OK();
   }
 
   const std::map<uint32_t, ColumnFamilyHandle*>& handles_;
   const ImmutableDBOptions& options_;
-  const Comparator* comparator_ = nullptr;
-  Slice previous_;
-  uint32_t cf_ = 0;
-  int direction_ = 0;
-  bool seen_ = false;
+  OrderedKeys primary_;
+  OrderedKeys secondary_;
   bool eligible_ = true;
-  bool cudesc_ = false;
+  bool bulk_delta_;
+  DeltaCopyBatch* copy_records_;
+  const char* batch_data_;
 };
 }  // namespace
 
 Status GaussdbTxnDB::CountSubBatches(WriteBatch* batch, size_t* count,
-                                   bool* ordered_cf) {
+                                   bool* ordered_cf,
+                                   DeltaCopyBatch* copy_records) {
   if (ordered_cf != nullptr) *ordered_cf = false;
   const auto& options = db_impl_->immutable_db_options();
   if (!options.enable_cudesc_cf_acceleration &&
@@ -138,9 +208,27 @@ Status GaussdbTxnDB::CountSubBatches(WriteBatch* batch, size_t* count,
     }
   }
   const auto comparators = GetCFComparatorMap();
-  CfOrderedBatchCounter ordered(*comparators, *handles, options);
+  const Slice contents = WriteBatchInternal::Contents(batch);
+  // Collect offsets for COPY batches small enough to share the default write
+  // group, as well as for batches that use most of it on their own.
+  if (copy_records != nullptr && contents.size() > (256U << 10) &&
+      contents.size() <= (1U << 20) && batch->Count() >= 512 &&
+      contents[WriteBatchInternal::kHeader] == static_cast<char>(kTypeNoop)) {
+    copy_records->end_offset = WriteBatchInternal::kHeader + 1;
+    copy_records->records.reserve(batch->Count());
+  } else {
+    copy_records = nullptr;
+  }
+  CfOrderedBatchCounter ordered(*comparators, *handles, options,
+                                copy_records, contents.data());
   Status s = batch->Iterate(&ordered);
   if (!s.ok()) return s;
+  if (copy_records != nullptr &&
+      (!ordered.eligible() || !ordered.bulk_delta() ||
+       ordered.BatchCount() != 1 ||
+       copy_records->records.size() != batch->Count())) {
+    copy_records->records.clear();
+  }
   if (ordered.eligible()) {
     *count = ordered.BatchCount();
     if (ordered_cf != nullptr) *ordered_cf = true;
@@ -904,6 +992,12 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
   auto* db_iter = db_impl_->NewIteratorImpl(
       options_cpy, cfd, state->MaxVisibleSeq(), &state->callback,
       expose_blob_index, allow_refresh);
+  if (cfd->ioptions()->enable_delta_local_lifecycle &&
+      cfd->GetName() == "delta" &&
+      (options.prefix_same_as_start || options.auto_prefix_mode ||
+       options.iterate_upper_bound != nullptr)) {
+    db_iter->EnableDeltaScanPreview(db_impl_, cfd);
+  }
   db_iter->RegisterCleanup(CleanupGaussdbTxnDBIterator, state, nullptr);
   return db_iter;
 }

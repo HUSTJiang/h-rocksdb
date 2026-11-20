@@ -3,6 +3,7 @@
 #include <set>
 #include <utility>
 
+#include "db/write_batch_internal.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 #include "utilities/transactions/gaussdb/lsn_csn_log.h"
 #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
@@ -189,13 +190,9 @@ class GaussdbTxn : public PessimisticTransaction {
   WriteBatchBase* GetBatchForWrite() override;
   void MaterializeDeltaDeletes();
   void StageDeltaDelete(uint32_t cf, const Slice& key);
-  struct DeltaDeleteRun {
-    std::array<char, 16> cu;
-    uint64_t event;
-    uint32_t cf, offset;
-    uint32_t count = 0;
-    bool affine = false;
-  } delta_deletes_;
+  size_t StagedDeltaDeleteBytes() const;
+  WriteBatchInternal::DeltaDeleteRuns delta_deletes_;
+  size_t closed_delta_delete_bytes_ = 0;
   bool stage_delta_deletes_ = false;
   bool write_batch_exposed_ = false;
   // This path is exercised once per row by COPY/merge workloads. A concrete

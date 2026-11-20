@@ -58,6 +58,7 @@ class AllVersionsIteratorImplBase : public AllVersionsIterator {
  protected:
   GaussdbTxnDB* gaussdb_{nullptr};
   SequenceNumber oldest_lsn_{kMinUnCommittedSeq};
+  uint32_t delta_scan_cf_ = 0;
   InternalIterator* iter_{nullptr};
   uint64_t ts_size_{0};
   const Comparator* ucmp_{nullptr};

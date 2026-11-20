@@ -19,6 +19,13 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+void ArenaWrappedDBIter::PreviewDeltaScan(const Slice& cu) {
+  if (cu.size() == 16 && Valid() && key().size() == 28 &&
+      key().starts_with(cu)) {
+    db_impl_->PreviewDeltaRetirement(cfd_->GetID(), cu);
+  }
+}
+
 Status ArenaWrappedDBIter::GetProperty(std::string prop_name,
                                        std::string* prop) {
   if (prop_name == "rocksdb.iterator.super-version-number") {

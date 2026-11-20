@@ -741,6 +741,11 @@ bool LevelCompactionBuilder::TryPickDeltaL0Promotion() {
     if (!can_move) {
       continue;
     }
+    const Slice lower = file->smallest.user_key();
+    const Slice upper = file->largest.user_key();
+    if (vstorage_->OverlapInLevel(base, &lower, &upper)) {
+      continue;
+    }
 
     grandparents.clear();
     vstorage_->GetOverlappingInputs(base + 1, &file->smallest, &file->largest,
@@ -751,12 +756,10 @@ bool LevelCompactionBuilder::TryPickDeltaL0Promotion() {
     }
 
     candidate.files.push_back(file);
-    InternalKey smallest, largest;
-    compaction_picker_->GetRange(candidate, &smallest, &largest);
-    const Slice lower = smallest.user_key();
-    const Slice upper = largest.user_key();
-    if (vstorage_->OverlapInLevel(base, &lower, &upper) ||
-        compaction_picker_->FilesRangeOverlapWithCompaction(
+    // Holes between promoted files may contain existing base files. The
+    // destination check above covers each installed range. The running-job
+    // check still reserves the envelope used by the compaction picker.
+    if (compaction_picker_->FilesRangeOverlapWithCompaction(
             {candidate}, base, Compaction::kInvalidLevel)) {
       candidate.files.pop_back();
       continue;

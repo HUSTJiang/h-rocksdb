@@ -164,7 +164,8 @@ class DeltaCuFlushWindow final : public InternalIterator {
 // The immutable CU directory supplies a soft byte estimate. It chooses only
 // fences: each builder still enumerates all DATA between consecutive fences.
 std::vector<std::string> PlanDeltaFlushWindows(
-    const autovector<MemTable*>& mems, uint64_t target) {
+    const autovector<MemTable*>& mems, uint64_t target,
+    const std::vector<std::array<char, 16>>& scan_previews) {
   std::vector<MemTableRep::DeltaLifecycleSegment> segments;
   for (auto* mem : mems) mem->AppendDeltaLifecycleSegments(&segments);
   if (segments.empty()) return {};
@@ -172,8 +173,15 @@ std::vector<std::string> PlanDeltaFlushWindows(
     return memcmp(a.cu.data(), b.cu.data(), a.cu.size()) < 0;
   };
   std::sort(segments.begin(), segments.end(), less);
-  std::vector<std::string> windows(1);
-  uint64_t bytes = 0;
+  struct CuBoundary {
+    std::array<char, 16> cu;
+    uint64_t prefix_bytes;
+    bool previewed;
+  };
+  std::vector<CuBoundary> cus;
+  std::vector<size_t> starts{0};
+  uint64_t total = 0;
+  uint64_t window_begin = 0;
   for (size_t i = 0; i < segments.size();) {
     const auto& cu = segments[i].cu;
     uint64_t cu_bytes = 0;
@@ -181,15 +189,56 @@ std::vector<std::string> PlanDeltaFlushWindows(
       cu_bytes += segments[i++].allocated_data_bytes;
     } while (i < segments.size() && segments[i].cu == cu);
     if (cu_bytes == 0) continue;
-    if (bytes >= target) {
-      InternalKey fence(Slice(cu.data(), cu.size()), kMaxSequenceNumber,
-                        kValueTypeForSeek);
-      windows.push_back(fence.Encode().ToString());
-      bytes = 0;
+    if (total - window_begin >= target) {
+      starts.push_back(cus.size());
+      window_begin = total;
     }
-    bytes += cu_bytes;
+    cus.push_back({cu, total, std::binary_search(scan_previews.begin(),
+                                                scan_previews.end(), cu)});
+    total += cu_bytes;
   }
-  if (bytes == 0) windows.clear();
+  if (cus.empty()) return {};
+  starts.push_back(cus.size());
+  const auto bytes_at = [&](size_t position) {
+    return position == cus.size() ? total : cus[position].prefix_bytes;
+  };
+  // Keep the original number of files and the same contiguous key order.
+  // A scan is useful as a placement hint only when both prospective windows
+  // still hold ordinary-sized input. It has no role in deletion proofs.
+  const uint64_t allowance = target / 3;
+  for (size_t i = 1; i + 1 < starts.size(); ++i) {
+    const size_t boundary = starts[i];
+    if (!cus[boundary - 1].previewed || !cus[boundary].previewed) continue;
+    const uint64_t bytes = bytes_at(boundary);
+    const uint64_t left = bytes_at(starts[i - 1]);
+    const uint64_t right = bytes_at(starts[i + 1]);
+    const uint64_t left_floor = std::min(bytes - left, target - allowance);
+    const uint64_t right_floor = std::min(right - bytes, target - allowance);
+    size_t before = boundary;
+    while (before > starts[i - 1] + 1 && cus[before - 1].previewed &&
+           bytes_at(before - 1) - left >= left_floor &&
+           bytes - bytes_at(before - 1) <= allowance) {
+      --before;
+    }
+    if (!cus[before - 1].previewed) {
+      starts[i] = before;
+      continue;
+    }
+    size_t after = boundary;
+    while (after + 1 < starts[i + 1] && cus[after].previewed &&
+           right - bytes_at(after + 1) >= right_floor &&
+           bytes_at(after + 1) - bytes <= allowance) {
+      ++after;
+    }
+    if (!cus[after].previewed) starts[i] = after;
+  }
+  std::vector<std::string> windows(1);
+  for (size_t i = 1; i + 1 < starts.size(); ++i) {
+    const auto& cu = cus[starts[i]].cu;
+    InternalKey fence(Slice(cu.data(), cu.size()), kMaxSequenceNumber,
+                      kValueTypeForSeek);
+    windows.push_back(fence.Encode().ToString());
+  }
   return windows;
 }
 
@@ -531,7 +580,9 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
   stream << "job" << job_context_->job_id << "event"
          << "flush_finished";
   stream << "output_compression"
-         << CompressionTypeToString(output_compression_);
+         << (table_properties_.compression_name.empty()
+                 ? CompressionTypeToString(output_compression_)
+                 : table_properties_.compression_name);
   stream << "lsm_state";
   stream.StartArray();
   auto vstorage = cfd_->current()->storage_info();
@@ -1013,7 +1064,7 @@ bool FlushJob::MemPurgeDecider(double threshold) {
       estimated_useful_payload +=
           (mt->ApproximateMemoryUsage()) * (useful_payload * 1.0 / payload);
 
-      ROCKS_LOG_INFO(db_options_.info_log,
+      ROCKS_LOG_DEBUG(db_options_.info_log,
                      "Mempurge sampling [CF %s] - found garbage ratio from "
                      "sampling: %f. Threshold is %f\n",
                      cfd_->GetName().c_str(),
@@ -1071,9 +1122,15 @@ Status FlushJob::WriteLevel0Table() {
   const bool separate_consumes =
       cfd_->ioptions()->enable_delta_local_lifecycle &&
       cfd_->user_comparator() == BytewiseComparator();
+  std::vector<std::array<char, 16>> scanned_cus;
   if (separate_consumes) {
     consume_meta_.fd = FileDescriptor(versions_->NewFileNumber(), 0, 0);
     consume_meta_.epoch_number = cfd_->NewEpochNumber();
+    scanned_cus.reserve(cfd_->delta_scan_previews.size());
+    for (const auto& preview : cfd_->delta_scan_previews) {
+      scanned_cus.push_back(preview.cu);
+    }
+    std::sort(scanned_cus.begin(), scanned_cus.end());
   }
 
   {
@@ -1150,6 +1207,8 @@ Status FlushJob::WriteLevel0Table() {
     uint64_t total_num_entries = 0, total_num_deletes = 0;
     uint64_t total_data_size = 0;
     size_t total_memory_usage = 0;
+    const bool log_flush_details =
+        event_logger_->IsEnabled(InfoLogLevel::DEBUG_LEVEL);
     // Used for testing:
     uint64_t mems_size = mems_.size();
     (void)mems_size;  // avoids unused variable error when
@@ -1158,7 +1217,7 @@ Status FlushJob::WriteLevel0Table() {
                              &mems_size);
     assert(job_context_);
     for (MemTable* m : mems_) {
-      ROCKS_LOG_INFO(
+      ROCKS_LOG_DEBUG(
           db_options_.info_log,
           "[%s] [JOB %d] Flushing memtable with next log file: %" PRIu64 "\n",
           cfd_->GetName().c_str(), job_context_->job_id, m->GetNextLogNumber());
@@ -1170,25 +1229,28 @@ Status FlushJob::WriteLevel0Table() {
         range_del_iters.emplace_back(range_del_iter);
       }
       total_num_entries += m->num_entries();
-      total_num_deletes += m->num_deletes();
       total_data_size += m->get_data_size();
-      total_memory_usage += m->ApproximateMemoryUsage();
+      if (log_flush_details) {
+        total_num_deletes += m->num_deletes();
+        total_memory_usage += m->ApproximateMemoryUsage();
+      }
     }
 
-    event_logger_->Log() << "job" << job_context_->job_id << "event"
-                         << "flush_started"
-                         << "num_memtables" << mems_.size() << "num_entries"
-                         << total_num_entries << "num_deletes"
-                         << total_num_deletes << "total_data_size"
-                         << total_data_size << "memory_usage"
-                         << total_memory_usage << "flush_reason"
-                         << GetFlushReasonString(flush_reason_);
+    if (log_flush_details) {
+      event_logger_->Log(InfoLogLevel::DEBUG_LEVEL)
+          << "job" << job_context_->job_id << "event" << "flush_started"
+          << "num_memtables" << mems_.size() << "num_entries"
+          << total_num_entries << "num_deletes" << total_num_deletes
+          << "total_data_size" << total_data_size << "memory_usage"
+          << total_memory_usage << "flush_reason"
+          << GetFlushReasonString(flush_reason_);
+    }
 
     {
       ScopedArenaIterator iter(
           NewMergingIterator(&cfd_->internal_comparator(), memtables.data(),
                              static_cast<int>(memtables.size()), &arena));
-      ROCKS_LOG_INFO(db_options_.info_log,
+      ROCKS_LOG_DEBUG(db_options_.info_log,
                      "[%s] [JOB %d] Level-0 flush table #%" PRIu64 ": started",
                      cfd_->GetName().c_str(), job_context_->job_id,
                      meta_.fd.GetNumber());
@@ -1273,14 +1335,25 @@ Status FlushJob::WriteLevel0Table() {
                                              std::move(output->properties));
           }
         };
-        const auto build_data = [&](DeltaCuFlushWindow* input, DataOutput* output,
-                                    DeltaMemtableReclaimFilter* filter,
-                                    std::vector<BlobFileAddition>* blobs,
-                                    IOStatus* io_status) {
+        auto data_compression_opts = mutable_cf_options_.compression_opts;
+        const auto data_compression = SelectDeltaDataCompression(
+            output_compression_, &data_compression_opts,
+            /*sample_dictionary=*/total_data_size >= (16U << 20));
+        SequenceNumber delta_flush_min_sequence = kMaxSequenceNumber;
+        for (auto* mem : mems_) {
+          const auto first = mem->GetEarliestSequenceNumber();
+          delta_flush_min_sequence = std::min(
+              delta_flush_min_sequence,
+              first == kMaxSequenceNumber ? SequenceNumber{0} : first);
+        }
+        const auto build_data = [&](
+            DeltaCuFlushWindow* input, DataOutput* output,
+            DeltaMemtableReclaimFilter* filter,
+            std::vector<BlobFileAddition>* blobs, IOStatus* io_status) {
           TableBuilderOptions output_options(
               *cfd_->ioptions(), mutable_cf_options_, cfd_->internal_comparator(),
-              cfd_->int_tbl_prop_collector_factories(), output_compression_,
-              mutable_cf_options_.compression_opts, cfd_->GetID(), cfd_->GetName(),
+              cfd_->int_tbl_prop_collector_factories(), data_compression,
+              data_compression_opts, cfd_->GetID(), cfd_->GetName(),
               0, false, TableFileCreationReason::kFlush, oldest_key_time,
               current_time, db_id_, db_session_id_, 0,
               output->metadata.fd.GetNumber());
@@ -1295,11 +1368,12 @@ Status FlushJob::WriteLevel0Table() {
               io_priority, &output->properties, write_hint, full_history_ts_low,
               blob_callback_, base_, &output->input_entries, &output->payload,
               &output->garbage, &direct_consume_spans, false, 0, filter, true,
-              input->OutputBytes());
+              input->OutputBytes(), delta_flush_min_sequence);
         };
         const uint64_t target = mutable_cf_options_.target_file_size_base;
         const auto windows =
-            PlanDeltaFlushWindows(mems_, std::max(uint64_t{1}, target));
+            PlanDeltaFlushWindows(mems_, std::max(uint64_t{1}, target),
+                                  scanned_cus);
         size_t next_window = 0;
         const auto planned_start = [&]() -> const std::string& {
           return windows[next_window];
@@ -1457,7 +1531,7 @@ Status FlushJob::WriteLevel0Table() {
         }
         if (s.ok() && !consume_conflicts.empty()) {
           TEST_SYNC_POINT("FlushJob::DeltaCuConsumeConflicts");
-          ROCKS_LOG_INFO(db_options_.info_log,
+          ROCKS_LOG_DEBUG(db_options_.info_log,
                          "[%s] [JOB %d] Split Delta consume fallback for %zu CUs",
                          cfd_->GetName().c_str(), job_context_->job_id,
                          consume_conflicts.size());

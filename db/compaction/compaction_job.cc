@@ -1648,7 +1648,7 @@ Status CompactionJob::FinishCompactionOutputFile(
   if (s.ok() && (current_entries > 0 || tp.num_range_deletions > 0)) {
     // Output to event logger and fire events.
     outputs.UpdateTableProperties();
-    ROCKS_LOG_INFO(db_options_.info_log,
+    ROCKS_LOG_DEBUG(db_options_.info_log,
                    "[%s] [JOB %d] Generated table #%" PRIu64 ": %" PRIu64
                    " keys, %" PRIu64 " bytes%s, temperature: %s",
                    cfd->GetName().c_str(), job_id_, output_number,
@@ -1954,17 +1954,28 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
       db_options_.stats, listeners, db_options_.file_checksum_gen_factory.get(),
       tmp_set.Contains(FileType::kTableFile), false));
 
+  auto* compaction = sub_compact->compaction;
+  auto output_compression = compaction->output_compression();
+  auto compression_opts = compaction->output_compression_opts();
+  if (cfd->ioptions()->enable_delta_local_lifecycle &&
+      output_compression == kLZ4HCCompression &&
+      compaction->HasOnlyDeltaFileRole(DeltaFileRole::kData)) {
+    // Resolve the physical codec only here. The picker still uses the
+    // configured policy when deciding whether an existing SST can move.
+    output_compression = SelectDeltaDataCompression(
+        output_compression, &compression_opts,
+        /*sample_dictionary=*/compaction->CalculateTotalInputSize() >=
+            (64U << 20));
+  }
   TableBuilderOptions tboptions(
-      *cfd->ioptions(), *(sub_compact->compaction->mutable_cf_options()),
+      *cfd->ioptions(), *compaction->mutable_cf_options(),
       cfd->internal_comparator(), cfd->int_tbl_prop_collector_factories(),
-      sub_compact->compaction->output_compression(),
-      sub_compact->compaction->output_compression_opts(), cfd->GetID(),
-      cfd->GetName(), sub_compact->compaction->output_level(),
+      output_compression, compression_opts, cfd->GetID(), cfd->GetName(),
+      compaction->output_level(),
       bottommost_level_, TableFileCreationReason::kCompaction,
       0 /* oldest_key_time */, current_time, db_id_, db_session_id_,
-      sub_compact->compaction->max_output_file_size(), file_number);
-  tboptions.delta_consume_only =
-      sub_compact->compaction->delta_consume_compaction();
+      compaction->max_output_file_size(), file_number);
+  tboptions.delta_consume_only = compaction->delta_consume_compaction();
 
   outputs.NewBuilder(tboptions);
 
@@ -2068,18 +2079,27 @@ void CompactionJob::LogCompaction() {
 
   // Let's check if anything will get logged. Don't prepare all the info if
   // we're not logging
-  if (db_options_.info_log_level <= InfoLogLevel::INFO_LEVEL) {
+  const bool per_key_placement = compaction->SupportsPerKeyPlacement();
+  if (db_options_.info_log && per_key_placement &&
+      compaction->GetPenultimateOutputRangeType() ==
+          Compaction::PenultimateOutputRangeType::kDisabled) {
+    ROCKS_LOG_WARN(db_options_.info_log,
+                   "[%s] [JOB %d] Penultimate level output is disabled, likely "
+                   "because of the range conflict in the penultimate level",
+                   cfd->GetName().c_str(), job_id_);
+  }
+  if (event_logger_->IsEnabled(InfoLogLevel::DEBUG_LEVEL)) {
     Compaction::InputLevelSummaryBuffer inputs_summary;
-    ROCKS_LOG_INFO(
+    ROCKS_LOG_DEBUG(
         db_options_.info_log, "[%s] [JOB %d] Compacting %s, score %.2f",
         cfd->GetName().c_str(), job_id_,
         compaction->InputLevelSummary(&inputs_summary), compaction->score());
     char scratch[2345];
     compaction->Summary(scratch, sizeof(scratch));
-    ROCKS_LOG_INFO(db_options_.info_log, "[%s]: Compaction start summary: %s\n",
+    ROCKS_LOG_DEBUG(db_options_.info_log, "[%s]: Compaction start summary: %s\n",
                    cfd->GetName().c_str(), scratch);
     // build event logger report
-    auto stream = event_logger_->Log();
+    auto stream = event_logger_->Log(InfoLogLevel::DEBUG_LEVEL);
     stream << "job" << job_id_ << "event"
            << "compaction_started"
            << "compaction_reason"
@@ -2097,7 +2117,7 @@ void CompactionJob::LogCompaction() {
            << (existing_snapshots_.empty()
                    ? int64_t{-1}  // Use -1 for "none"
                    : static_cast<int64_t>(existing_snapshots_[0]));
-    if (compaction->SupportsPerKeyPlacement()) {
+    if (per_key_placement) {
       stream << "preclude_last_level_min_seqno"
              << preclude_last_level_min_seqno_;
       stream << "penultimate_output_level" << compaction->GetPenultimateLevel();
@@ -2105,14 +2125,6 @@ void CompactionJob::LogCompaction() {
              << GetCompactionPenultimateOutputRangeTypeString(
                     compaction->GetPenultimateOutputRangeType());
 
-      if (compaction->GetPenultimateOutputRangeType() ==
-          Compaction::PenultimateOutputRangeType::kDisabled) {
-        ROCKS_LOG_WARN(
-            db_options_.info_log,
-            "[%s] [JOB %d] Penultimate level output is disabled, likely "
-            "because of the range conflict in the penultimate level",
-            cfd->GetName().c_str(), job_id_);
-      }
     }
   }
 }

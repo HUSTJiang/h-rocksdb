@@ -21,6 +21,7 @@
 #include "db/delta_file_role.h"
 #include "db/delta_consume_projection.h"
 #include "db/delta_memtable_reclaim.h"
+#include "db/delta_persistent_reclaim.h"
 #include "db/event_helpers.h"
 #include "db/internal_stats.h"
 #include "db/merge_helper.h"
@@ -46,10 +47,31 @@
 #include "table/internal_iterator.h"
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
+#include "util/compression.h"
 #include "util/stop_watch.h"
 #include "utilities/transactions/gaussdb/gaussdb_db_rel_meta.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+CompressionType SelectDeltaDataCompression(CompressionType compression,
+                                           CompressionOptions* options,
+                                           bool sample_dictionary) {
+  if (compression == kLZ4HCCompression && ZSTD_Supported() &&
+      !options->enabled &&
+      options->level == CompressionOptions::kDefaultCompressionLevel &&
+      options->max_dict_bytes == 0) {
+    options->level = 1;
+    if (sample_dictionary && options->max_dict_buffer_bytes == 0 &&
+        options->zstd_max_train_bytes == 0 && options->parallel_threads == 1) {
+      // Reuse the existing per-SST dictionary format and cap the raw sample
+      // buffer. The codec and dictionary do not affect the flush key fences.
+      options->max_dict_bytes = 256U << 10;
+      options->max_dict_buffer_bytes = 1U << 20;
+    }
+    return kZSTD;
+  }
+  return compression;
+}
 
 namespace {
 
@@ -198,7 +220,7 @@ Status BuildTable(
     bool delta_reclaim_covers_older_memtables,
     uint64_t delta_folded_consume_entries,
     DeltaMemtableReclaimFilter* shared_reclaim_filter, bool delta_data_only,
-    uint64_t* delta_output_bytes) {
+    uint64_t* delta_output_bytes, SequenceNumber delta_flush_min_sequence) {
   assert((tboptions.column_family_id ==
           TablePropertiesCollectorFactory::Context::kUnknownColumnFamily) ==
          tboptions.column_family_name.empty());
@@ -320,7 +342,11 @@ Status BuildTable(
           ioptions.file_checksum_gen_factory.get(),
           tmp_set.Contains(FileType::kTableFile), false));
 
-      builder = NewTableBuilder(tboptions, file_writer.get());
+      auto table_output_options = tboptions;
+      table_output_options.group_delta_data =
+          delta_data_only && tboptions.compression_type == kZSTD &&
+          tboptions.compression_opts.max_dict_bytes != 0;
+      builder = NewTableBuilder(table_output_options, file_writer.get());
     }
 
     auto ucmp = tboptions.internal_comparator.user_comparator();
@@ -375,13 +401,40 @@ Status BuildTable(
       c_iter.EnableDeltaCommittedDeletionFolding();
     }
 
-    if (reclaim_filter && reclaim_filter->enabled()) {
+    std::unique_ptr<DeltaPersistentReclaim> persistent_reclaim;
+    if (delta_data_only && version != nullptr &&
+        delta_flush_min_sequence != kMaxSequenceNumber &&
+        version->storage_info()->HasDeltaConsumeFiles() &&
+        !ioptions.allow_ingest_behind && ioptions.merge_operator == nullptr &&
+        compaction_filter == nullptr && range_del_agg->IsEmpty() &&
+        ucmp == BytewiseComparator() &&
+        (!snapshot_checker || (snapshot_checker->UseCustomJobSnapshot() &&
+                               snapshot_checker->HasStableTerminalKeyStates()))) {
+      auto proof = std::make_unique<DeltaPersistentReclaim>(
+          version, file_options, tboptions.moptions, snapshots, snapshot_checker,
+          job_snapshot);
+      if (proof->MayCoverSequence(delta_flush_min_sequence)) {
+        persistent_reclaim = std::move(proof);
+      }
+    }
+    struct FlushReclaim {
+      DeltaMemtableReclaimFilter* memory;
+      DeltaPersistentReclaim* disk;
+    } reclaim{reclaim_filter, persistent_reclaim.get()};
+    if ((reclaim.memory && reclaim.memory->enabled()) || reclaim.disk) {
       c_iter.SetDeltaMemtableReclaimPredicate(
-          reclaim_filter,
+          &reclaim,
           [](void* context, const Slice& user_key,
              SequenceNumber data_sequence) {
-            return static_cast<DeltaMemtableReclaimFilter*>(context)->Drop(
-                user_key, data_sequence);
+            const auto& proof = *static_cast<FlushReclaim*>(context);
+            if (proof.memory && proof.memory->Drop(user_key, data_sequence)) {
+              return true;
+            }
+            if (proof.disk && proof.disk->Drop(user_key, data_sequence)) {
+              TEST_SYNC_POINT("BuildTable::DeltaPersistentFlushReclaim");
+              return true;
+            }
+            return false;
           });
     }
 
@@ -660,6 +713,7 @@ Status BuildTable(
     } else if (!c_iter.status().ok()) {
       s = c_iter.status();
     }
+    if (s.ok() && persistent_reclaim) s = persistent_reclaim->status();
 
     meta->db_rel_metas = std::move(collected_db_rel_metas);
 

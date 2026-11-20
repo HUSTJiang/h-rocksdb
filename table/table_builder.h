@@ -146,6 +146,7 @@ struct TableBuilderOptions {
   // Persist the exact-consumption channel even when a reopened CF switches
   // its mutable representation or disables lifecycle maintenance.
   bool delta_consume_only = false;
+  bool group_delta_data = false;
   const uint64_t cur_file_num;
 };
 

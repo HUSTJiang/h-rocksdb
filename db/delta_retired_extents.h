@@ -73,6 +73,36 @@ class DeltaRetiredExtents {
   size_t MemoryUsage() const { return sizeof(*this) + ranges_.capacity(); }
   uint64_t retired_bytes = 0;  // physical estimate, still charged until rewrite
 
+  // A new proof sees only the rows exposed by the preceding mask. Carry
+  // forward its proven ranges when installing the next Version of this file.
+  bool UnionWith(const DeltaRetiredExtents& previous) {
+    std::string combined;
+    size_t a = 0, b = 0;
+    while (a < ranges_.size() || b < previous.ranges_.size()) {
+      const bool take_new =
+          b == previous.ranges_.size() ||
+          (a < ranges_.size() &&
+           memcmp(ranges_.data() + a, previous.ranges_.data() + b, kPrefix) <= 0);
+      size_t& offset = take_new ? a : b;
+      const char* range =
+          (take_new ? ranges_ : previous.ranges_).data() + offset;
+      offset += kRange;
+      if (!combined.empty() &&
+          memcmp(combined.data() + combined.size() - kPrefix, range, kPrefix) >=
+              0) {
+        char* last = combined.data() + combined.size() - kPrefix;
+        if (memcmp(last, range + kPrefix, kPrefix) < 0) {
+          memcpy(last, range + kPrefix, kPrefix);
+        }
+        continue;
+      }
+      if (combined.size() + kRange > kMaxRangesBytes) return false;
+      combined.append(range, kRange);
+    }
+    ranges_ = std::move(combined);
+    return true;
+  }
+
   std::string Encode() const {
     std::string result(1, char(1));
     PutFixed64(&result, retired_bytes);

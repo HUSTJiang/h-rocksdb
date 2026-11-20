@@ -1,6 +1,7 @@
 // Copyright (c) 2026. Licensed under Apache 2.0 / GPLv2.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -13,6 +14,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/delta_consume_projection.h"
 #include "db/delta_memtable_reclaim.h"
+#include "db/delta_persistent_reclaim.h"
 #include "db/delta_read_lease.h"
 #include "db/delta_file_role.h"
 #include "db/kv_checksum.h"
@@ -37,6 +39,9 @@
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/compression.h"
+#include "util/random.h"
+#include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 #include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -111,6 +116,40 @@ TEST(DeltaMemtableReclaimTest, UnpublishedNativeConsumeKeepsData) {
   ASSERT_TRUE(DeltaCanReclaimSequence(20, 10, snapshots, nullptr, 20));
   ASSERT_FALSE(DeltaCanReclaimSequence(20, 20, snapshots, nullptr, 20));
   ASSERT_FALSE(DeltaCanReclaimSequence(20, 10, {15}, nullptr, 20));
+}
+
+TEST(DeltaPersistentReclaimTest, RoutesOnlyOverlappingEligibleSources) {
+  auto make_file = [](uint64_t number, const char* lo, const char* hi,
+                      SequenceNumber first, SequenceNumber last) {
+    FileMetaData file;
+    file.fd = FileDescriptor(number, 0, 1, first, last);
+    file.smallest = InternalKey(lo, first, kTypeValue);
+    file.largest = InternalKey(hi, last, kTypeValue);
+    return file;
+  };
+  auto data = make_file(6, "c", "g", 25, 30);
+  auto adjacent = make_file(90, "a", "b", 35, 40);
+  auto too_old = make_file(80, "a", "f", 10, 25);
+  auto too_new = make_file(70, "e", "g", 51, 60);
+  auto spanning = make_file(60, "a", "h", 35, 40);
+  auto exact_fence = make_file(50, "g", "k", 45, 55);
+  auto later_install = make_file(40, "g", "k", 45, 55);
+  std::vector<DeltaPersistentReclaim::SourceFile> sources{
+      {0, &exact_fence}, {0, &too_new}, {0, &spanning},
+      {0, &adjacent}, {0, &too_old}};
+  const auto collect = [&] {
+    const FileOptions file_options;
+    const MutableCFOptions options;
+    const std::vector<SequenceNumber> snapshots{51};
+    DeltaPersistentReclaim index(nullptr, file_options, options, snapshots,
+                                 nullptr, 60, &sources);
+    std::vector<uint64_t> found;
+    EXPECT_TRUE(index.FindFileSources(data, &found));
+    return found;
+  };
+  ASSERT_EQ((std::vector<uint64_t>{60, 50}), collect());
+  sources.push_back({0, &later_install});
+  ASSERT_EQ((std::vector<uint64_t>{60, 40, 50}), collect());
 }
 
 TEST(DeltaConsumeProjectionTest, AffineTransportFoldAndNativeEnvelopeBarriers) {
@@ -4645,6 +4684,57 @@ TEST_F(DeltaCuRepTest, ConsumeSstGetAndPrefixOverlapAsyncReadsAndFallback) {
   }
 }
 
+TEST_F(DeltaCuRepTest, FlushDataDictionarySurvivesReopen) {
+  if (!LZ4_Supported() || !ZSTD_Supported()) return;
+  const auto path = test::PerThreadDBPath("delta_data_dictionary");
+  Options options;
+  options.create_if_missing = true;
+  options.enable_delta_local_lifecycle = true;
+  options.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+  options.disable_auto_compactions = true;
+  options.compression = kLZ4HCCompression;
+  options.write_buffer_size = 64U << 20;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+
+  std::string payload(16U << 10, '\0');
+  Random random(301);
+  for (char& byte : payload) byte = static_cast<char>(random.Uniform(256));
+  constexpr uint32_t kRows = 1280;
+  for (uint32_t row = 0; row < kRows; ++row) {
+    ASSERT_OK(db->Put(WriteOptions(), CuKey(7, row), payload));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  TablePropertiesCollection properties;
+  ASSERT_OK(db->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(1U, properties.size());
+  const auto& table = *properties.begin()->second;
+  ASSERT_EQ(kRows, table.num_entries);
+  ASSERT_NE(std::string::npos,
+            table.compression_options.find("max_dict_bytes=262144"));
+  ASSERT_LT(table.data_size, payload.size() * kRows / 4);
+
+  db.reset();
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  ASSERT_OK(db->VerifyChecksum());
+  std::unique_ptr<Iterator> it(db->NewIterator(ReadOptions()));
+  it->Seek(CuKey(7, 0));
+  for (uint32_t row = 0; row < kRows; ++row) {
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(CuKey(7, row), it->key().ToString());
+    ASSERT_EQ(Slice(payload), it->value());
+    it->Next();
+  }
+  ASSERT_FALSE(it->Valid());
+  ASSERT_OK(it->status());
+  it.reset();
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+
 TEST_F(DeltaCuRepTest, ParallelFlushPublishesReadableL0Runs) {
   const auto path = test::PerThreadDBPath("delta_parallel_l0_runs");
   Options options;
@@ -4892,7 +4982,8 @@ TEST_F(DeltaCuRepTest, TransactionBatchesCleanupRunsAcrossSavepointsAndRecovery)
   delta.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
   delta.disable_auto_compactions = true;
   std::vector<ColumnFamilyDescriptor> families{
-      {kDefaultColumnFamilyName, ColumnFamilyOptions()}, {"delta", delta}};
+      {kDefaultColumnFamilyName, ColumnFamilyOptions()}, {"delta", delta},
+      {"cudesc", ColumnFamilyOptions()}};
   TransactionDBOptions txn_db_options;
   txn_db_options.write_policy = GAUSSDB;
   txn_db_options.get_oldest_xid_callback = [] { return 1; };
@@ -4908,6 +4999,28 @@ TEST_F(DeltaCuRepTest, TransactionBatchesCleanupRunsAcrossSavepointsAndRecovery)
   ASSERT_OK(TransactionDB::Open(db_options, txn_db_options, path, families,
                                 &handles, &raw));
   std::unique_ptr<TransactionDB> db(raw);
+  // A repeated key in either family opens a new sub-batch for both families.
+  {
+    WriteBatch mixed;
+    ASSERT_OK(mixed.Delete(handles[1], CuKey(1, 0)));
+    ASSERT_OK(mixed.Put(handles[2], "a", "first"));
+    ASSERT_OK(mixed.Delete(handles[1], CuKey(1, 0)));
+    ASSERT_OK(mixed.Put(handles[2], "a", "second"));
+    ASSERT_OK(mixed.Put(handles[2], "a", "third"));
+    ASSERT_OK(mixed.Delete(handles[1], CuKey(1, 0)));
+    ASSERT_OK(mixed.Delete(handles[1], CuKey(1, 1)));
+    ASSERT_OK(mixed.Put(handles[2], "b", "fourth"));
+    auto* gaussdb = static_cast<GaussdbTxnDB*>(db.get());
+    size_t count = 0;
+    bool ordered = false;
+    ASSERT_OK(gaussdb->CountSubBatches(&mixed, &count, &ordered));
+    ASSERT_TRUE(ordered);
+    ASSERT_EQ(3U, count);
+    ASSERT_OK(mixed.Delete(handles[1], CuKey(1, 0)));
+    ASSERT_OK(gaussdb->CountSubBatches(&mixed, &count, &ordered));
+    ASSERT_FALSE(ordered);
+    ASSERT_EQ(4U, count);
+  }
   WriteOptions write;
   write.protection_bytes_per_key = 8;
   std::unique_ptr<Transaction> txn(db->BeginTransaction(write));
@@ -4915,6 +5028,12 @@ TEST_F(DeltaCuRepTest, TransactionBatchesCleanupRunsAcrossSavepointsAndRecovery)
   txn->DisableIndexing();
   for (uint32_t row = 0; row < 12; ++row) {
     ASSERT_OK(txn->Put(handles[1], CuKey(7, row, 200 + row), "present"));
+  }
+  constexpr uint32_t kSparseRuns = 70;
+  for (uint32_t i = 0; i < kSparseRuns; ++i) {
+    for (uint32_t row = 0; row < 3; ++row) {
+      ASSERT_OK(txn->Put(handles[1], CuKey(8, 3 * i + row, 300 + i), "kept"));
+    }
   }
   ASSERT_OK(txn->CommitWithCsn(500));
   txn.reset();
@@ -4945,9 +5064,16 @@ TEST_F(DeltaCuRepTest, TransactionBatchesCleanupRunsAcrossSavepointsAndRecovery)
   for (uint32_t row = 8; row < 12; ++row) {
     ASSERT_OK(txn->Delete(handles[1], CuKey(7, row, 200 + row)));
   }
+  for (uint32_t i = 0; i < kSparseRuns; ++i) {
+    for (uint32_t row = 0; row < 2; ++row) {
+      ASSERT_OK(txn->Delete(handles[1], CuKey(8, 3 * i + row, 300 + i)));
+    }
+  }
   ASSERT_OK(txn->CommitWithCsn(501));
   txn.reset();
-  ASSERT_EQ(runs, (std::vector<uint32_t>{4, 4, 4}));
+  std::vector<uint32_t> expected_runs{4, 4, 4};
+  expected_runs.insert(expected_runs.end(), kSparseRuns, 2);
+  ASSERT_EQ(runs, expected_runs);
   auto verify = [&] {
     std::unique_ptr<Transaction> reader(db->BeginTransaction(write));
     ReadOptions read;
@@ -4962,6 +5088,19 @@ TEST_F(DeltaCuRepTest, TransactionBatchesCleanupRunsAcrossSavepointsAndRecovery)
         ASSERT_EQ(value, "present");
       } else {
         ASSERT_TRUE(status.IsNotFound());
+      }
+    }
+    for (uint32_t i = 0; i < kSparseRuns; ++i) {
+      for (uint32_t row = 0; row < 3; ++row) {
+        std::string value;
+        const Status status =
+            reader->Get(read, handles[1], CuKey(8, 3 * i + row, 300 + i), &value);
+        if (row == 2) {
+          ASSERT_OK(status);
+          ASSERT_EQ("kept", value);
+        } else {
+          ASSERT_TRUE(status.IsNotFound());
+        }
       }
     }
   };
@@ -6456,8 +6595,20 @@ TEST_F(DeltaCuRepTest, WholeFileRetirementAvoidsRewritingSurvivingCu) {
   ASSERT_FALSE(surviving.empty());
   for (unsigned row = 0; row < 256; ++row)
     ASSERT_OK(db->Delete(WriteOptions(), CuKey(1, row)));
+#ifndef NDEBUG
+  std::atomic<unsigned> directory_proofs{0};
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("DBImpl::ReclaimDeltaFiles:DirectoryProof",
+                    [&](void*) { ++directory_proofs; });
+  sync->EnableProcessing();
+#endif
   ASSERT_OK(db->Flush(FlushOptions()));
   ASSERT_OK(impl->ReclaimDeltaFiles(cfd->GetID(), true));
+#ifndef NDEBUG
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  ASSERT_GT(directory_proofs.load(), 0U);
+#endif
   std::set<uint64_t> remaining;
   for (const auto* file : cfd->current()->storage_info()->LevelFiles(0)) {
     ASSERT_EQ(DeltaFileRole::kData, file->delta_role);
@@ -6476,6 +6627,270 @@ TEST_F(DeltaCuRepTest, WholeFileRetirementAvoidsRewritingSurvivingCu) {
   ASSERT_EQ(value, actual);
   db.reset();
   ASSERT_OK(DestroyDB(path, options));
+}
+
+TEST_F(DeltaCuRepTest, InstalledConsumeSchedulesWholeFileRetirement) {
+  const auto path = test::PerThreadDBPath("delta_retirement_after_flush");
+  DBOptions options;
+  options.create_if_missing = true;
+  options.create_missing_column_families = true;
+  options.allow_2pc = true;
+  options.enable_sst_tiering = false;
+  options.write_wal_to_xlog = options.write_manifest_to_xlog = false;
+  ColumnFamilyOptions delta;
+  delta.enable_delta_local_lifecycle = true;
+  delta.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+  delta.level0_file_num_compaction_trigger = 100;
+  const std::vector<ColumnFamilyDescriptor> families{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions()}, {"delta", delta}};
+  std::atomic<uint64_t> oldest{100};
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = GAUSSDB;
+  txn_options.get_oldest_xid_callback = [&] { return oldest.load(); };
+  txn_options.get_dws_csn_callback = [](uint64_t) { return 0; };
+  txn_options.interrupt_callback = [] { return false; };
+  txn_options.rollback_deletion_type_callback =
+      [](TransactionDB*, ColumnFamilyHandle*, const Slice&) { return false; };
+  TransactionDB* raw = nullptr;
+  std::vector<ColumnFamilyHandle*> handles;
+  const Options destroy_options(options, ColumnFamilyOptions());
+  ASSERT_OK(DestroyDB(path, destroy_options, families));
+  ASSERT_OK(TransactionDB::Open(options, txn_options, path, families, &handles,
+                                &raw));
+  std::unique_ptr<TransactionDB> db(raw);
+  std::unique_ptr<ColumnFamilyHandle> base_handle(handles[0]);
+  std::unique_ptr<ColumnFamilyHandle> handle(handles[1]);
+  auto* impl = static_cast<DBImpl*>(db->GetRootDB());
+  impl->StopDeltaReclamation();
+
+  WriteOptions write;
+  write.protection_bytes_per_key = 8;
+  auto begin = [&] { return std::unique_ptr<Transaction>(db->BeginTransaction(write)); };
+  auto txn = begin();
+  ASSERT_OK(txn->SetName("100"));
+  txn->DisableIndexing();
+  for (unsigned row = 0; row < 256; ++row) {
+    ASSERT_OK(txn->Put(handle.get(), CuKey(1, row), "old"));
+  }
+  ASSERT_OK(txn->FlushWriteBufferToDB());
+  ASSERT_OK(txn->Prepare());
+  ASSERT_OK(txn->CommitWithCsn(500));
+  txn.reset();
+  oldest.store(101);
+  ASSERT_OK(db->Flush(FlushOptions(), handle.get()));
+  ColumnFamilyMetaData before;
+  db->GetColumnFamilyMetaData(handle.get(), &before);
+  ASSERT_EQ(1U, before.file_count);
+
+  txn = begin();
+  ASSERT_OK(txn->SetName("101"));
+  txn->DisableIndexing();
+  const std::string cu = CuKey(1, 0).substr(0, 16);
+  const std::string next_cu = CuKey(2, 0).substr(0, 16);
+  const Slice lower(cu), upper(next_cu);
+  ReadOptions read;
+  read.xmin = 101;
+  read.iterate_lower_bound = &lower;
+  read.iterate_upper_bound = &upper;
+  read.prefix_same_as_start = read.auto_prefix_mode = true;
+  {
+    std::unique_ptr<AllVersionsIterator> scan(
+        db->GetAllVersionsForDelta(read, handle.get()));
+    txn->RegisterAllversionIterator(scan.get());
+    scan->SeekToFirst();
+    ASSERT_TRUE(scan->Valid());
+    ASSERT_EQ(CuKey(1, 0), scan->Entry().key.ToString());
+  }
+  ASSERT_OK(impl->ReclaimDeltaFiles(handle->GetID()));
+  db->GetColumnFamilyMetaData(handle.get(), &before);
+  ASSERT_EQ(1U, before.file_count);
+
+  for (unsigned row = 0; row < 256; ++row) {
+    ASSERT_OK(txn->Delete(handle.get(), CuKey(1, row)));
+  }
+  ASSERT_OK(txn->FlushWriteBufferToDB());
+  ASSERT_OK(txn->Prepare());
+  ASSERT_OK(txn->CommitWithCsn(501));
+  txn.reset();
+  oldest.store(102);
+  std::atomic<unsigned> preview_candidates{0};
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("DBImpl::ReclaimDeltaFiles:PreviewedCandidate",
+                    [&](void*) { ++preview_candidates; });
+  sync->EnableProcessing();
+  ASSERT_OK(db->Flush(FlushOptions(), handle.get()));
+  ASSERT_OK(impl->TEST_WaitForBackgroundWork());
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  ASSERT_EQ(1U, preview_candidates.load());
+  ColumnFamilyMetaData after;
+  db->GetColumnFamilyMetaData(handle.get(), &after);
+  ASSERT_EQ(0U, after.file_count);
+  handle.reset();
+  base_handle.reset();
+  db.reset();
+  ASSERT_OK(DestroyDB(path, destroy_options, families));
+}
+
+TEST_F(DeltaCuRepTest, RetirementDirectoryKeepsSnapshotsAndNewVersions) {
+  const auto path = test::PerThreadDBPath("delta_retirement_directory_versions");
+  Options options;
+  options.create_if_missing = true;
+  options.enable_delta_local_lifecycle = true;
+  options.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+  options.disable_auto_compactions = true;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* impl = static_cast<DBImpl*>(db->GetRootDB());
+  impl->StopDeltaReclamation();
+  const auto first = CuKey(1, 0);
+  const auto reinserted = CuKey(1, 4);
+  const auto other_event = CuKey(1, 4, 2);
+  ASSERT_OK(db->Put(WriteOptions(), first, "old first"));
+  ASSERT_OK(db->Put(WriteOptions(), reinserted, "old version"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ReadOptions old;
+  old.snapshot = db->GetSnapshot();
+  ASSERT_OK(db->Delete(WriteOptions(), first));
+  ASSERT_OK(db->Delete(WriteOptions(), reinserted));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->Put(WriteOptions(), reinserted, "new version"));
+  ASSERT_OK(db->Put(WriteOptions(), other_event, "other event"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(impl->ReclaimDeltaFiles(db->DefaultColumnFamily()->GetID(), true));
+  std::string value;
+  ASSERT_OK(db->Get(old, first, &value));
+  ASSERT_EQ("old first", value);
+  ASSERT_OK(db->Get(old, reinserted, &value));
+  ASSERT_EQ("old version", value);
+  db->ReleaseSnapshot(old.snapshot);
+  ASSERT_OK(impl->ReclaimDeltaFiles(db->DefaultColumnFamily()->GetID(), true));
+  db.reset();
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  ASSERT_TRUE(db->Get(ReadOptions(), first, &value).IsNotFound());
+  ASSERT_OK(db->Get(ReadOptions(), reinserted, &value));
+  ASSERT_EQ("new version", value);
+  ASSERT_OK(db->Get(ReadOptions(), other_event, &value));
+  ASSERT_EQ("other event", value);
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+
+TEST_F(DeltaCuRepTest, GaussdbCopyGroupingUsesDefaultWriteGroupLimit) {
+  for (const unsigned rows : {1600U, 2200U}) {
+    const bool fits_one_group = rows == 1600;
+    const auto path = test::PerThreadDBPath("delta_copy_group");
+    DBOptions options;
+    options.create_if_missing = options.create_missing_column_families = true;
+    options.allow_2pc = true;
+    options.enable_sst_tiering = false;
+    options.write_wal_to_xlog = options.write_manifest_to_xlog = false;
+    ColumnFamilyOptions delta;
+    delta.enable_delta_local_lifecycle = true;
+    delta.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+    const std::vector<ColumnFamilyDescriptor> families{
+        {kDefaultColumnFamilyName, ColumnFamilyOptions()}, {"delta", delta}};
+    TransactionDBOptions txn_options;
+    txn_options.write_policy = GAUSSDB;
+    txn_options.get_oldest_xid_callback = [] { return 100; };
+    txn_options.get_dws_csn_callback = [](uint64_t) { return 0; };
+    txn_options.interrupt_callback = [] { return false; };
+    txn_options.rollback_deletion_type_callback =
+        [](TransactionDB*, ColumnFamilyHandle*, const Slice&) { return false; };
+    const Options destroy_options(options, ColumnFamilyOptions());
+    ASSERT_OK(DestroyDB(path, destroy_options, families));
+    TransactionDB* raw = nullptr;
+    std::vector<ColumnFamilyHandle*> handles;
+    ASSERT_OK(TransactionDB::Open(options, txn_options, path, families, &handles,
+                                  &raw));
+    std::unique_ptr<TransactionDB> db(raw);
+    std::unique_ptr<ColumnFamilyHandle> base_handle(handles[0]);
+    std::unique_ptr<ColumnFamilyHandle> handle(handles[1]);
+    auto* impl = static_cast<DBImpl*>(db->GetRootDB());
+    impl->StopDeltaReclamation();
+
+    WriteOptions write;
+    write.protection_bytes_per_key = 8;
+    const std::string value(256, 'v');
+    std::array<std::unique_ptr<Transaction>, 2> txns;
+    for (size_t i = 0; i < txns.size(); ++i) {
+      txns[i].reset(db->BeginTransaction(write));
+      ASSERT_OK(txns[i]->SetName(std::to_string(100 + i)));
+      txns[i]->DisableIndexing();
+      for (unsigned row = 0; row < rows; ++row) {
+        ASSERT_OK(txns[i]->Put(handle.get(), CuKey(i + 1, row), value));
+      }
+    }
+    std::mutex mu;
+    std::condition_variable ready;
+    size_t linked = 0;
+    std::atomic<size_t> largest_group{0};
+    std::atomic<size_t> decoded_copy_batches{0};
+    std::atomic<size_t> parallel_followers{0};
+    auto* sync = SyncPoint::GetInstance();
+    sync->SetCallBack("WriteBatch::InsertDeltaCopyRecords",
+                      [&](void*) { ++decoded_copy_batches; });
+    sync->SetCallBack("WriteThread::JoinBatchGroup:Wait", [&](void* arg) {
+      auto* writer = static_cast<WriteThread::Writer*>(arg);
+      if (!writer->delta_copy_records) return;
+      std::unique_lock<std::mutex> lock(mu);
+      ++linked;
+      ready.notify_all();
+      if (writer->state == WriteThread::STATE_GROUP_LEADER) {
+        EXPECT_TRUE(ready.wait_for(lock, std::chrono::seconds(10),
+                                   [&] { return linked == txns.size(); }));
+      }
+    });
+    sync->SetCallBack("WriteThread::JoinBatchGroup:DoneWaiting", [&](void* arg) {
+      auto* writer = static_cast<WriteThread::Writer*>(arg);
+      if (writer->delta_copy_records &&
+          writer->state == WriteThread::STATE_PARALLEL_MEMTABLE_WRITER) {
+        ++parallel_followers;
+      }
+    });
+    sync->SetCallBack("WriteThread::ExitAsBatchGroupLeader:Start", [&](void* arg) {
+      auto* group = static_cast<WriteThread::WriteGroup*>(arg);
+      if (group->leader->delta_copy_records) {
+        largest_group.store(std::max(largest_group.load(), group->size));
+      }
+    });
+    sync->EnableProcessing();
+    std::thread first([&] { EXPECT_OK(txns[0]->FlushWriteBufferToDB()); });
+    std::thread second([&] { EXPECT_OK(txns[1]->FlushWriteBufferToDB()); });
+    first.join();
+    second.join();
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+    ASSERT_EQ(txns.size(), linked);
+    ASSERT_EQ(txns.size(), decoded_copy_batches.load());
+    ASSERT_EQ(fits_one_group ? 2U : 1U, largest_group.load());
+    ASSERT_EQ(fits_one_group ? 1U : 0U, parallel_followers.load());
+    for (size_t i = 0; i < txns.size(); ++i) {
+      ASSERT_OK(txns[i]->Prepare());
+      ASSERT_OK(txns[i]->CommitWithCsn(500 + i));
+      txns[i].reset();
+    }
+    ASSERT_OK(db->Flush(FlushOptions(), handle.get()));
+    std::unique_ptr<Transaction> reader(db->BeginTransaction(write));
+    ReadOptions read;
+    read.xmin = 100;
+    read.snapshot_csn = 502;
+    for (unsigned i = 1; i <= txns.size(); ++i) {
+      for (unsigned row : {0U, 255U, 256U, 1023U, rows - 1}) {
+        std::string actual;
+        ASSERT_OK(reader->Get(read, handle.get(), CuKey(i, row), &actual));
+        ASSERT_EQ(value, actual);
+      }
+    }
+    reader.reset();
+    handle.reset();
+    base_handle.reset();
+    db.reset();
+    ASSERT_OK(DestroyDB(path, destroy_options, families));
+  }
 }
 
 TEST_F(DeltaCuRepTest, PartialPageRetirementInstallsVersionExtentMask) {
@@ -6513,6 +6928,24 @@ TEST_F(DeltaCuRepTest, PartialPageRetirementInstallsVersionExtentMask) {
     }
   }
   ASSERT_TRUE(saw_extent);
+  for (unsigned row = 0; row < 480; ++row) {
+    ASSERT_OK(db->Delete(WriteOptions(), CuKey(11, row)));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(impl->ReclaimDeltaFiles(cfd->GetID(), true));
+  bool saw_accumulated_extent = false;
+  for (const auto* file : cfd->current()->storage_info()->LevelFiles(0)) {
+    if (file->delta_role != DeltaFileRole::kData ||
+        !file->delta_retired_extents) {
+      continue;
+    }
+    const auto& extents = *file->delta_retired_extents;
+    ASSERT_NE(nullptr, extents.Find(CuKey(7, 0)));
+    ASSERT_NE(nullptr, extents.Find(CuKey(11, 0)));
+    ASSERT_EQ(nullptr, extents.Find(CuKey(11, 511)));
+    saw_accumulated_extent = true;
+  }
+  ASSERT_TRUE(saw_accumulated_extent);
   std::string actual;
   ASSERT_TRUE(db->Get(ReadOptions(), CuKey(7, 0), &actual).IsNotFound());
   ASSERT_OK(db->Get(ReadOptions(), CuKey(11, 511), &actual));

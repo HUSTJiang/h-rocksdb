@@ -65,7 +65,7 @@ SequenceNumber XidOldestLsnMapping::GetOldestLsn(SequenceNumber lastSeq, bool ca
     const auto frontier =
         internal_map_.FindOldestLsnAndCleanSelf(oldestxmin, lastSeq);
     last_compute_lsn.store(frontier, std::memory_order_relaxed);
-    ROCKS_LOG_INFO(info_log_, "compute latest oldestlsn: %lu\n", frontier);
+    ROCKS_LOG_DEBUG(info_log_, "compute latest oldestlsn: %lu\n", frontier);
   }
   return last_compute_lsn.load(std::memory_order_relaxed);
 }

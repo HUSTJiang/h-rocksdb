@@ -595,7 +595,7 @@ void CSNLOGCtlData::ExtendCSNLOG(uint64_t newestLsn)
         }
 
         this->lastExtendCSNLogpage = newExtendPage - 1;
-        ROCKS_LOG_INFO(log, "extend csnlog to lsn:%ld, pageno:%ld", newestLsn, this->lastExtendCSNLogpage);
+        ROCKS_LOG_DEBUG(log, "extend csnlog to lsn:%ld, pageno:%ld", newestLsn, this->lastExtendCSNLogpage);
     }
 }
 
@@ -698,7 +698,7 @@ void CSNLOGCtlData::TruncateCSNLOG(uint64_t oldestlsn)
     /* Now we can remove the old segment(s) */
     CsnlogCtl(0)->SlruScanDirectory(SlruCtlData::SlruScanDirCbDeleteCutoff, &cutoffPage);
 
-    ROCKS_LOG_INFO(log, "truncate CSN log oldestlsn %lu\n", oldestlsn);
+    ROCKS_LOG_DEBUG(log, "truncate CSN log oldestlsn %lu\n", oldestlsn);
 }
 
 void CSNLOGCtlData::TEST_Crash()

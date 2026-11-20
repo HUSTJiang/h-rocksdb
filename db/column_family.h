@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <string>
 #include <unordered_map>
@@ -272,6 +273,15 @@ class ColumnFamilyData {
  public:
   // Opportunistic Delta scheduling hints, accessed only under DB mutex.
   bool delta_file_reclaim_running = false;
+  bool delta_file_reclaim_pending = false;
+  struct DeltaScanPreview {
+    std::array<char, 16> cu;
+    uint64_t version = 0;
+    autovector<uint64_t> files;
+  };
+  // The previews contain file identities only. They own no read views.
+  std::vector<DeltaScanPreview> delta_scan_previews;
+  size_t delta_next_scan_preview = 0;
   SequenceNumber delta_oldest_cleanup_sequence = kMaxSequenceNumber;
   SequenceNumber delta_last_reclaim_snapshot = 0;
   SequenceNumber delta_last_reclaim_native_snapshot = 0;

@@ -777,10 +777,11 @@ const Status DBImpl::CreateArchivalDirectory() {
 }
 
 void DBImpl::PrintStatistics() {
-  auto dbstats = immutable_db_options_.stats;
-  if (dbstats) {
-    ROCKS_LOG_INFO(immutable_db_options_.info_log, "STATISTICS:\n %s",
-                   dbstats->ToString().c_str());
+  const auto& logger = immutable_db_options_.info_log;
+  const auto& dbstats = immutable_db_options_.stats;
+  if (dbstats && logger &&
+      logger->GetInfoLogLevel() <= InfoLogLevel::DEBUG_LEVEL) {
+    ROCKS_LOG_DEBUG(logger, "STATISTICS:\n %s", dbstats->ToString().c_str());
   }
 }
 
@@ -952,7 +953,7 @@ void DBImpl::PersistStats() {
                      "Writing to persistent stats CF failed -- %s",
                      s.ToString().c_str());
     } else {
-      ROCKS_LOG_INFO(immutable_db_options_.info_log,
+      ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                      "Writing %" ROCKSDB_PRIszt " stats with timestamp %" PRIu64
                      " to persistent stats CF succeeded",
                      stats_slice_.size(), now_seconds);
@@ -968,7 +969,7 @@ void DBImpl::PersistStats() {
           stats_delta[stat.first] = stat.second - stats_slice_[stat.first];
         }
       }
-      ROCKS_LOG_INFO(immutable_db_options_.info_log,
+      ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                      "Storing %" ROCKSDB_PRIszt " stats with timestamp %" PRIu64
                      " to in-memory stats history",
                      stats_slice_.size(), now_seconds);
@@ -981,7 +982,7 @@ void DBImpl::PersistStats() {
     // delete older stats snapshots to control memory consumption
     size_t stats_history_size = EstimateInMemoryStatsHistorySize();
     bool purge_needed = stats_history_size > stats_history_size_limit;
-    ROCKS_LOG_INFO(immutable_db_options_.info_log,
+    ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                    "[Pre-GC] In-memory stats history size: %" ROCKSDB_PRIszt
                    " bytes, slice count: %" ROCKSDB_PRIszt,
                    stats_history_size, stats_history_.size());
@@ -990,7 +991,7 @@ void DBImpl::PersistStats() {
       purge_needed =
           EstimateInMemoryStatsHistorySize() > stats_history_size_limit;
     }
-    ROCKS_LOG_INFO(immutable_db_options_.info_log,
+    ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                    "[Post-GC] In-memory stats history size: %" ROCKSDB_PRIszt
                    " bytes, slice count: %" ROCKSDB_PRIszt,
                    stats_history_size, stats_history_.size());
@@ -1042,7 +1043,10 @@ void DBImpl::DumpStats() {
     return;
   }
 
-  // Also probe block cache(s) for problems, dump to info log
+  const auto& logger = immutable_db_options_.info_log;
+  const bool dump_details =
+      logger && logger->GetInfoLogLevel() <= InfoLogLevel::DEBUG_LEVEL;
+  // Check for cache warnings independently of the debug statistics report.
   UnorderedSet<Cache*> probed_caches;
   TEST_SYNC_POINT("DBImpl::DumpStats:StartRunning");
   {
@@ -1056,7 +1060,9 @@ void DBImpl::DumpStats() {
       // column families for this first so that other stats are dumped
       // near-atomically.
       InstrumentedMutexUnlock u(&mutex_);
-      cfd->internal_stats()->CollectCacheEntryStats(/*foreground=*/false);
+      if (dump_details) {
+        cfd->internal_stats()->CollectCacheEntryStats(/*foreground=*/false);
+      }
 
       // Probe block cache for problems (if not already via another CF)
       if (immutable_db_options_.info_log) {
@@ -1070,35 +1076,38 @@ void DBImpl::DumpStats() {
       }
     }
 
-    const std::string* property = &DB::Properties::kDBStats;
-    const DBPropertyInfo* property_info = GetPropertyInfo(*property);
-    assert(property_info != nullptr);
-    assert(!property_info->need_out_of_mutex);
-    default_cf_internal_stats_->GetStringProperty(*property_info, *property,
-                                                  &stats);
+    if (dump_details) {
+      const std::string* property = &DB::Properties::kDBStats;
+      const DBPropertyInfo* property_info = GetPropertyInfo(*property);
+      assert(property_info != nullptr);
+      assert(!property_info->need_out_of_mutex);
+      default_cf_internal_stats_->GetStringProperty(*property_info, *property,
+                                                    &stats);
 
-    property = &InternalStats::kPeriodicCFStats;
-    property_info = GetPropertyInfo(*property);
-    assert(property_info != nullptr);
-    assert(!property_info->need_out_of_mutex);
-    for (auto cfd : *versions_->GetColumnFamilySet()) {
-      if (cfd->initialized()) {
-        cfd->internal_stats()->GetStringProperty(*property_info, *property,
-                                                 &stats);
+      property = &InternalStats::kPeriodicCFStats;
+      property_info = GetPropertyInfo(*property);
+      assert(property_info != nullptr);
+      assert(!property_info->need_out_of_mutex);
+      for (auto cfd : *versions_->GetColumnFamilySet()) {
+        if (cfd->initialized()) {
+          cfd->internal_stats()->GetStringProperty(*property_info, *property,
+                                                   &stats);
+        }
       }
     }
   }
   TEST_SYNC_POINT("DBImpl::DumpStats:2");
-  ROCKS_LOG_INFO(immutable_db_options_.info_log,
-                 "------- DUMPING STATS -------");
-  ROCKS_LOG_INFO(immutable_db_options_.info_log, "%s", stats.c_str());
+  if (!dump_details) {
+    return;
+  }
+  ROCKS_LOG_DEBUG(logger, "------- DUMPING STATS -------");
+  ROCKS_LOG_DEBUG(logger, "%s", stats.c_str());
   if (immutable_db_options_.dump_malloc_stats) {
     stats.clear();
     DumpMallocStats(&stats);
     if (!stats.empty()) {
-      ROCKS_LOG_INFO(immutable_db_options_.info_log,
-                     "------- Malloc STATS -------");
-      ROCKS_LOG_INFO(immutable_db_options_.info_log, "%s", stats.c_str());
+      ROCKS_LOG_DEBUG(logger, "------- Malloc STATS -------");
+      ROCKS_LOG_DEBUG(logger, "%s", stats.c_str());
     }
   }
 

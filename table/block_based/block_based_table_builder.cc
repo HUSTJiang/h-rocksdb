@@ -28,6 +28,7 @@
 #include "cache/cache_key.h"
 #include "cache/cache_reservation_manager.h"
 #include "db/dbformat.h"
+#include "db/delta_data_directory.h"
 #include "index_builder.h"
 #include "logging/logging.h"
 #include "memory/memory_allocator.h"
@@ -288,6 +289,7 @@ struct BlockBasedTableBuilder::Rep {
   WritableFileWriter* file;
   std::atomic<uint64_t> offset;
   size_t alignment;
+  const bool group_delta_data;
   BlockBuilder data_block;
   // Buffers uncompressed data blocks to replay later. Needed when
   // compression dictionary is enabled so we can finalize the dictionary before
@@ -299,6 +301,8 @@ struct BlockBasedTableBuilder::Rep {
   std::vector<DeltaCuPage> cu_data_blocks;
   uint64_t cu_consume_page_bytes = 0;
   DeltaCuDirectoryNode cu_data_directory, cu_consume_directory;
+  const bool track_delta_data_directory;
+  DeltaDataDirectory delta_data_directory;
 
   InternalKeySliceTransform internal_prefix_transform;
   std::unique_ptr<IndexBuilder> index_builder;
@@ -458,6 +462,11 @@ struct BlockBasedTableBuilder::Rep {
                       ? std::min(static_cast<size_t>(table_options.block_size),
                                  kDefaultPageSize)
                       : 0),
+        group_delta_data(
+            tbo.group_delta_data && !table_options.block_align &&
+            table_options.block_size == 4096 &&
+            table_options.flush_block_policy_factory->IsInstanceOf(
+                FlushBlockBySizePolicyFactory::kClassName())),
         data_block(table_options.block_restart_interval,
                    table_options.use_delta_encoding,
                    false /* use_value_delta_encoding */,
@@ -465,6 +474,10 @@ struct BlockBasedTableBuilder::Rep {
                        table_options, internal_comparator.user_comparator()),
                    table_options.data_block_hash_table_util_ratio),
         range_del_block(1 /* block_restart_interval */),
+        track_delta_data_directory(
+            tbo.ioptions.enable_delta_local_lifecycle &&
+            tbo.reason != TableFileCreationReason::kMisc &&
+            tbo.internal_comparator.user_comparator() == BytewiseComparator()),
         internal_prefix_transform(tbo.moptions.prefix_extractor.get()),
         compression_type(tbo.compression_type),
         accelerated_ingest_cf(
@@ -491,8 +504,11 @@ struct BlockBasedTableBuilder::Rep {
                                             !table_opt.block_align),
         reason(tbo.reason),
         flush_block_policy(
-            table_options.flush_block_policy_factory->NewFlushBlockPolicy(
-                table_options, data_block)),
+            group_delta_data
+                ? FlushBlockBySizePolicyFactory::NewFlushBlockPolicy(
+                      16U << 10, table_options.block_size_deviation, data_block)
+                : table_options.flush_block_policy_factory->NewFlushBlockPolicy(
+                      table_options, data_block)),
         create_context(&table_options, ioptions.stats,
                        compression_type == kZSTD ||
                            compression_type == kZSTDNotFinalCompression),
@@ -1095,6 +1111,9 @@ void BlockBasedTableBuilder::Add(const Slice& key, const Slice& value) {
   assert(rep_->state != Rep::State::kClosed);
   if (!ok()) return;
   ValueType value_type = ExtractValueType(key);
+  if (r->track_delta_data_directory && r->cu_consume) {
+    r->delta_data_directory.Add(key, value_type);
+  }
   if (IsValueType(value_type)) {
 #ifndef NDEBUG
     if (!r->last_key.empty()) {
@@ -1108,7 +1127,12 @@ void BlockBasedTableBuilder::Add(const Slice& key, const Slice& value) {
     }
 #endif  // !NDEBUG
 
-    auto should_flush = r->flush_block_policy->Update(key, value);
+    const bool next_cu_group =
+        r->group_delta_data && key.size() == 36 && r->last_key.size() == 36 &&
+        r->data_block.CurrentSizeEstimate() >= r->table_options.block_size &&
+        memcmp(r->last_key.data(), key.data(), 16) != 0;
+    const bool should_flush =
+        r->flush_block_policy->Update(key, value) || next_cu_group;
     if (should_flush) {
       assert(!r->data_block.empty());
       r->first_key_in_next_block = &key;
@@ -1858,6 +1882,13 @@ void BlockBasedTableBuilder::WritePropertiesBlock(
 
     // Add basic properties
     property_block_builder.AddTableProperty(rep_->props);
+    std::string data_directory;
+    if (rep_->delta_data_directory.Encode(rep_->props.num_entries,
+                                          &data_directory)) {
+      property_block_builder.Add(DeltaDataDirectory::kProperty, data_directory);
+      rep_->props.user_collected_properties[DeltaDataDirectory::kProperty] =
+          std::move(data_directory);
+    }
     const bool has_data_directory = rep_->cu_data_directory.NumPages() != 0;
     const bool has_consume_directory =
         rep_->cu_consume && rep_->cu_consume->NumEntries() != 0;

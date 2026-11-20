@@ -226,9 +226,13 @@ class Compaction {
   bool delta_consume_compaction() const {
     // Roles are persistent semantics, including after reopening with lifecycle
     // maintenance disabled or explicitly compacting to another level.
+    return HasOnlyDeltaFileRole(DeltaFileRole::kConsume);
+  }
+
+  bool HasOnlyDeltaFileRole(DeltaFileRole role) const {
     for (const auto& input : inputs_)
       for (const auto* file : input.files)
-        if (file->delta_role != DeltaFileRole::kConsume) return false;
+        if (file->delta_role != role) return false;
     return !inputs_.empty();
   }
 

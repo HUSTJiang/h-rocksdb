@@ -422,6 +422,7 @@ class DBImpl : public DB {
         static_cast_with_check<ColumnFamilyHandleImpl>(handle)->cfd()) : nullptr;
   }
   void ReclaimDeltaPayload(uint32_t column_family_id);
+  void PreviewDeltaRetirement(uint32_t column_family_id, const Slice& cu);
   Status ReclaimDeltaFiles(uint32_t column_family_id, bool drain = false);
   virtual Status ContinueBackgroundWork() override;
 
@@ -1704,7 +1705,8 @@ class DBImpl : public DB {
                    bool disable_memtable = false, uint64_t* seq_used = nullptr,
                    size_t batch_cnt = 0,
                    PreReleaseCallback* pre_release_callback = nullptr,
-                   PostMemTableCallback* post_memtable_callback = nullptr);
+                   PostMemTableCallback* post_memtable_callback = nullptr,
+                   const DeltaCopyBatch* delta_copy_records = nullptr);
 
   Status PipelinedWriteImpl(const WriteOptions& options, WriteBatch* updates,
                             WriteCallback* callback = nullptr,

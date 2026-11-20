@@ -27,6 +27,19 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+// Offsets survive MarkEndPrepare growing the serialized batch. The descriptor
+// belongs to the synchronous caller and is never stored in WAL/XLOG.
+struct DeltaCopyBatch {
+  struct Record {
+    uint32_t key_offset;
+    uint32_t value_offset;
+    uint32_t value_size;
+  };
+  std::vector<Record> records;
+  uint32_t column_family = 0;
+  size_t end_offset = 0;
+};
+
 class WriteThread {
  public:
   enum State : uint8_t {
@@ -120,6 +133,7 @@ class WriteThread {
     bool disable_wal;
     Env::IOPriority rate_limiter_priority;
     bool disable_memtable;
+    const DeltaCopyBatch* delta_copy_records = nullptr;
     size_t batch_cnt;  // if non-zero, number of sub-batches in the write batch
     size_t protection_bytes_per_key;
     PreReleaseCallback* pre_release_callback;

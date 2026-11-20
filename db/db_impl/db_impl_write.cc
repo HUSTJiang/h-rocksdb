@@ -172,7 +172,8 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
                          bool disable_memtable, uint64_t* seq_used,
                          size_t batch_cnt,
                          PreReleaseCallback* pre_release_callback,
-                         PostMemTableCallback* post_memtable_callback) {
+                         PostMemTableCallback* post_memtable_callback,
+                         const DeltaCopyBatch* delta_copy_records) {
   assert(!seq_per_batch_ || batch_cnt != 0);
   assert(my_batch == nullptr || my_batch->Count() == 0 ||
          write_options.protection_bytes_per_key == 0 ||
@@ -306,6 +307,7 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
   WriteThread::Writer w(write_options, my_batch, callback, log_ref,
                         disable_memtable, batch_cnt, pre_release_callback,
                         post_memtable_callback);
+  w.delta_copy_records = disable_memtable ? nullptr : delta_copy_records;
   StopWatch write_sw(immutable_db_options_.clock, stats_, DB_WRITE);
 
   write_thread_.JoinBatchGroup(&w);
@@ -2041,7 +2043,7 @@ void DBImpl::MaybeFlushStatsCF(autovector<ColumnFamilyData*>* cfds) {
       }
       if (force_flush_stats_cf) {
         cfds->push_back(cfd_stats);
-        ROCKS_LOG_INFO(immutable_db_options_.info_log,
+        ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                        "Force flushing stats CF with automated flush "
                        "to avoid holding old logs");
       }
@@ -2211,7 +2213,7 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context) {
     new_mem = cfd->ConstructNewMemtable(mutable_cf_options, seq);
     context->superversion_context.NewSuperVersion();
   }
-  ROCKS_LOG_INFO(immutable_db_options_.info_log,
+  ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                  "[%s] New memtable created with log file: #%" PRIu64
                  ". Immutable memtables: %d.\n",
                  cfd->GetName().c_str(), new_log_number, num_imm_unflushed);

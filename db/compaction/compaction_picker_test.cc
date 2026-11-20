@@ -263,6 +263,7 @@ TEST_F(CompactionPickerTest, DeltaPromotesCleanRangePastBlockedFiles) {
   Add(0, 2, "m", "z", 1000, 0, 300, 300);
   Add(0, 3, "a", "e", 1000, 0, 200, 200);
   Add(0, 4, "m", "z", 1000, 0, 100, 100);
+  Add(0, 6, "za", "zz", 1000, 0, 90, 90);
   Add(1, 5, "m", "z", 1000, 0, 50, 50);
   file_map_.at(1).first->delta_role = DeltaFileRole::kConsume;
   for (uint32_t n : {2, 3, 4}) {
@@ -270,6 +271,8 @@ TEST_F(CompactionPickerTest, DeltaPromotesCleanRangePastBlockedFiles) {
     file->delta_role = DeltaFileRole::kData;
     file->epoch_number = 5 - n;
   }
+  file_map_.at(6).first->delta_role = DeltaFileRole::kData;
+  file_map_.at(6).first->epoch_number = 1;
   file_map_.at(1).first->epoch_number = 4;
   UpdateVersionStorageInfo();
 
@@ -280,8 +283,40 @@ TEST_F(CompactionPickerTest, DeltaPromotesCleanRangePastBlockedFiles) {
   ASSERT_EQ(1, compaction->output_level());
   ASSERT_TRUE(compaction->IsTrivialMove());
   ASSERT_EQ(1U, compaction->num_input_levels());
-  ASSERT_EQ(1U, compaction->num_input_files(0));
-  ASSERT_EQ(3U, compaction->input(0, 0)->fd.GetNumber());
+  ASSERT_EQ(2U, compaction->num_input_files(0));
+  ASSERT_EQ(6U, compaction->input(0, 0)->fd.GetNumber());
+  ASSERT_EQ(3U, compaction->input(0, 1)->fd.GetNumber());
+}
+
+TEST_F(CompactionPickerTest, DeltaDataPreparesBaseBeforeBottomOverflows) {
+  ioptions_.enable_delta_local_lifecycle = true;
+  ioptions_.level_compaction_dynamic_level_bytes = true;
+  mutable_cf_options_.max_bytes_for_level_base = 1000;
+  mutable_cf_options_.max_bytes_for_level_multiplier = 2;
+  mutable_cf_options_.max_compaction_bytes = 10000;
+  mutable_cf_options_.level0_file_num_compaction_trigger = 1;
+  mutable_cf_options_.compression_per_level.assign(6, kNoCompression);
+  for (auto role : {DeltaFileRole::kMixed, DeltaFileRole::kData}) {
+    NewVersionStorage(6, kCompactionStyleLevel);
+    Add(0, 1, "a", "z", 300, 0, 300, 300);
+    Add(5, 2, "a", "z", 800, 0, 200, 200);
+    file_map_.at(1).first->delta_role = role;
+    file_map_.at(2).first->delta_role = DeltaFileRole::kData;
+    UpdateVersionStorageInfo();
+    if (role != DeltaFileRole::kData) {
+      ASSERT_EQ(5, vstorage_->base_level());
+      continue;
+    }
+    ASSERT_EQ(4, vstorage_->base_level());
+    std::unique_ptr<Compaction> compaction(level_compaction_picker.PickCompaction(
+        cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+        &log_buffer_));
+    ASSERT_TRUE(compaction);
+    ASSERT_TRUE(compaction->IsTrivialMove());
+    ASSERT_EQ(4, compaction->output_level());
+    ASSERT_EQ(1U, compaction->num_input_levels());
+    ASSERT_EQ(1U, compaction->num_input_files(0));
+  }
 }
 
 TEST_F(CompactionPickerTest,

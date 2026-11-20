@@ -9,6 +9,7 @@
 #include <cinttypes>
 #include <array>
 #include <deque>
+#include <unordered_set>
 
 #include "db/builder.h"
 #include "db/db_impl/db_impl.h"
@@ -23,6 +24,7 @@
 #include "monitoring/perf_context_imp.h"
 #include "monitoring/thread_status_updater.h"
 #include "monitoring/thread_status_util.h"
+#include "table/sst_file_writer_collectors.h"
 #include "test_util/sync_point.h"
 #include "util/cast_util.h"
 #include "util/concurrent_task_limiter_impl.h"
@@ -107,7 +109,7 @@ IOStatus DBImpl::SyncClosedLogs(JobContext* job_context,
     assert(job_context);
 
     for (log::Writer* log : logs_to_sync) {
-      ROCKS_LOG_INFO(immutable_db_options_.info_log,
+      ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                      "[JOB %d] Syncing log #%" PRIu64, job_context->job_id,
                      log->get_log_number());
       if (error_handler_.IsRecoveryInProgress()) {
@@ -1806,7 +1808,7 @@ int DBImpl::Level0StopWriteTrigger(ColumnFamilyHandle* column_family) {
 Status DBImpl::Flush(const FlushOptions& flush_options,
                      ColumnFamilyHandle* column_family) {
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
-  ROCKS_LOG_INFO(immutable_db_options_.info_log, "[%s] Manual flush start.",
+  ROCKS_LOG_DEBUG(immutable_db_options_.info_log, "[%s] Manual flush start.",
                  cfh->GetName().c_str());
   Status s;
   if (immutable_db_options_.atomic_flush) {
@@ -2183,7 +2185,7 @@ void DBImpl::ReclaimDeltaPayload(uint32_t column_family_id) {
                                                   std::memory_order_seq_cst);
       });
   if (result.entries) {
-    ROCKS_LOG_INFO(immutable_db_options_.info_log,
+    ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
         "Delta payload retired entries=%" PRIu64 " bytes=%" PRIu64
         " reusable=%" PRIu64, result.entries, result.bytes,
         result.reusable_bytes);
@@ -2195,9 +2197,87 @@ void DBImpl::ReclaimDeltaPayload(uint32_t column_family_id) {
 // Whole-file retirement changes only the Version. Old readers continue to
 // own their old Version/files; physical unlink uses the ordinary obsolete-file
 // path after the last reference exits. The scan never holds the DB mutex.
+void DBImpl::PreviewDeltaRetirement(uint32_t column_family_id, const Slice& cu) {
+  assert(cu.size() == 16);
+  constexpr size_t kMaxPreviews = 64;
+  constexpr size_t kMaxFilesPerPreview = 16;
+  constexpr size_t kMaxL0FilesToInspect = 64;
+  InstrumentedMutexLock lock(&mutex_);
+  auto* cfd = versions_->GetColumnFamilySet()->GetColumnFamily(column_family_id);
+  if (!cfd || cfd->IsDropped() || shutting_down_.load() ||
+      !cfd->ioptions()->enable_delta_local_lifecycle ||
+      cfd->ioptions()->allow_ingest_behind ||
+      cfd->ioptions()->compaction_style != kCompactionStyleLevel ||
+      cfd->user_comparator() != BytewiseComparator()) {
+    return;
+  }
+
+  auto& previews = cfd->delta_scan_previews;
+  const auto* version = cfd->current();
+  auto prev = std::find_if(previews.begin(), previews.end(), [&](const auto& p) {
+    return cu == Slice(p.cu.data(), p.cu.size());
+  });
+  if (prev != previews.end() && prev->version == version->GetVersionNumber()) {
+    return;
+  }
+  ColumnFamilyData::DeltaScanPreview preview;
+  memcpy(preview.cu.data(), cu.data(), cu.size());
+  preview.version = version->GetVersionNumber();
+  std::array<char, 28> last;
+  memcpy(last.data(), cu.data(), cu.size());
+  memset(last.data() + cu.size(), 0xff, last.size() - cu.size());
+  const Slice end(last.data(), last.size());
+  const auto* storage = version->storage_info();
+  for (int level = 0; level < storage->num_non_empty_levels() &&
+                      preview.files.size() < kMaxFilesPerPreview; ++level) {
+    const auto& files = storage->LevelFiles(level);
+    auto first = files.begin();
+    auto limit = files.end();
+    if (level == 0) {
+      limit = first + std::min(files.size(), kMaxL0FilesToInspect);
+    } else {
+      first = std::lower_bound(first, limit, cu,
+                              [](const FileMetaData* file, const Slice& key) {
+                                return file->largest.user_key().compare(key) < 0;
+                              });
+      limit = first + std::min(static_cast<size_t>(limit - first),
+                              kMaxFilesPerPreview);
+    }
+    for (; first != limit && preview.files.size() < kMaxFilesPerPreview; ++first) {
+      const auto* file = *first;
+      if (file->smallest.user_key().compare(end) > 0) {
+        if (level > 0) break;
+        continue;
+      }
+      if (file->delta_role == DeltaFileRole::kData &&
+          file->largest.user_key().compare(cu) >= 0) {
+        preview.files.push_back(file->fd.GetNumber());
+      }
+    }
+  }
+  if (prev != previews.end()) {
+    *prev = std::move(preview);
+  } else if (previews.size() < kMaxPreviews) {
+    previews.push_back(std::move(preview));
+  } else {
+    previews[cfd->delta_next_scan_preview] = std::move(preview);
+    cfd->delta_next_scan_preview = (cfd->delta_next_scan_preview + 1) % kMaxPreviews;
+  }
+}
+
 Status DBImpl::ReclaimDeltaFiles(uint32_t column_family_id, bool drain) {
   using File = DeltaPersistentReclaim::SourceFile;
-  std::vector<File> data, consumes, examined, retired, empty_consumes;
+  struct Candidate {
+    File file;
+    bool previewed;
+  };
+  std::vector<Candidate> data;
+  std::vector<File> consumes, retired, empty_consumes;
+  struct Probe {
+    File file;
+    std::vector<uint64_t> sources;
+  };
+  std::vector<Probe> examined;
   struct PartialExtentPlan {
     File file;
     uint64_t reclaimable_bytes;
@@ -2210,15 +2290,19 @@ Status DBImpl::ReclaimDeltaFiles(uint32_t column_family_id, bool drain) {
   SuperVersion* view;
   ColumnFamilyData* cfd;
   JobContext job(next_job_id_.fetch_add(1), true);
-  uint64_t watermark = 0;
   SequenceNumber native_boundary = kMaxSequenceNumber;
   SequenceNumber first_mem_sequence = kMaxSequenceNumber;
   {
     InstrumentedMutexLock lock(&mutex_);
     cfd = versions_->GetColumnFamilySet()->GetColumnFamily(column_family_id);
     if (!cfd || cfd->IsDropped() || shutting_down_.load() ||
-        cfd->delta_file_reclaim_running ||
-        !cfd->ioptions()->enable_delta_local_lifecycle ||
+        cfd->delta_file_reclaim_running) {
+      return Status::OK();
+    }
+    // Consume every notification already represented by this Version. A
+    // consume installed during the job must still reach the next job.
+    cfd->delta_file_reclaim_pending = false;
+    if (!cfd->ioptions()->enable_delta_local_lifecycle ||
         cfd->ioptions()->allow_ingest_behind ||
         cfd->ioptions()->compaction_style != kCompactionStyleLevel ||
         cfd->user_comparator() != BytewiseComparator() ||
@@ -2229,6 +2313,10 @@ Status DBImpl::ReclaimDeltaFiles(uint32_t column_family_id, bool drain) {
     const auto first = view->mem->GetFirstSequenceNumber();
     first_mem_sequence = std::min(first == 0 ? kMaxSequenceNumber : first,
                                   view->imm->GetFirstSequenceNumber());
+    std::unordered_set<uint64_t> previewed_files;
+    for (const auto& preview : cfd->delta_scan_previews) {
+      previewed_files.insert(preview.files.begin(), preview.files.end());
+    }
     auto* storage = view->current->storage_info();
     for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
       for (auto* file : storage->LevelFiles(level)) {
@@ -2239,11 +2327,26 @@ Status DBImpl::ReclaimDeltaFiles(uint32_t column_family_id, bool drain) {
           // concurrent consumption GC from invalidating this proof.
           file->being_compacted = true;
           consumes.push_back({level, file});
-          watermark = std::max(watermark, file->fd.GetNumber());
         } else if (!file->being_compacted &&
                    file->delta_role == DeltaFileRole::kData &&
                    file->oldest_blob_file_number == kInvalidBlobFileNumber) {
-          data.push_back({level, file});
+          bool previewed = previewed_files.count(file->fd.GetNumber()) != 0;
+          // A scan can run before DATA flush, or the SST can be rewritten
+          // before its consume installs. Recover single-CU candidates from
+          // their key envelope in the current Version.
+          const Slice first_key = file->smallest.user_key();
+          const Slice last_key = file->largest.user_key();
+          if (!previewed && !cfd->delta_scan_previews.empty() &&
+              first_key.size() == 28 && last_key.size() == 28 &&
+              memcmp(first_key.data(), last_key.data(), 16) == 0) {
+            previewed = std::any_of(cfd->delta_scan_previews.begin(),
+                                    cfd->delta_scan_previews.end(),
+                                    [&](const auto& preview) {
+                                      return first_key.starts_with(
+                                          Slice(preview.cu.data(), preview.cu.size()));
+                                    });
+          }
+          data.push_back({{level, file}, previewed});
         }
       }
     }
@@ -2261,25 +2364,68 @@ Status DBImpl::ReclaimDeltaFiles(uint32_t column_family_id, bool drain) {
   read.rate_limiter_priority = Env::IO_LOW;
   std::vector<std::unique_ptr<InternalIterator>> overlays;
   overlays.resize(consumes.size());
-  std::sort(data.begin(), data.end(), [](const File& a, const File& b) {
-    return a.meta->fd.GetFileSize() < b.meta->fd.GetFileSize();
+  std::sort(data.begin(), data.end(), [](const Candidate& a, const Candidate& b) {
+    if (a.previewed != b.previewed) return a.previewed;
+    return a.file.meta->fd.GetFileSize() < b.file.meta->fd.GetFileSize();
   });
   uint64_t scanned = 0;
+  uint64_t directory_retired_bytes = 0;
+  const uint64_t read_bytes_before = get_perf_context()->block_read_byte;
+  const uint64_t cpu_before = immutable_db_options_.clock->CPUMicros();
+  size_t previewed_checks = 0;
+  size_t previewed_retirements = 0;
   const uint64_t budget = drain ? UINT64_MAX : view->mutable_cf_options.max_compaction_bytes;
   Status status;
-  for (const auto& target : data) {
+  for (const auto& candidate : data) {
+    const auto& target = candidate.file;
     const auto* file = target.meta;
-    if (file->delta_reclaim_probe_number == watermark &&
+    std::vector<uint64_t> sources;
+    if (!projection->FindFileSources(*file, &sources)) continue;
+    if (!sources.empty() && file->delta_reclaim_probe_sources &&
+        *file->delta_reclaim_probe_sources == sources &&
         file->delta_reclaim_probe_frontier >= frontier &&
         file->delta_reclaim_probe_snapshot >= native_boundary) continue;
-    bool overlaps = false;
-    for (const auto& source : consumes)
-      overlaps |= file->smallest.user_key().compare(source.meta->largest.user_key()) <= 0 &&
-                  file->largest.user_key().compare(source.meta->smallest.user_key()) >= 0;
-    if (!overlaps) continue;
-    if (scanned != 0 && scanned + file->fd.GetFileSize() > budget) break;
+    if (scanned != 0 &&
+        (scanned >= budget || file->fd.GetFileSize() > budget - scanned)) {
+      // Preview priority can put a larger file ahead of other files that
+      // still fit the remaining budget.
+      if (!candidate.previewed) break;
+      continue;
+    }
     scanned += file->fd.GetFileSize();
-    examined.push_back(target);
+    if (candidate.previewed) {
+      ++previewed_checks;
+      TEST_SYNC_POINT("DBImpl::ReclaimDeltaFiles:PreviewedCandidate");
+    }
+    examined.push_back({target, std::move(sources)});
+    std::shared_ptr<const TableProperties> properties;
+    status = cfd->table_cache()->GetTableProperties(
+        file_options_, cfd->internal_comparator(), *file, &properties,
+        view->mutable_cf_options.prefix_extractor);
+    if (!status.ok()) break;
+    if (properties && properties->num_deletions == 0 &&
+        properties->user_collected_properties.count(
+            ExternalSstFilePropertyNames::kVersion) == 0) {
+      const auto& user_properties = properties->user_collected_properties;
+      const auto entry = user_properties.find(DeltaDataDirectory::kProperty);
+      std::vector<DeltaDataDirectory::Run> runs;
+      if (entry != user_properties.end() &&
+          DeltaDataDirectory::Decode(
+              entry->second, properties->num_entries, file->fd.smallest_seqno,
+              file->fd.largest_seqno, file->smallest.user_key(),
+              file->largest.user_key(), &runs) &&
+          std::all_of(runs.begin(), runs.end(), [&](const auto& run) {
+            return projection->DropRun(run);
+          })) {
+        TEST_SYNC_POINT("DBImpl::ReclaimDeltaFiles:DirectoryProof");
+        retired.push_back(target);
+        directory_retired_bytes += file->fd.GetFileSize();
+        if (candidate.previewed) ++previewed_retirements;
+        continue;
+      }
+      status = projection->status();
+      if (!status.ok()) break;
+    }
     std::unique_ptr<InternalIterator> rows(cfd->table_cache()->NewIterator(
         read, file_options_, cfd->internal_comparator(), *file, nullptr,
         view->mutable_cf_options.prefix_extractor, nullptr, nullptr,
@@ -2333,8 +2479,10 @@ Status DBImpl::ReclaimDeltaFiles(uint32_t column_family_id, bool drain) {
     finish_page();
     if (status.ok()) status = rows->status();
     if (!status.ok()) break;
-    if (all_dead) retired.push_back(target);
-    else if (total_bytes && dead_bytes > total_bytes - total_bytes / 4) {
+    if (all_dead) {
+      retired.push_back(target);
+      if (candidate.previewed) ++previewed_retirements;
+    } else if (total_bytes && dead_bytes > total_bytes - total_bytes / 4) {
       // This is only a scheduling estimate. The compaction performs the same
       // exact coverage checks again under its own pinned retention context.
       const uint64_t estimate = std::min<uint64_t>(
@@ -2346,10 +2494,28 @@ Status DBImpl::ReclaimDeltaFiles(uint32_t column_family_id, bool drain) {
       // Raw row bytes can exceed compressed SST bytes. Persist a bounded
       // physical debt estimate, never a logical byte count that would make a
       // recovered VersionEdit invalid.
-      extents->retired_bytes = estimate;
-      if (!extents->empty()) partial.push_back({target, estimate, std::move(extents)});
-      else partial.push_back({target, estimate, nullptr});
+      if (extents->empty() ||
+          (file->delta_retired_extents &&
+           !extents->UnionWith(*file->delta_retired_extents))) {
+        extents.reset();
+      } else {
+        extents->retired_bytes = std::max(
+            estimate, file->delta_retired_extents
+                          ? file->delta_retired_extents->retired_bytes
+                          : uint64_t{0});
+      }
+      partial.push_back({target, estimate, std::move(extents)});
     }
+  }
+  if (!examined.empty()) {
+    ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                   "Delta retirement proof cf=%" PRIu32
+                   " block_read_bytes=%" PRIu64 " cpu_us=%" PRIu64
+                   " directory_retired_file_bytes=%" PRIu64 " files=%zu",
+                   column_family_id,
+                   get_perf_context()->block_read_byte - read_bytes_before,
+                   immutable_db_options_.clock->CPUMicros() - cpu_before,
+                   directory_retired_bytes, examined.size());
   }
   if (status.ok()) {
     for (size_t n = 0; n < consumes.size(); ++n) {
@@ -2405,9 +2571,16 @@ Status DBImpl::ReclaimDeltaFiles(uint32_t column_family_id, bool drain) {
     if (status.ok() && sources_current) {
       VersionEdit edit;
       edit.SetColumnFamily(cfd->GetID());
-      for (const auto& file : examined) {
+      for (auto& probe : examined) {
+        const auto& file = probe.file;
         if (!present(file)) continue;
-        file.meta->delta_reclaim_probe_number = watermark;
+        if (!probe.sources.empty()) {
+          file.meta->delta_reclaim_probe_sources =
+              std::make_shared<const std::vector<uint64_t>>(
+                  std::move(probe.sources));
+        } else {
+          file.meta->delta_reclaim_probe_sources.reset();
+        }
         file.meta->delta_reclaim_probe_frontier = frontier;
         file.meta->delta_reclaim_probe_snapshot = native_boundary;
       }
@@ -2438,7 +2611,9 @@ Status DBImpl::ReclaimDeltaFiles(uint32_t column_family_id, bool drain) {
       }
       for (const auto& candidate : partial) {
         if (!present(candidate.file) || candidate.file.meta->being_compacted) continue;
-        candidate.file.meta->delta_reclaimable_bytes = candidate.reclaimable_bytes;
+        candidate.file.meta->delta_reclaimable_bytes = std::max(
+            candidate.file.meta->delta_reclaimable_bytes,
+            candidate.reclaimable_bytes);
         if (candidate.extents == nullptr) continue;
         // Install a new logical view for the same immutable pack. Older
         // Versions retain the old metadata, while the normal obsolete-file
@@ -2453,6 +2628,8 @@ Status DBImpl::ReclaimDeltaFiles(uint32_t column_family_id, bool drain) {
         updated.fd.table_reader = nullptr;
         updated.lazy_reader_pin = true;
         updated.release_reader_on_obsolete = false;
+        candidate.file.meta->being_compacted = true;
+        marked.push_back(candidate.file.meta);
         edit.DeleteFile(candidate.file.level, candidate.file.meta->fd.GetNumber());
         edit.AddFile(candidate.file.level, updated);
       }
@@ -2483,6 +2660,13 @@ Status DBImpl::ReclaimDeltaFiles(uint32_t column_family_id, bool drain) {
   }
   if (job.HaveSomethingToDelete()) PurgeObsoleteFiles(job);
   job.Clean();
+  if (previewed_checks != 0) {
+    ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                   "Delta scan preview cf=%" PRIu32
+                   " checked=%zu proof_complete=%zu total_checked=%zu",
+                   column_family_id, previewed_checks, previewed_retirements,
+                   examined.size());
+  }
   if (!status.ok()) ROCKS_LOG_WARN(immutable_db_options_.info_log,
       "Delta file retirement: %s", status.ToString().c_str());
   return status;
@@ -2697,7 +2881,7 @@ Status DBImpl::FlushMemTable(ColumnFamilyData* cfd,
             }
           }
           if (stats_cf_flush_needed) {
-            ROCKS_LOG_INFO(immutable_db_options_.info_log,
+            ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                            "Force flushing stats CF with manual flush of %s "
                            "to avoid holding old logs",
                            cfd->GetName().c_str());
@@ -3861,6 +4045,22 @@ Status DBImpl::BackgroundCompaction(bool* made_progress,
       return Status::Busy();
     }
 
+    if (cfd->delta_file_reclaim_pending && !cfd->delta_file_reclaim_running) {
+      if (!cfd->IsDropped() &&
+          !cfd->GetLatestMutableCFOptions()->disable_auto_compactions) {
+        const uint32_t id = cfd->GetID();
+        mutex_.Unlock();
+        status = ReclaimDeltaFiles(id);
+        mutex_.Lock();
+        if (!cfd->IsDropped()) {
+          SchedulePendingCompaction(cfd);
+        }
+        cfd->UnrefAndTryDelete();
+        return status;
+      }
+      cfd->delta_file_reclaim_pending = false;
+    }
+
     // We unreference here because the following code will take a Ref() on
     // this cfd if it is going to use it (Compaction class holds a
     // reference).
@@ -4410,6 +4610,22 @@ void DBImpl::InstallSuperVersionAndScheduleWork(
   if (old_sv) {
     old_memtable_size = old_sv->mutable_cf_options.write_buffer_size *
                         old_sv->mutable_cf_options.max_write_buffer_number;
+    const auto* latest = cfd->current()->storage_info();
+    if (old_sv->current != cfd->current() && cfd->GetName() == "delta" &&
+        cfd->ioptions()->enable_delta_local_lifecycle &&
+        latest->HasDeltaConsumeFiles()) {
+      const auto* previous = old_sv->current->storage_info();
+      for (auto* file : latest->LevelFiles(0)) {
+        if (file->delta_role == DeltaFileRole::kConsume &&
+            !previous->GetFileLocation(file->fd.GetNumber()).IsValid()) {
+          // A completed consume flush may make a file reclaimable before
+          // its normal compaction. Coalesce notifications on the existing
+          // background queue. Snapshot advancement and retry use the sweep.
+          cfd->delta_file_reclaim_pending = true;
+          break;
+        }
+      }
+    }
   }
 
   // this branch is unlikely to step in

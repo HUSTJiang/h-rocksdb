@@ -162,12 +162,13 @@ class EventLoggerStream {
     }
   }
   friend class EventLogger;
-  explicit EventLoggerStream(Logger* logger);
+  explicit EventLoggerStream(Logger* logger, InfoLogLevel level);
   explicit EventLoggerStream(LogBuffer* log_buffer, const size_t max_log_size);
   // exactly one is non-nullptr
   Logger* const logger_;
   LogBuffer* const log_buffer_;
   const size_t max_log_size_;  // used only for log_buffer_
+  const InfoLogLevel level_;
   // ownership
   JSONWriter* json_writer_;
 };
@@ -181,7 +182,9 @@ class EventLogger {
   static const char* Prefix() { return "EVENT_LOG_v1"; }
 
   explicit EventLogger(Logger* logger) : logger_(logger) {}
-  EventLoggerStream Log() { return EventLoggerStream(logger_); }
+  EventLoggerStream Log(InfoLogLevel level = InfoLogLevel::INFO_LEVEL) {
+    return EventLoggerStream(logger_, level);
+  }
   EventLoggerStream LogToBuffer(LogBuffer* log_buffer) {
     return EventLoggerStream(log_buffer, LogBuffer::kDefaultMaxLogSize);
   }
@@ -190,6 +193,8 @@ class EventLogger {
     return EventLoggerStream(log_buffer, max_log_size);
   }
   void Log(const JSONWriter& jwriter);
+  bool IsEnabled(InfoLogLevel level) const;
+  void Log(const JSONWriter& jwriter, InfoLogLevel level);
   static void Log(Logger* logger, const JSONWriter& jwriter);
   static void LogToBuffer(
       LogBuffer* log_buffer, const JSONWriter& jwriter,

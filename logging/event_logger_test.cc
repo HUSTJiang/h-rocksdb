@@ -36,6 +36,25 @@ TEST_F(EventLoggerTest, SimpleTest) {
   ASSERT_TRUE(output.find("\"time_micros\"") != std::string::npos);
 }
 
+TEST_F(EventLoggerTest, DebugEventRespectsLoggerLevel) {
+  StringLogger logger;
+  logger.SetInfoLogLevel(InfoLogLevel::INFO_LEVEL);
+  EventLogger event_logger(&logger);
+  event_logger.Log() << "event" << "visible";
+  ASSERT_FALSE(event_logger.IsEnabled(InfoLogLevel::DEBUG_LEVEL));
+  event_logger.Log(InfoLogLevel::DEBUG_LEVEL) << "event" << "debug_only";
+  const std::string info_output(logger.buffer());
+  ASSERT_NE(std::string::npos, info_output.find("visible"));
+  ASSERT_EQ(std::string::npos, info_output.find("debug_only"));
+
+  logger.SetInfoLogLevel(InfoLogLevel::DEBUG_LEVEL);
+  ASSERT_TRUE(event_logger.IsEnabled(InfoLogLevel::DEBUG_LEVEL));
+  event_logger.Log(InfoLogLevel::DEBUG_LEVEL) << "event" << "debug_only";
+  const std::string output(logger.buffer());
+  ASSERT_NE(std::string::npos, output.find("[DEBUG]"));
+  ASSERT_NE(std::string::npos, output.find("debug_only"));
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

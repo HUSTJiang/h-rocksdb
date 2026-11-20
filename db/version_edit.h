@@ -260,7 +260,7 @@ struct FileMetaData {
   // A Version-wide marker can miss files pending in concurrent jobs.
   SequenceNumber bottommost_reclaim_snapshot = 0;
   uint64_t delta_reclaimable_bytes = 0;
-  uint64_t delta_reclaim_probe_number = 0;
+  std::shared_ptr<const std::vector<uint64_t>> delta_reclaim_probe_sources;
   SequenceNumber delta_reclaim_probe_frontier = 0;
   SequenceNumber delta_reclaim_probe_snapshot = 0;
 

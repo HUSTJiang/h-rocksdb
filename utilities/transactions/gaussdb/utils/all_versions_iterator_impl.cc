@@ -29,6 +29,9 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
     oldest_lsn_ = gaussdb->GetOldestSequenceNumber();
     assert(oldest_lsn_ != kMaxSequenceNumber);
     ucmp_ = cfh->GetComparator();
+    if (cfh->GetName() == "delta" && db_impl_->DeltaPayloadReadGate(cfh)) {
+      delta_scan_cf_ = cfh->GetID();
+    }
   }
   ts_size_ = ucmp_->timestamp_size();
 
@@ -98,6 +101,12 @@ void AllVersionsIteratorImplBase::SeekToFirst() {
   }
 
   FindValid();
+  if (delta_scan_cf_ != 0 && iterate_lower_bound_ != nullptr &&
+      iterate_lower_bound_->size() == 16 && Valid() &&
+      entry_.key.size() == 28 && entry_.key.starts_with(*iterate_lower_bound_)) {
+    auto* db = static_cast_with_check<DBImpl>(gaussdb_->GetRootDB());
+    db->PreviewDeltaRetirement(delta_scan_cf_, *iterate_lower_bound_);
+  }
 }
 
 void AllVersionsIteratorImplBase::Next() {
