@@ -225,6 +225,10 @@ class DeltaLifecycleCrashChild : public DeltaLifecycleTest {
       ASSERT_OK(static_cast<DBImpl*>(engine_->GetRootDB())
                     ->TEST_WaitForBackgroundWork());
       ASSERT_OK(engine_->FlushWAL(true));
+      if (std::getenv("DELTA_LIFECYCLE_CRASH_EXPECT_LOCAL")) {
+        ASSERT_EQ(0U, remote_->writes.load());
+        ASSERT_EQ(0U, remote_->payload_bytes.load());
+      }
       Kill(phase_);
     }
     // Deliberately leave any retained snapshot/prepared transaction alive
@@ -276,13 +280,16 @@ class DeltaLifecycleCrashChild : public DeltaLifecycleTest {
     ASSERT_NE(nullptr, out);
     fprintf(out,
             "window=%s\nscenario=%s\npolicy=%s\npid=%ld\n"
-            "installed=%llu\nelided=%llu\nencoded=%llu\ndelta_bytes=%llu\n",
+            "installed=%llu\nelided=%llu\nencoded=%llu\ndelta_bytes=%llu\n"
+            "remote_writes=%u\nremote_bytes=%llu\n",
             window.c_str(), scenario_.c_str(), policy_name_.c_str(),
             static_cast<long>(getpid()),
             static_cast<unsigned long long>(installed_),
             static_cast<unsigned long long>(elided_),
             static_cast<unsigned long long>(encoded_),
-            static_cast<unsigned long long>(local_->delta_payload_bytes.load()));
+            static_cast<unsigned long long>(local_->delta_payload_bytes.load()),
+            remote_->writes.load(),
+            static_cast<unsigned long long>(remote_->payload_bytes.load()));
     ASSERT_EQ(0, fflush(out));
     ASSERT_EQ(0, fsync(fileno(out)));
     ASSERT_EQ(0, fclose(out));

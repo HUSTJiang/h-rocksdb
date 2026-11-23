@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <ctime>
@@ -17,6 +18,7 @@
 #include <set>
 #include <thread>
 #include <tuple>
+#include <vector>
 
 #ifndef OS_WIN
 #include <signal.h>
@@ -34,6 +36,7 @@
 #include "rocksdb/experimental.h"
 #include "rocksdb/gaussdb/all_versions_iterator.h"
 #include "rocksdb/sst_file_writer.h"
+#include "rocksdb/statistics.h"
 #include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/delta_cu_memtable.h"
 #include "rocksdb/utilities/transaction_db.h"
@@ -6833,11 +6836,83 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
   }
   ASSERT_OK(reader->Rollback());
   reader.reset();
-  uint64_t redo = 1;
+  auto* db_impl = static_cast<DBImpl*>(engine->GetRootDB());
+  const uint64_t manifest_before_failure =
+      db_impl->TEST_Current_Manifest_FileNo();
+  // Recovery takes precedence over the handoff sentinel.
+  uint64_t recovery_redo = UINT64_MAX;
+  ASSERT_OK(engine->Checkpoint(&recovery_redo, {handles[1]},
+                               true /* recovery_in_progress */));
+  ASSERT_EQ(0U, remote->writes.load());
+  ASSERT_EQ(manifest_before_failure, db_impl->TEST_Current_Manifest_FileNo());
+
+  // An upload failure must fail the offline checkpoint before it publishes the
+  // new MANIFEST. Placement updates from the partially drained groups may
+  // already be in the current MANIFEST, but the access layer has no new
+  // handoff snapshot to copy and every SST remains readable here.
+  remote->fail_append = true;
+  {
+    uint64_t failed_redo = UINT64_MAX;
+    auto failed = engine->Checkpoint(&failed_redo, {handles[1]}, false);
+    ASSERT_TRUE(failed.IsIOError()) << failed.ToString();
+    ASSERT_NE(std::string::npos,
+              failed.ToString().find("injected partial write"))
+        << failed.ToString();
+  }
+  remote->fail_append = false;
+  ASSERT_EQ(manifest_before_failure, db_impl->TEST_Current_Manifest_FileNo());
+  reader.reset(engine->BeginTransaction(WriteOptions()));
+  ASSERT_OK(reader->SetName("100006"));
+  for (unsigned cf = 1; cf < handles.size(); ++cf) {
+    std::string v;
+    const auto& cf_key = cf == 2 ? delta_key : key;
+    ro.snapshot_csn = first + 2;
+    ASSERT_OK(reader->Get(ro, handles[cf], cf_key, &v));
+    ASSERT_EQ(v, "new");
+  }
+  ASSERT_OK(reader->Rollback());
+  reader.reset();
+
+  uint64_t redo = UINT64_MAX;
   // Deliberately checkpoint only one CF. The MANIFEST copied by the access
   // layer still describes all CFs, so the drain must move local SSTs of CFs
-  // that were not part of the flush request as well.
+  // that were not part of the flush request as well. KeepEarliestWalLog has no
+  // outstanding prepare here, so checkpoint rewrites *redo_log_number to 0;
+  // migration must already have been selected from the entry UINT64_MAX.
+#ifndef NDEBUG
+  const auto handoff_key = test::NativeKVPackComparator::Pack(
+      1, test::KVPackPointComparator::kAll, 101, false, false, "tail");
+  {
+    std::unique_ptr<Transaction> writer(engine->BeginTransaction(WriteOptions()));
+    ASSERT_OK(writer->SetName("100007"));
+    ASSERT_OK(writer->PutUnlock(handles[3], handoff_key, "handoff"));
+    ASSERT_OK(writer->FlushWriteBufferToDB());
+    ASSERT_OK(writer->Prepare());
+    ASSERT_OK(writer->CommitWithCsn(first + 2));
+  }
+  {
+    // Install an SST from a different CF after the drain and before publishing
+    // the new MANIFEST. This output must be remote even with unlimited budget.
+    bool flushed = false;
+    const char* before_manifest = "GaussdbTxnDB::Checkpoint:BeforeNewManifest";
+    auto* sync = SyncPoint::GetInstance();
+    sync->SetCallBack(before_manifest, [&](void*) {
+      ASSERT_OK(engine->Flush(FlushOptions(), handles[3]));
+      flushed = true;
+    });
+    auto stop = MakeScopeGuard([&] {
+      sync->DisableProcessing();
+      sync->ClearCallBack(before_manifest);
+    });
+    sync->EnableProcessing();
+    ASSERT_OK(engine->Checkpoint(&redo, {handles[1]}, false));
+    ASSERT_TRUE(flushed);
+  }
+#else
   ASSERT_OK(engine->Checkpoint(&redo, {handles[1]}, false));
+#endif
+  ASSERT_EQ(0U, redo);
+  ASSERT_NE(manifest_before_failure, db_impl->TEST_Current_Manifest_FileNo());
   ASSERT_GT(remote->writes, 0U);
   {
     std::vector<LiveFileMetaData> live;
@@ -6861,6 +6936,7 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
   // A second checkpoint has no new local payload to publish: every SST is
   // already remote, so the sweep is idempotent and must not copy again.
   const uint64_t remote_payload = remote->payload_bytes.load();
+  redo = UINT64_MAX;
   ASSERT_OK(engine->Checkpoint(&redo, {handles[1]}, false));
   ASSERT_EQ(remote->payload_bytes.load(), remote_payload);
   close();
@@ -6891,6 +6967,12 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
       ASSERT_OK(b_reader->Get(ro, b_handles[cf], cf_key, &v));
       ASSERT_EQ(v, "new");
     }
+#ifndef NDEBUG
+    ro.snapshot_csn = first + 3;
+    std::string handoff_value;
+    ASSERT_OK(b_reader->Get(ro, b_handles[3], handoff_key, &handoff_value));
+    ASSERT_EQ("handoff", handoff_value);
+#endif
     ASSERT_OK(b_reader->Rollback());
     for (auto* handle : b_handles) delete handle;
   }
@@ -6921,6 +7003,361 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
   }
   ASSERT_OK(reader->Rollback());
 }
+TEST_F(TieredSstTest, GaussdbOrdinaryCheckpointKeepsLocalSsts) {
+  auto run = [&](TxnDBKeepMinLogPolicy policy, const std::string& label) {
+    SCOPED_TRACE(label);
+    const char* expect_local_env =
+        std::getenv("GAUSSDB_CHECKPOINT_EXPECT_LOCAL");
+    const bool expect_local =
+        expect_local_env == nullptr || std::string(expect_local_env) != "0";
+    test::NativeKVPackComparator cmp(false);
+    const std::string path = root_ + "/gauss_checkpoint_" + label;
+    const std::string local_root =
+        root_ + "/gauss_checkpoint_" + label + "_local";
+    ASSERT_OK(Env::Default()->CreateDirIfMissing(local_root));
+    std::error_code ec;
+    std::filesystem::create_directories(local_root + root_, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    auto local_ns = std::make_shared<TestNamespace>(FileSystem::Default(),
+                                                    local_root);
+    ASSERT_OK(local_ns->PrepareOptions(ConfigOptions()));
+    auto local = std::make_shared<TestBackend>(local_ns);
+    auto remote = std::make_shared<TestBackend>(FileSystem::Default());
+    auto env = NewCompositeEnv(remote);
+    Options opts;
+    opts.env = env.get();
+    opts.enable_sst_tiering = true;
+    opts.sst_local_file_system = local;
+    opts.sst_local_storage = true;
+    opts.sst_local_storage_budget = 0;  // Unlimited local admission.
+    opts.create_if_missing = opts.create_missing_column_families = true;
+    opts.write_wal_to_xlog = opts.write_manifest_to_xlog = false;
+    opts.txndb_keep_min_log_policy = policy;
+    opts.compression = kNoCompression;
+    opts.statistics = CreateDBStatistics();
+    auto stats = opts.statistics;
+    opts.write_buffer_size = 1U << 20;
+    opts.target_file_size_base = 1U << 20;
+    opts.level0_file_num_compaction_trigger = 2;
+    opts.disable_auto_compactions = false;
+    TransactionDBOptions txopts;
+    txopts.write_policy = GAUSSDB;
+    txopts.default_write_batch_flush_threshold = 0;
+    txopts.get_oldest_xid_callback = [] { return Xid{100000}; };
+    txopts.get_dws_csn_callback = [](uint64_t) {
+      return uint64_t{COMMITSEQNO_INPROGRESS};
+    };
+    txopts.interrupt_callback = [] { return false; };
+    txopts.rollback_deletion_type_callback =
+        [](TransactionDB*, ColumnFamilyHandle*, const Slice&) {
+          return false;
+        };
+    ColumnFamilyOptions ordinary(opts), index(opts), delta(opts),
+        cudesc(opts);
+    index.comparator = &cmp;
+    for (auto* cf : {&ordinary, &index, &delta, &cudesc}) {
+      cf->sst_local_storage = true;
+      cf->sst_local_storage_budget = 0;
+    }
+    std::vector<ColumnFamilyDescriptor> cfs{
+        {kDefaultColumnFamilyName, ordinary},
+        {"index", index},
+        {"delta", delta},
+        {"cudesc", cudesc}};
+    std::vector<ColumnFamilyHandle*> handles;
+    std::unique_ptr<TransactionDB> engine;
+    auto close = [&] {
+      for (auto* handle : handles) delete handle;
+      handles.clear();
+      engine.reset();
+    };
+    auto guard = MakeScopeGuard(close);
+    auto open = [&] {
+      TransactionDB* raw = nullptr;
+      ASSERT_OK(
+          TransactionDB::Open(opts, txopts, path, cfs, &handles, &raw));
+      engine.reset(raw);
+    };
+    ASSERT_NO_FATAL_FAILURE(open());
+    ASSERT_EQ(0U, remote->writes.load());
+    ASSERT_EQ(0U, remote->payload_bytes.load());
+
+    auto key_for = [&](unsigned cf, uint64_t id) {
+      if (cf == 2) {
+        return DeltaBinaryKeyForTest(1, static_cast<uint32_t>(id));
+      }
+      return test::NativeKVPackComparator::Pack(
+          cf == 1 ? 1 : 3, test::KVPackPointComparator::kAll, id, false,
+          false, "tail");
+    };
+    auto write_one = [&](uint64_t id, CommitSequenceNumber csn,
+                         const std::string& value) -> Status {
+      std::unique_ptr<Transaction> tx(engine->BeginTransaction(WriteOptions()));
+      if (!tx) {
+        return Status::Aborted("null transaction");
+      }
+      Status s = tx->SetName(std::to_string(100000 + id));
+      if (!s.ok()) return s;
+      for (unsigned cf = 1; cf < handles.size(); ++cf) {
+        s = tx->PutUnlock(handles[cf], key_for(cf, id), value);
+        if (!s.ok()) return s;
+      }
+      s = tx->FlushWriteBufferToDB();
+      if (!s.ok()) return s;
+      s = tx->Prepare();
+      if (!s.ok()) return s;
+      return tx->CommitWithCsn(csn);
+    };
+
+    uint64_t next_id = 1;
+    CommitSequenceNumber next_csn = COMMITSEQNO_FIRST_NORMAL;
+    ASSERT_OK(write_one(next_id, next_csn, "snapshot-old"));
+    const auto snapshot_csn = next_csn + 1;
+    ++next_csn;
+    for (unsigned cf = 1; cf < handles.size(); ++cf) {
+      ASSERT_OK(engine->Flush(FlushOptions(), handles[cf]));
+    }
+    ASSERT_OK(write_one(next_id, next_csn, "snapshot-new"));
+    ++next_csn;
+    ASSERT_OK(write_one(++next_id, next_csn, "committed"));
+    ++next_csn;
+
+    std::unique_ptr<Transaction> prepared(
+        engine->BeginTransaction(WriteOptions()));
+    ASSERT_NE(nullptr, prepared);
+    ASSERT_OK(prepared->SetName("200001"));
+    for (unsigned cf = 1; cf < handles.size(); ++cf) {
+      ASSERT_OK(prepared->PutUnlock(handles[cf], key_for(cf, 3000),
+                                    "prepared"));
+    }
+    ASSERT_OK(prepared->FlushWriteBufferToDB());
+    ASSERT_OK(prepared->Prepare());
+    const uint64_t prepare_log =
+        static_cast<GaussdbTxn*>(prepared.get())->GetPrepareLogNumber();
+    const uint64_t first_redo =
+        std::max<uint64_t>(1, prepare_log == 0 ? 1 : prepare_log + 1);
+
+    std::atomic<bool> writer_done{false};
+    std::atomic<bool> failed{false};
+    std::mutex error_mutex;
+    std::string error;
+    auto fail = [&](const std::string& message) {
+      failed.store(true);
+      std::lock_guard<std::mutex> lock(error_mutex);
+      if (error.empty()) error = message;
+    };
+    std::atomic<unsigned> ordinary_checkpoints{0};
+    std::atomic<uint64_t> checkpoint_us{0}, max_checkpoint_us{0};
+    std::atomic<uint64_t> local_peak_bytes{0};
+    std::thread checkpointer([&] {
+      uint64_t redo = first_redo;
+      unsigned extra = 0;
+      while ((!writer_done.load() || extra < 4) && !failed.load()) {
+        if (writer_done.load()) ++extra;
+        const uint64_t before_writes = remote->writes.load();
+        const uint64_t before_bytes = remote->payload_bytes.load();
+        uint64_t entry_redo = redo++;
+        auto start = std::chrono::steady_clock::now();
+        auto s = engine->Checkpoint(&entry_redo, handles, false);
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count();
+        if (!s.ok()) {
+          fail("ordinary checkpoint failed: " + s.ToString());
+          break;
+        }
+        if (expect_local &&
+            (remote->writes.load() != before_writes ||
+             remote->payload_bytes.load() != before_bytes)) {
+          fail("ordinary checkpoint wrote an SST to the remote backend");
+          break;
+        }
+        LocalSstSpace local_space;
+        auto space_status = GetLocalSstSpace(engine->GetFileSystem(), "",
+                                             &local_space);
+        if (!space_status.ok()) {
+          fail("local SST accounting failed: " + space_status.ToString());
+          break;
+        }
+        uint64_t peak = local_peak_bytes.load();
+        while (peak < local_space.peak_bytes &&
+               !local_peak_bytes.compare_exchange_weak(
+                   peak, local_space.peak_bytes)) {
+        }
+        checkpoint_us.fetch_add(static_cast<uint64_t>(elapsed));
+        uint64_t previous = max_checkpoint_us.load();
+        while (previous < static_cast<uint64_t>(elapsed) &&
+               !max_checkpoint_us.compare_exchange_weak(
+                   previous, static_cast<uint64_t>(elapsed))) {
+        }
+        ++ordinary_checkpoints;
+        Env::Default()->SleepForMicroseconds(500);
+      }
+    });
+    std::thread maintenance([&] {
+      for (unsigned round = 0; !writer_done.load() && round < 12; ++round) {
+        for (unsigned cf = 1; cf < handles.size(); ++cf) {
+          auto s = engine->Flush(FlushOptions(), handles[cf]);
+          if (!s.ok()) {
+            fail("concurrent flush failed: " + s.ToString());
+            return;
+          }
+        }
+        CompactRangeOptions compact;
+        for (unsigned cf = 1; cf < handles.size(); ++cf) {
+          auto s = engine->CompactRange(compact, handles[cf], nullptr, nullptr);
+          if (!s.ok()) {
+            fail("concurrent compaction failed: " + s.ToString());
+            return;
+          }
+        }
+        Env::Default()->SleepForMicroseconds(1000);
+      }
+    });
+
+    std::vector<uint64_t> write_latency_us;
+    write_latency_us.reserve(400);
+    const auto workload_start = std::chrono::steady_clock::now();
+    for (unsigned round = 0; round < 400 && !failed.load(); ++round) {
+      const auto write_start = std::chrono::steady_clock::now();
+      auto s = write_one(++next_id, next_csn, std::string(256, 'v'));
+      write_latency_us.push_back(
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - write_start)
+              .count());
+      ++next_csn;
+      if (!s.ok()) {
+        fail("concurrent write failed: " + s.ToString());
+        break;
+      }
+      if (round % 16 == 0) {
+        Env::Default()->SleepForMicroseconds(200);
+      }
+    }
+    const auto workload_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - workload_start)
+            .count();
+    writer_done.store(true);
+    maintenance.join();
+    checkpointer.join();
+    ASSERT_TRUE(error.empty()) << error;
+    ASSERT_GT(ordinary_checkpoints.load(), 0U);
+
+    for (unsigned cf = 1; cf < handles.size(); ++cf) {
+      ASSERT_OK(engine->Flush(FlushOptions(), handles[cf]));
+    }
+    ASSERT_OK(static_cast<DBImpl*>(engine->GetRootDB())
+                  ->TEST_WaitForBackgroundWork());
+    uint64_t final_redo = first_redo + ordinary_checkpoints.load() + 1;
+    ASSERT_OK(engine->Checkpoint(&final_redo, handles, false));
+    if (expect_local) {
+      ASSERT_EQ(0U, remote->writes.load());
+      ASSERT_EQ(0U, remote->payload_bytes.load());
+    }
+    ASSERT_GT(local->writes.load(), 0U);
+
+    std::vector<LiveFileMetaData> live;
+    engine->GetLiveFilesMetaData(&live);
+    ASSERT_GT(live.size(), 0U);
+    if (expect_local) {
+      for (const auto& file : live) {
+        const std::string file_path =
+            file.db_path + "/" + file.relative_filename;
+        ASSERT_EQ(SstFilePlacement::kLocal, file.sst_file_placement);
+        SstFilePlacement placement = SstFilePlacement::kDefault;
+        ASSERT_OK(GetSstFilePlacement(engine->GetFileSystem(), file_path,
+                                      &placement));
+        ASSERT_EQ(SstFilePlacement::kLocal, placement);
+        ASSERT_OK(local->FileExists(file_path, IOOptions(), nullptr));
+        ASSERT_TRUE(
+            remote->FileExists(file_path, IOOptions(), nullptr).IsNotFound());
+      }
+    }
+    std::sort(write_latency_us.begin(), write_latency_us.end());
+    auto percentile = [&](double p) -> uint64_t {
+      if (write_latency_us.empty()) return 0;
+      const size_t sample = static_cast<size_t>(
+          (write_latency_us.size() - 1) * p);
+      return write_latency_us[sample];
+    };
+    const uint64_t checkpoint_count = ordinary_checkpoints.load();
+    const uint64_t avg_checkpoint_us =
+        checkpoint_count == 0 ? 0 : checkpoint_us.load() / checkpoint_count;
+    fprintf(stdout,
+            "ordinary_checkpoint locality label=%s policy=%d expect_local=%d "
+            "checkpoints=%u avg_us=%llu max_us=%llu local_peak_bytes=%llu "
+            "local_writes=%u local_bytes=%llu remote_writes=%u "
+            "remote_bytes=%llu live_files=%zu write_ops=%zu write_us=%lld "
+            "write_ops_per_sec=%.1f p50_us=%llu p95_us=%llu p99_us=%llu "
+            "max_write_us=%llu stall_us=%llu\n",
+            label.c_str(), static_cast<int>(policy),
+            expect_local ? 1 : 0, ordinary_checkpoints.load(),
+            (unsigned long long)avg_checkpoint_us,
+            (unsigned long long)max_checkpoint_us.load(),
+            (unsigned long long)local_peak_bytes.load(),
+            local->writes.load(),
+            (unsigned long long)local->payload_bytes.load(),
+            remote->writes.load(),
+            (unsigned long long)remote->payload_bytes.load(), live.size(),
+            write_latency_us.size(), (long long)workload_us,
+            workload_us == 0 ? 0.0
+                             : 1000000.0 * write_latency_us.size() /
+                                   static_cast<double>(workload_us),
+            (unsigned long long)percentile(0.50),
+            (unsigned long long)percentile(0.95),
+            (unsigned long long)percentile(0.99),
+            (unsigned long long)(write_latency_us.empty()
+                                     ? 0
+                                     : write_latency_us.back()),
+            (unsigned long long)stats->getTickerCount(STALL_MICROS));
+
+    prepared.reset();
+    close();
+    ASSERT_NO_FATAL_FAILURE(open());
+    auto recovered = engine->GetAllRecoveredPreparedTransactions();
+    ASSERT_EQ(1U, recovered.size());
+    ASSERT_OK(recovered[0]->CommitWithCsn(next_csn++));
+    delete recovered[0];
+
+    auto reader = std::unique_ptr<Transaction>(
+        engine->BeginTransaction(WriteOptions()));
+    ASSERT_NE(nullptr, reader);
+    ReadOptions old_read;
+    old_read.xmin = 100000;
+    old_read.snapshot_csn = snapshot_csn;
+    std::string value;
+    for (unsigned cf = 1; cf < handles.size(); ++cf) {
+      ASSERT_OK(reader->Get(old_read, handles[cf], key_for(cf, 1), &value));
+      ASSERT_EQ("snapshot-old", value);
+    }
+    ReadOptions current_read;
+    current_read.xmin = 100000;
+    current_read.snapshot_csn = next_csn;
+    for (unsigned cf = 1; cf < handles.size(); ++cf) {
+      ASSERT_OK(reader->Get(current_read, handles[cf], key_for(cf, 1), &value));
+      ASSERT_EQ("snapshot-new", value);
+      ASSERT_OK(reader->Get(current_read, handles[cf], key_for(cf, 3000),
+                            &value));
+      ASSERT_EQ("prepared", value);
+    }
+    ASSERT_OK(reader->Rollback());
+
+    const uint64_t after_reopen_writes = remote->writes.load();
+    const uint64_t after_reopen_bytes = remote->payload_bytes.load();
+    uint64_t reopen_redo = final_redo + 10;
+    ASSERT_OK(engine->Checkpoint(&reopen_redo, handles, false));
+    if (expect_local) {
+      ASSERT_EQ(after_reopen_writes, remote->writes.load());
+      ASSERT_EQ(after_reopen_bytes, remote->payload_bytes.load());
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(
+      run(TxnDBKeepMinLogPolicy::kKeepEarliestWalLog, "wal"));
+  ASSERT_NO_FATAL_FAILURE(run(TxnDBKeepMinLogPolicy::kDoNotKeepLog, "state"));
+}
+
 // Repro/migration contract for GaussDB offline-elastic resize: node A keeps
 // SSTs on its local backend (unlimited local budget) while CURRENT/MANIFEST
 // live on the shared original backend. Node B shares that backend but has an

@@ -5,6 +5,8 @@
 
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 
+#include <limits>
+
 #include "db/arena_wrapped_db_iter.h"
 #include "db/delta_read_lease.h"
 #include "db/db_impl/db_impl_secondary.h"
@@ -12,6 +14,7 @@
 #include "rocksdb/utilities/delta_cu_memtable.h"
 #include "rocksdb/utilities/tiered_sst_file_system.h"
 #include "rocksdb/utilities/transaction_db.h"
+#include "test_util/sync_point.h"
 #include "util/cast_util.h"
 #include "utilities/transactions/gaussdb/callback.h"
 #include "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.h"
@@ -1245,15 +1248,15 @@ class SstRemoteOnlyBarrier {
   bool active_ = false;
 };
 
-// A GaussDB checkpoint is also the durability boundary used by the offline
-// elastic resize flow: after it returns, the access layer copies only
-// CURRENT/MANIFEST/IDENTITY/csnlog to the shared object store, and the new
-// bucket owner opens those files locally. A MANIFEST placement that still
-// points at this node's local backend would therefore be invisible to the new
-// owner. Move every live local SST of this DB to the shared backend before the
-// checkpoint's new MANIFEST is written. The local payload is deleted after the
-// move, so each SST has exactly one durable medium; remote placement is
-// irreversible and is never pulled back to local.
+// The offline GaussDB handoff/shutdown checkpoint is also the durability
+// boundary used by the elastic resize flow: after it returns, the access layer
+// copies only CURRENT/MANIFEST/IDENTITY/csnlog to the shared object store, and
+// the new bucket owner opens those files locally. A MANIFEST placement that
+// still points at this node's local backend would therefore be invisible to
+// the new owner. Move every live local SST of this DB to the shared backend
+// before the checkpoint's new MANIFEST is written. The local payload is deleted
+// after the move, so each SST has exactly one durable medium; remote placement
+// is irreversible and is never pulled back to local.
 Status PushLocalSstsToRemoteForCheckpoint(
     GaussdbTxnDB* db, const std::vector<ColumnFamilyHandle*>& column_families) {
   FileSystem* fs = db->GetFileSystem();
@@ -1378,6 +1381,16 @@ Status GaussdbTxnDB::Checkpoint(
 
   InstrumentedMutexLock checkpoint_lock_guard(&checkpoint_mutex_);
 
+  // The access layer uses this entry value to distinguish an ordinary online
+  // checkpoint from the offline handoff contract. A real redo LSN comes from
+  // an XLOG-volume or time-triggered checkpoint; UINT64_MAX comes from elastic
+  // resize (metadata-only handoff) and shutdown. Capture the entry value before
+  // any policy below rewrites *redo_log_number, so a prepared-transaction redo
+  // rewrite can never turn an ordinary checkpoint into a migration.
+  const uint64_t checkpoint_redo = *redo_log_number;
+  const bool requires_remote_sst_placement =
+      checkpoint_redo == std::numeric_limits<uint64_t>::max();
+
   // if do not keep log, must transfer prepared txn state to files during
   // checkpoint, otherwise will lost prepare txns after recover.
   //
@@ -1391,9 +1404,9 @@ Status GaussdbTxnDB::Checkpoint(
   TxnDBKeepMinLogPolicy min_log_policy =
       db_impl_->immutable_db_options().txndb_keep_min_log_policy;
   if (min_log_policy == TxnDBKeepMinLogPolicy::kDoNotKeepLog) {
-    assert(*redo_log_number != kInvalidXlogLsn);
+    assert(checkpoint_redo != kInvalidXlogLsn);
 
-    two_phase_txn_mgr_.DelayCheckpoint(*redo_log_number);
+    two_phase_txn_mgr_.DelayCheckpoint(checkpoint_redo);
   }
 
   // step1: truncate csnlog
@@ -1418,7 +1431,7 @@ Status GaussdbTxnDB::Checkpoint(
   if (min_log_policy == TxnDBKeepMinLogPolicy::kDoNotKeepLog) {
     // step4: checkpoint two phase txns
     s = two_phase_txn_mgr_.CheckpointTwoPhaseTxns(
-        *redo_log_number, &db_impl_->logs_with_prep_tracker_);
+        checkpoint_redo, &db_impl_->logs_with_prep_tracker_);
   } else {
     // step4: compute redo log point
     *redo_log_number =
@@ -1430,19 +1443,28 @@ Status GaussdbTxnDB::Checkpoint(
   }
 
   if (!recovery_in_progress) {
-    // step5: publish the metadata-only migration barrier. Once enabled, no
-    // new local SST can be admitted; all outputs already in flight have
-    // finished routing registration. The guard clears the barrier on every
-    // return path after the new MANIFEST snapshot.
+    // Keep the barrier alive through MANIFEST publication. Otherwise a flush
+    // can install a local SST between the drain and the checkpoint snapshot.
     SstRemoteOnlyBarrier sst_barrier(GetFileSystem());
-    s = sst_barrier.Enable();
-    if (!s.ok()) {
-      return s;
+    if (requires_remote_sst_placement) {
+      // Offline handoff and shutdown keep the existing contract: after the
+      // checkpoint returns, the access layer copies only metadata to the
+      // shared backend, and the destination node must be able to open every
+      // SST referenced by the new MANIFEST. Publish the metadata-only barrier,
+      // drain all live local SSTs, then publish the MANIFEST.
+      s = sst_barrier.Enable();
+      if (!s.ok()) {
+        return s;
+      }
+      s = PushLocalSstsToRemoteForCheckpoint(this, column_families);
+      if (!s.ok()) {
+        return s;
+      }
     }
-    s = PushLocalSstsToRemoteForCheckpoint(this, column_families);
-    if (!s.ok()) {
-      return s;
-    }
+    // Ordinary online checkpoints keep new and existing SSTs in their current
+    // placement. They still publish a new MANIFEST after the flush and txn
+    // state above, which is the durability point the access layer consumes.
+    TEST_SYNC_POINT("GaussdbTxnDB::Checkpoint:BeforeNewManifest");
     s = db_impl_->CheckpointNewManifest();
   }
 

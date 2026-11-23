@@ -504,7 +504,11 @@ class TransactionDB : public StackableDB {
   // Write dirty data of column familes to disk in order to minimize the number
   // of log to replay when recover.
   //
-  // Return the replay log start point.
+  // Return the replay log start point. A real entry redo LSN is an ordinary
+  // online checkpoint and preserves the current SST placement. UINT64_MAX is
+  // reserved for offline handoff/shutdown and keeps the remote migration
+  // contract. recovery_in_progress selects the existing recovery behavior
+  // regardless of the entry value.
   virtual Status Checkpoint([[maybe_unused]]uint64_t* redo_log_number,
                             [[maybe_unused]]std::vector<ColumnFamilyHandle*> column_families,
                             [[maybe_unused]]bool recovery_in_progress = false) {

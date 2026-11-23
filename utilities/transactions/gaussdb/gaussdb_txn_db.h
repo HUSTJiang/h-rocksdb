@@ -256,6 +256,15 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   //    2. flush csnlog to disk
   //    3. flush memtable to disk in which wal will be recycled if needed
   //    4. compute redo log number and return
+  //
+  // The entry value of *redo_log_number selects the placement contract:
+  //   - a real redo LSN is an ordinary online checkpoint. It keeps SSTs in
+  //     their current local/remote placement and publishes a new MANIFEST.
+  //   - UINT64_MAX is the offline handoff/shutdown contract. It keeps the
+  //     existing remote-only barrier and migrates live local SSTs before the
+  //     new MANIFEST is published.
+  // recovery_in_progress takes precedence and keeps the existing recovery
+  // behavior. Classification uses the entry value before any redo rewrite.
   virtual Status Checkpoint(
       uint64_t* redo_log_number,
       std::vector<ColumnFamilyHandle*> column_families,
