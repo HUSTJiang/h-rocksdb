@@ -204,7 +204,7 @@ struct Config {
   uint64_t keys = 40000000, reads = 40000000, seeks = 200000;
   unsigned threads = 8, clients = 16, batches = 100, guard_batches = 20;
   bool warm = false, cached = false, pin_workers = false, hardware = false;
-  bool accelerate = true, long_scans = true, run_directory = false;
+  bool accelerate = true, long_scans = true;
   bool level_route = false;
   bool l0_filter_first = false;
   bool latest_value_cache = false, latest_cache_multiget = false;
@@ -269,8 +269,7 @@ class Bench {
     for (auto& a : running_) a.store(UINT64_MAX);
     options_.create_if_missing = c_.mode == "prepare" ||
                                  c_.mode == "correctness" ||
-                                 c_.mode == "crash_writer" ||
-                                 c_.mode == "l0_multi_run";
+                                 c_.mode == "crash_writer";
     options_.create_missing_column_families = options_.create_if_missing;
     options_.comparator = &cmp_;
     options_.write_wal_to_xlog = false;
@@ -278,18 +277,12 @@ class Bench {
     options_.enable_index_cf_acceleration = c_.accelerate;
     options_.enable_delta_cf_acceleration = c_.accelerate;
     options_.enable_cudesc_cf_acceleration = c_.accelerate;
-    options_.enable_index_cudesc_l0_interval_route = c_.run_directory;
     options_.enable_index_cudesc_level_route = c_.level_route;
     options_.enable_index_cf_l0_filter_first = c_.l0_filter_first;
     options_.enable_index_cf_latest_value_cache = c_.latest_value_cache;
     options_.index_cf_latest_value_cache_bytes = c_.latest_cache_mb << 20;
     options_.enable_index_cf_latest_value_cache_multiget =
         c_.latest_cache_multiget;
-    if (c_.mode == "l0_multi_run") {
-      options_.disable_auto_compactions = true;
-      options_.write_buffer_size = 64U << 10;
-      options_.max_write_buffer_number = 8;
-    }
     options_.index_cf_cache_index_and_filter_blocks = c_.cached;
     options_.write_buffer_size = 64U << 20;
     options_.max_write_buffer_number = 2;
@@ -568,102 +561,6 @@ class Bench {
               << ",\"cycles\":" << r.cycles
               << ",\"instructions\":" << r.instructions << "}" << std::endl;
   }
-  void L0MultiRun() {
-    // Four disjoint groups, each with four mutually overlapping files.
-    // Original merge fan-in is 16; the run directory keeps four runs.
-    constexpr unsigned kGroups = 4;
-    constexpr unsigned kFilesPerGroup = 4;
-    constexpr unsigned kSpan = 16;
-    FlushOptions flush;
-    flush.wait = true;
-    for (unsigned g = 0; g < kGroups; ++g) {
-      for (unsigned f = 0; f < kFilesPerGroup; ++f) {
-        auto txn = Begin(0);
-        const uint32_t base = g * 1000 + f * 10;
-        for (uint32_t i = 0; i <= kSpan; ++i) {
-          const auto key = Key(Customer, 1, 1, base + i);
-          Check(txn->PutUnlock(CF(), key, Value(key)));
-        }
-        Commit(txn.get(), 0);
-        Check(db_->Flush(flush, CF()));
-      }
-    }
-
-    std::string files;
-    std::string runs;
-    Require(db_->GetProperty(CF(), "rocksdb.num-files-at-level0", &files),
-            "missing L0 property");
-    Require(db_->GetProperty(CF(), DB::Properties::kL0IntervalRouteStats, &runs),
-            "missing run directory property");
-
-    std::mt19937_64 rng(0x5eed);
-    constexpr uint64_t kReads = 500000;
-    std::vector<std::string> probes;
-    probes.reserve(kReads);
-    for (uint64_t i = 0; i < kReads; ++i) {
-      const uint32_t g = static_cast<uint32_t>(rng() % kGroups);
-      const uint32_t n = g * 1000 + static_cast<uint32_t>(rng() % 47);
-      probes.push_back(Key(Customer, 1, 1, n));
-    }
-
-    // GaussDB txn DB does not expose DB::NewIterator; use one read
-    // transaction for point and range reads.
-    std::unique_ptr<Transaction> reader = Begin(0);
-    ReadOptions ro = Read();
-    std::string value;
-    uint64_t checksum = 0;
-    auto begin = Clock::now();
-    for (const auto& key : probes) {
-      const Status s = reader->Get(ro, CF(), key, &value);
-      Require(s.ok() || s.IsNotFound(), s.ToString());
-      for (unsigned char ch : value) checksum += ch;
-    }
-    const double get_seconds =
-        std::chrono::duration<double>(Clock::now() - begin).count();
-
-    constexpr uint64_t kSeeks = 200000;
-    std::unique_ptr<Iterator> iterator(reader->GetIterator(ro, CF()));
-    Require(iterator != nullptr, "GetIterator returned null");
-    begin = Clock::now();
-    for (uint64_t i = 0; i < kSeeks; ++i) {
-      const auto& key = probes[i % probes.size()];
-      iterator->Seek(key);
-      Require(iterator->Valid(), "seek missed");
-      checksum += iterator->key().size();
-    }
-    const double seek_seconds =
-        std::chrono::duration<double>(Clock::now() - begin).count();
-
-    constexpr unsigned kScans = 100;
-    begin = Clock::now();
-    uint64_t scanned = 0;
-    for (unsigned i = 0; i < kScans; ++i) {
-      iterator->SeekToFirst();
-      while (iterator->Valid()) {
-        checksum += iterator->value().size();
-        ++scanned;
-        iterator->Next();
-      }
-      Require(iterator->status().ok(), iterator->status().ToString());
-    }
-    const double scan_seconds =
-        std::chrono::duration<double>(Clock::now() - begin).count();
-    iterator.reset();
-    reader.reset();
-    End(0);
-
-    std::cout << "{\"phase\":\"l0_multi_run\",\"l0_files\":" << files
-              << ",\"directory\":" << runs << ",\"reads\":" << kReads
-              << ",\"get_seconds\":" << get_seconds
-              << ",\"get_ops_per_sec\":" << kReads / get_seconds
-              << ",\"seeks\":" << kSeeks
-              << ",\"seek_seconds\":" << seek_seconds
-              << ",\"seek_ops_per_sec\":" << kSeeks / seek_seconds
-              << ",\"scans\":" << kScans << ",\"scanned\":" << scanned
-              << ",\"scan_seconds\":" << scan_seconds << ",\"checksum\":"
-              << checksum << "}" << std::endl;
-  }
-
   void Prepare() {
     Require(c_.keys >= 20000000,
             "prepare requires >=20M keys for the table population");
@@ -1638,8 +1535,6 @@ int main(int argc, char** argv) {
         c.warm = val == "1";
       else if (name == "accelerate")
         c.accelerate = val == "1";
-      else if (name == "run-directory")
-        c.run_directory = val == "1";
       else if (name == "level-route")
         c.level_route = val == "1";
       else if (name == "l0-filter-first")
@@ -1671,7 +1566,6 @@ int main(int argc, char** argv) {
               << ",\"metadata\":64,\"key_bytes\":72,\"value_bytes\":24,\"cache_"
                  "bytes\":4294967296,\"cache\":\"HyperClock\",\"cached_index\":"
               << c.cached << ",\"accelerate\":" << c.accelerate
-              << ",\"run_directory\":" << c.run_directory
               << ",\"level_route\":" << c.level_route
               << ",\"latest_value_cache\":" << c.latest_value_cache
               << ",\"latest_cache_multiget\":" << c.latest_cache_multiget
@@ -1732,9 +1626,7 @@ int main(int argc, char** argv) {
       b.PureWrite(true);
       b.Drain("pure_guard_drain");
       b.State("finish");
-    } else if (c.mode == "l0_multi_run")
-      b.L0MultiRun();
-    else if (c.mode == "correctness")
+    } else if (c.mode == "correctness")
       b.Correctness();
     else if (c.mode == "crash_writer")
       b.CrashWriter();

@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
     uint64_t rows = 600000, reads = 2000000, cus = 10;
     unsigned threads = 8, range = 128, phase = 3, versions = 1;
     bool native = false, deletion = true, read_only = false, pin = false,
-         fresh = false, fast = false;
+         fresh = false;
     for (int i = 1; i < argc; ++i) {
       std::string arg(argv[i]);
       auto eq = arg.find('=');
@@ -79,8 +79,6 @@ int main(int argc, char** argv) {
         fresh = val != 0;
       else if (name == "read-only")
         read_only = val != 0;
-      else if (name == "fast")
-        fast = val != 0;
       else
         throw std::runtime_error("unknown argument");
     }
@@ -88,7 +86,7 @@ int main(int argc, char** argv) {
     ConcurrentArena arena;
     MemTable::KeyComparator cmp{InternalKeyComparator(BytewiseComparator())};
     SkipListFactory sf;
-    DeltaCuMemTableFactory df(fast);
+    DeltaCuMemTableFactory df;
     std::unique_ptr<MemTableRep> rep(
         (native ? static_cast<MemTableRepFactory*>(&sf)
                 : static_cast<MemTableRepFactory*>(&df))
@@ -240,20 +238,6 @@ int main(int argc, char** argv) {
                 << ",\"latency_samples\":" << samples.size()
                 << ",\"checksum\":" << sum << "}" << std::endl;
     }
-    const auto index_stats = rep->GetDeltaCuIndexStats();
-    std::cout << "{\"phase\":\"cu_index\",\"fast\":" << (fast ? 1 : 0)
-              << ",\"tls_hits\":" << index_stats.tls_hits
-              << ",\"hash_lookups\":" << index_stats.hash_lookups
-              << ",\"hash_hits\":" << index_stats.hash_hits
-              << ",\"hash_misses\":" << index_stats.hash_misses
-              << ",\"hash_inserts\":" << index_stats.hash_inserts
-              << ",\"hash_rejected\":" << index_stats.hash_insert_rejected
-              << ",\"hash_slots\":" << index_stats.hash_slots
-              << ",\"hash_bytes\":" << index_stats.hash_bytes
-              << ",\"skiplist_lookups\":" << index_stats.skiplist_lookups
-              << ",\"skiplist_hits\":" << index_stats.skiplist_hits
-              << ",\"cu_creates\":" << index_stats.cu_creates << "}"
-              << std::endl;
   } catch (const std::exception& e) {
     std::cerr << e.what() << std::endl;
     return 2;

@@ -620,8 +620,7 @@ static std::unordered_map<std::string, OptionTypeInfo>
           OptionType::kBoolean, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
         {"delta_cf_cu_fast_index",
-         {offsetof(struct ImmutableDBOptions, delta_cf_cu_fast_index),
-          OptionType::kBoolean, OptionVerificationType::kNormal,
+         {0, OptionType::kBoolean, OptionVerificationType::kDeprecated,
           OptionTypeFlags::kNone}},
         {"delta_cf_cache_index_and_filter_blocks",
          {offsetof(struct ImmutableDBOptions,
@@ -642,9 +641,7 @@ static std::unordered_map<std::string, OptionTypeInfo>
           OptionType::kBoolean, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
         {"enable_cudesc_cf_column_partitioner",
-         {offsetof(struct ImmutableDBOptions,
-                   enable_cudesc_cf_column_partitioner),
-          OptionType::kBoolean, OptionVerificationType::kNormal,
+         {0, OptionType::kBoolean, OptionVerificationType::kDeprecated,
           OptionTypeFlags::kNone}},
         {"enable_cudesc_cf_cu_fence",
          {offsetof(struct ImmutableDBOptions, enable_cudesc_cf_cu_fence),
@@ -659,18 +656,14 @@ static std::unordered_map<std::string, OptionTypeInfo>
           OptionType::kBoolean, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
         {"enable_index_cudesc_l0_interval_route",
-         {offsetof(struct ImmutableDBOptions,
-                   enable_index_cudesc_l0_interval_route),
-          OptionType::kBoolean, OptionVerificationType::kNormal,
+         {0, OptionType::kBoolean, OptionVerificationType::kDeprecated,
           OptionTypeFlags::kNone}},
         {"enable_index_cudesc_level_route",
          {offsetof(struct ImmutableDBOptions, enable_index_cudesc_level_route),
           OptionType::kBoolean, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
         {"enable_cudesc_cf_data_block_point_hash",
-         {offsetof(struct ImmutableDBOptions,
-                   enable_cudesc_cf_data_block_point_hash),
-          OptionType::kBoolean, OptionVerificationType::kNormal,
+         {0, OptionType::kBoolean, OptionVerificationType::kDeprecated,
           OptionTypeFlags::kNone}},
         {"enable_cudesc_cf_latest_value_cache",
          {offsetof(struct ImmutableDBOptions,
@@ -937,23 +930,16 @@ ImmutableDBOptions::ImmutableDBOptions(const DBOptions& options)
           options.index_cf_cache_index_and_filter_blocks),
       enable_delta_cf_acceleration(options.enable_delta_cf_acceleration),
       delta_cf_use_cu_memtable(options.delta_cf_use_cu_memtable),
-      delta_cf_cu_fast_index(options.delta_cf_cu_fast_index),
       delta_cf_cache_index_and_filter_blocks(
           options.delta_cf_cache_index_and_filter_blocks),
       enable_cudesc_cf_acceleration(options.enable_cudesc_cf_acceleration),
       cudesc_cf_cache_index_and_filter_blocks(
           options.cudesc_cf_cache_index_and_filter_blocks),
       enable_cudesc_cf_bloom_filter(options.enable_cudesc_cf_bloom_filter),
-      enable_cudesc_cf_column_partitioner(
-          options.enable_cudesc_cf_column_partitioner),
       enable_cudesc_cf_cu_fence(options.enable_cudesc_cf_cu_fence),
       enable_cudesc_cf_cu_file_route(options.enable_cudesc_cf_cu_file_route),
       enable_cudesc_cf_cu_block_route(options.enable_cudesc_cf_cu_block_route),
-      enable_index_cudesc_l0_interval_route(
-          options.enable_index_cudesc_l0_interval_route),
       enable_index_cudesc_level_route(options.enable_index_cudesc_level_route),
-      enable_cudesc_cf_data_block_point_hash(
-          options.enable_cudesc_cf_data_block_point_hash),
       enable_cudesc_cf_latest_value_cache(
           options.enable_cudesc_cf_latest_value_cache),
       cudesc_cf_latest_value_cache_bytes(
@@ -984,8 +970,6 @@ void ImmutableDBOptions::Dump(Logger* log) const {
                    static_cast<int>(enable_delta_cf_acceleration));
   ROCKS_LOG_HEADER(log, "delta_cf_use_cu_memtable: %d",
                    static_cast<int>(delta_cf_use_cu_memtable));
-  ROCKS_LOG_HEADER(log, "delta_cf_cu_fast_index: %d",
-                   static_cast<int>(delta_cf_cu_fast_index));
   ROCKS_LOG_HEADER(log, "delta_cf_cache_index_and_filter_blocks: %d",
                    static_cast<int>(delta_cf_cache_index_and_filter_blocks));
   ROCKS_LOG_HEADER(log, "enable_cudesc_cf_acceleration: %d",
@@ -994,20 +978,14 @@ void ImmutableDBOptions::Dump(Logger* log) const {
                    static_cast<int>(cudesc_cf_cache_index_and_filter_blocks));
   ROCKS_LOG_HEADER(log, "enable_cudesc_cf_bloom_filter: %d",
                    static_cast<int>(enable_cudesc_cf_bloom_filter));
-  ROCKS_LOG_HEADER(log, "enable_cudesc_cf_column_partitioner: %d",
-                   static_cast<int>(enable_cudesc_cf_column_partitioner));
   ROCKS_LOG_HEADER(log, "enable_cudesc_cf_cu_fence: %d",
                    static_cast<int>(enable_cudesc_cf_cu_fence));
   ROCKS_LOG_HEADER(log, "enable_cudesc_cf_cu_file_route: %d",
                    static_cast<int>(enable_cudesc_cf_cu_file_route));
   ROCKS_LOG_HEADER(log, "enable_cudesc_cf_cu_block_route: %d",
                    static_cast<int>(enable_cudesc_cf_cu_block_route));
-  ROCKS_LOG_HEADER(log, "enable_index_cudesc_l0_interval_route: %d",
-                   static_cast<int>(enable_index_cudesc_l0_interval_route));
   ROCKS_LOG_HEADER(log, "enable_index_cudesc_level_route: %d",
                    static_cast<int>(enable_index_cudesc_level_route));
-  ROCKS_LOG_HEADER(log, "enable_cudesc_cf_data_block_point_hash: %d",
-                   static_cast<int>(enable_cudesc_cf_data_block_point_hash));
   ROCKS_LOG_HEADER(log, "enable_cudesc_cf_latest_value_cache: %d",
                    static_cast<int>(enable_cudesc_cf_latest_value_cache));
   ROCKS_LOG_HEADER(log,

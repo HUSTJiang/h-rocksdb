@@ -41,7 +41,6 @@
 #include "rocksdb/convenience.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/slice_transform.h"
-#include "rocksdb/sst_partitioner.h"
 #include "rocksdb/table.h"
 #include "rocksdb/table_properties.h"
 #include "rocksdb/utilities/delta_cu_memtable.h"
@@ -466,68 +465,8 @@ ColumnFamilyOptions SanitizeOptions(const ImmutableDBOptions& db_options,
 
 namespace {
 // Cudesc keys encode relation information in the first 16 bytes and the column
-// identifier in the next 4 bytes. A 20-byte prefix therefore identifies one
-// column and is the natural compaction partition boundary.
+// identifier in the next 4 bytes. A 20-byte prefix identifies one column.
 constexpr size_t kCudescColumnPrefixLength = 20;
-
-class CudescColumnPartitioner : public SstPartitioner {
- public:
-  CudescColumnPartitioner(size_t prefix_len, uint64_t min_output_bytes)
-      : prefix_len_(prefix_len), min_output_bytes_(min_output_bytes) {}
-
-  const char* Name() const override { return "CudescColumnPartitioner"; }
-
-  PartitionerResult ShouldPartition(
-      const PartitionerRequest& request) override {
-    if (request.current_output_file_size < min_output_bytes_ ||
-        request.prev_user_key == nullptr ||
-        request.current_user_key == nullptr) {
-      return kNotRequired;
-    }
-    const Slice& previous = *request.prev_user_key;
-    const Slice& current = *request.current_user_key;
-    if (previous.size() < prefix_len_ || current.size() < prefix_len_) {
-      return kNotRequired;
-    }
-    return memcmp(previous.data(), current.data(), prefix_len_) == 0
-               ? kNotRequired
-               : kRequired;
-  }
-
-  bool CanDoTrivialMove(const Slice& smallest_user_key,
-                        const Slice& largest_user_key) override {
-    // Keep an already single-column file movable. Rewriting a file that spans
-    // several columns is what creates the aligned layout.
-    if (smallest_user_key.size() < prefix_len_ ||
-        largest_user_key.size() < prefix_len_) {
-      return true;
-    }
-    return memcmp(smallest_user_key.data(), largest_user_key.data(),
-                  prefix_len_) == 0;
-  }
-
- private:
-  const size_t prefix_len_;
-  const uint64_t min_output_bytes_;
-};
-
-class CudescColumnPartitionerFactory : public SstPartitionerFactory {
- public:
-  CudescColumnPartitionerFactory(size_t prefix_len, uint64_t min_output_bytes)
-      : prefix_len_(prefix_len), min_output_bytes_(min_output_bytes) {}
-
-  const char* Name() const override { return "CudescColumnPartitioner"; }
-
-  std::unique_ptr<SstPartitioner> CreatePartitioner(
-      const SstPartitioner::Context& /*context*/) const override {
-    return std::unique_ptr<SstPartitioner>(
-        new CudescColumnPartitioner(prefix_len_, min_output_bytes_));
-  }
-
- private:
-  const size_t prefix_len_;
-  const uint64_t min_output_bytes_;
-};
 
 uint32_t CudescCuFromKey(const Slice& key) {
   return (static_cast<uint32_t>(static_cast<unsigned char>(key[20])) << 24) |
@@ -649,8 +588,7 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
         db_options.enable_delta_cf_acceleration;
     if (db_options.enable_delta_cf_acceleration &&
         db_options.delta_cf_use_cu_memtable) {
-      selected.memtable_factory = std::make_shared<DeltaCuMemTableFactory>(
-          db_options.delta_cf_cu_fast_index);
+      selected.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
     } else {
       selected.memtable_factory = std::make_shared<SkipListFactory>();
     }
@@ -703,7 +641,10 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
   if (!is_index && !is_cudesc && !bytewise_accelerated_delta &&
       !configured->enable_point_block_index)
     return result;
-  if (bytewise_cudesc && db_options.enable_cudesc_cf_bloom_filter) {
+  const bool cudesc_bloom = bytewise_cudesc &&
+                            db_options.enable_cudesc_cf_acceleration &&
+                            db_options.enable_cudesc_cf_bloom_filter;
+  if (cudesc_bloom) {
     // Whole-key filtering is the exact point-read path (Get / unique check).
     // A fixed 20-byte prefix extractor adds one filter entry per column and
     // lets bounded column scans reject files without reading their index.
@@ -713,14 +654,6 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
       result.prefix_extractor.reset(
           NewFixedPrefixTransform(kCudescColumnPrefixLength));
     }
-  }
-  if (bytewise_cudesc && db_options.enable_cudesc_cf_column_partitioner) {
-    constexpr uint64_t kMinPartitionBytes = 64U << 10;
-    const uint64_t min_output_bytes = std::max<uint64_t>(
-        kMinPartitionBytes, result.target_file_size_base / 4);
-    result.sst_partitioner_factory =
-        std::make_shared<CudescColumnPartitionerFactory>(
-            kCudescColumnPrefixLength, min_output_bytes);
   }
   if (bytewise_cudesc && (db_options.enable_cudesc_cf_cu_fence ||
                           db_options.enable_cudesc_cf_cu_file_route ||
@@ -740,21 +673,10 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
             : (is_cudesc ? db_options.cudesc_cf_cache_index_and_filter_blocks
                          : db_options.delta_cf_cache_index_and_filter_blocks);
   }
-  table_options.enable_data_block_point_hash =
-      db_options.enable_cudesc_cf_data_block_point_hash && bytewise_cudesc &&
-      db_options.enable_cudesc_cf_acceleration;
-  if (bytewise_cudesc && table_options.enable_data_block_point_hash &&
-      table_options.block_restart_interval > 2) {
-    // The persisted point hash stores the exact entry offset. It pays off only
-    // when the entry can be decoded without scanning a long prefix-compressed
-    // restart interval: with interval 2 the candidate is at most one entry
-    // away, while interval 16 makes the hash probe pure overhead. Measured on
-    // cudesc: interval 2 + hash is +12% point Gets vs interval 16 without it,
-    // with bounded-scan throughput within noise. This only affects new SSTs
-    // written while the point-hash switch is enabled.
-    table_options.block_restart_interval = 2;
-  }
-  if (is_index && (db_options.enable_index_cf_l0_filter_first ||
+  table_options.enable_data_block_point_hash = false;
+  const bool index_l0_filter_first = db_options.enable_index_cf_acceleration &&
+                                     db_options.enable_index_cf_l0_filter_first;
+  if (is_index && (index_l0_filter_first ||
                    db_options.enable_index_cf_scan_resident_l0_metadata)) {
     // The L0 filter-first point path probes the same per-file filter for every
     // overlapping file, and a short scan seeks every overlapping L0 table on
@@ -774,7 +696,7 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
     table_options.index_shortening =
         BlockBasedTableOptions::IndexShorteningMode::kNoShortening;
   }
-  if (bytewise_cudesc && db_options.enable_cudesc_cf_bloom_filter) {
+  if (cudesc_bloom) {
     table_options.whole_key_filtering = true;
     if (!table_options.filter_policy) {
       table_options.filter_policy.reset(NewBloomFilterPolicy(10, false));

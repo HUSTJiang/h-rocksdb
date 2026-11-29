@@ -609,8 +609,11 @@ class Simulation {
         const auto* table =
             actual.table_factory->GetOptions<BlockBasedTableOptions>();
         Require(table && table->filter_policy, "Bloom filter missing");
-        Require(!table->whole_key_filtering,
-                "table whole-key filtering does not match access config");
+        const bool cudesc_bloom = cf == kCudesc &&
+                                  options.enable_cudesc_cf_acceleration &&
+                                  options.enable_cudesc_cf_bloom_filter;
+        Require(table->whole_key_filtering == cudesc_bloom,
+                "table whole-key filtering does not match effective CF options");
         Require(actual.comparator ==
                     (cf == kIndex ? &comparator : BytewiseComparator()),
                 "comparator mismatch");

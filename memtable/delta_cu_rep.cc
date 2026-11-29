@@ -498,204 +498,6 @@ struct Cu {
 };
 using CuList = InlineSkipList<CuCompare>;
 
-// D-CFI mem: a bounded, sharded forward index from the full 16-byte CU prefix
-// to the canonical Cu owned by cus_. This is deliberately not a second source
-// of truth: entries never grant absence, CUs are never removed before rep
-// destruction, and every miss or rejection falls back to the ordered list.
-// Shards are lock-protected open-addressing tables. Growth happens under the
-// shard lock and stops at a hard slot budget, leaving partial coverage rather
-// than unbounded metadata. Readers copy the stable Cu* out and release the
-// lock before entering CU/ReadState/consume paths.
-class MemCuFastIndex {
- public:
-  static constexpr size_t kShards = 64;
-  static constexpr size_t kInitialSlotsPerShard = 8;
-  static constexpr size_t kMinSlotsPerShard = 4;
-  static constexpr size_t kMaxLoadPercent = 75;
-
-  MemCuFastIndex(bool enabled, size_t max_slots, DeltaMetadataBudget* budget)
-      : enabled_(enabled),
-        max_slots_(std::max(max_slots, kShards * kMinSlotsPerShard)), budget_(budget) {}
-
-  bool enabled() const { return enabled_; }
-
-  const Cu* Find(const char* prefix) const {
-    if (!enabled_ || prefix == nullptr) return nullptr;
-    const uint64_t hash = Hash64(prefix, sizeof(Cu::prefix));
-    const Shard& shard = shards_[ShardOf(hash)];
-    std::lock_guard<SpinMutex> lock(shard.mutex);
-    ++shard.lookups;
-    const Cu* found = FindLocked(shard, prefix, hash);
-    if (found) {
-      ++shard.hits;
-    } else {
-      ++shard.misses;
-    }
-    return found;
-  }
-
-  // Publish only the winner of cus_.InsertConcurrently. A duplicate/no-op or a
-  // full shard returns false; the caller keeps using the canonical Cu.
-  bool Insert(Cu* cu) {
-    if (!enabled_ || cu == nullptr) return false;
-    const uint64_t hash = Hash64(cu->prefix, sizeof(Cu::prefix));
-    Shard& shard = shards_[ShardOf(hash)];
-    std::lock_guard<SpinMutex> lock(shard.mutex);
-    if (FindLocked(shard, cu->prefix, hash) != nullptr) return false;
-    if (shard.slots == nullptr) {
-      const size_t initial = std::min(
-          kInitialSlotsPerShard,
-          std::max(kMinSlotsPerShard, max_slots_ / kShards));
-      if (!Allocate(shard, initial)) {
-        ++shard.rejected;
-        return false;
-      }
-    }
-    if ((shard.count + 1) * 100 >= shard.capacity * kMaxLoadPercent) {
-      const size_t per_shard_limit =
-          std::max(kMinSlotsPerShard, max_slots_ / kShards);
-      const size_t next = std::min(shard.capacity * 2, per_shard_limit);
-      if (next > shard.capacity && Grow(shard, next)) {
-        // The table now has room for this insert.
-      } else {
-        ++shard.rejected;
-        return false;
-      }
-    }
-    InsertLocked(shard, cu, hash);
-    ++shard.inserts;
-    return true;
-  }
-
-  // TLS hits never reach the shard tables, so keep their counters in a small
-  // per-cache-slot array. This avoids a single contended counter on the hot
-  // per-caller cache path while still allowing exact aggregate reporting.
-  void CountTlsHit(size_t slot) const {
-    if (!enabled_) return;
-    tls_hits_[slot].value.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  void FillStats(MemTableRep::DeltaCuIndexStats* stats) const {
-    uint64_t lookups = 0, hits = 0, misses = 0, inserts = 0, rejected = 0;
-    uint64_t grows = 0, tls_hits = 0;
-    for (const auto& shard : shards_) {
-      std::lock_guard<SpinMutex> lock(shard.mutex);
-      lookups += shard.lookups;
-      hits += shard.hits;
-      misses += shard.misses;
-      inserts += shard.inserts;
-      rejected += shard.rejected;
-      grows += shard.grows;
-    }
-    for (const auto& counter : tls_hits_) {
-      tls_hits += counter.value.load(std::memory_order_relaxed);
-    }
-    stats->tls_hits = tls_hits;
-    stats->hash_lookups = lookups;
-    stats->hash_hits = hits;
-    stats->hash_misses = misses;
-    stats->hash_inserts = inserts;
-    stats->hash_insert_rejected = rejected;
-    stats->hash_grows = grows;
-    stats->hash_slots = allocated_slots_.load(std::memory_order_relaxed);
-    stats->hash_bytes = stats->hash_slots * sizeof(Cu*);
-  }
-
-  size_t AllocatedBytes() const {
-    return allocated_slots_.load(std::memory_order_relaxed) * sizeof(Cu*);
-  }
-
- private:
-  struct alignas(64) TlsHitCounter {
-    std::atomic<uint64_t> value{0};
-  };
-  struct alignas(64) Shard {
-    mutable SpinMutex mutex;
-    std::unique_ptr<Cu*[]> slots;
-    size_t capacity = 0;
-    size_t count = 0;
-    mutable uint64_t lookups = 0;
-    mutable uint64_t hits = 0;
-    mutable uint64_t misses = 0;
-    mutable uint64_t inserts = 0;
-    mutable uint64_t rejected = 0;
-    mutable uint64_t grows = 0;
-  };
-
-  static size_t ShardOf(uint64_t hash) {
-    return static_cast<size_t>(hash >> 32) & (kShards - 1);
-  }
-
-  static const Cu* FindLocked(const Shard& shard, const char* prefix,
-                              uint64_t hash) {
-    if (shard.slots == nullptr) return nullptr;
-    const size_t mask = shard.capacity - 1;
-    for (size_t probe = 0; probe < shard.capacity; ++probe) {
-      const Cu* candidate = shard.slots[(hash + probe) & mask];
-      if (candidate == nullptr) return nullptr;
-      if (memcmp(candidate->prefix, prefix, sizeof(Cu::prefix)) == 0) {
-        return candidate;
-      }
-    }
-    return nullptr;
-  }
-
-  static void InsertLocked(Shard& shard, Cu* cu, uint64_t hash) {
-    const size_t mask = shard.capacity - 1;
-    size_t index = hash & mask;
-    while (shard.slots[index] != nullptr) index = (index + 1) & mask;
-    shard.slots[index] = cu;
-    ++shard.count;
-  }
-
-  bool Allocate(Shard& shard, size_t capacity) {
-    auto slots = std::make_unique<Cu*[]>(capacity);
-    if (!ReserveSlots(capacity)) return false;
-    shard.slots = std::move(slots);
-    shard.capacity = capacity;
-    return true;
-  }
-
-  bool Grow(Shard& shard, size_t capacity) {
-    auto next = std::make_unique<Cu*[]>(capacity);
-    if (!ReserveSlots(capacity - shard.capacity)) return false;
-    const size_t mask = capacity - 1;
-    for (size_t slot = 0; slot < shard.capacity; ++slot) {
-      Cu* cu = shard.slots[slot];
-      if (cu == nullptr) continue;
-      size_t index = Hash64(cu->prefix, sizeof(Cu::prefix)) & mask;
-      while (next[index] != nullptr) index = (index + 1) & mask;
-      next[index] = cu;
-    }
-    shard.slots = std::move(next);
-    shard.capacity = capacity;
-    ++shard.grows;
-    return true;
-  }
-
-  // Reserve a global slot delta atomically so concurrent shard growth cannot
-  // overshoot the per-rep budget.
-  bool ReserveSlots(size_t delta) {
-    size_t current = allocated_slots_.load(std::memory_order_relaxed);
-    for (;;) {
-      if (current > max_slots_ || delta > max_slots_ - current) return false;
-      if (allocated_slots_.compare_exchange_weak(
-              current, current + delta, std::memory_order_relaxed,
-              std::memory_order_relaxed)) {
-        budget_->Reserve(delta * sizeof(Cu*));
-        return true;
-      }
-    }
-  }
-
-  const bool enabled_;
-  const size_t max_slots_;
-  DeltaMetadataBudget* budget_;
-  std::array<Shard, kShards> shards_{};
-  std::atomic<size_t> allocated_slots_{0};
-  mutable std::array<TlsHitCounter, kCuCacheSlots> tls_hits_{};
-};
-
 constexpr uint16_t kConsumeInstall = 0x8000;
 constexpr uint16_t kBatchInstall = 0x4000;
 constexpr uint16_t kInlineInstall = 0x2000;
@@ -753,12 +555,9 @@ static_assert(sizeof(Install) <=
 
 class DeltaCuRep final : public MemTableRep {
  public:
-  DeltaCuRep(const KeyComparator& cmp, Allocator* allocator,
-             bool mem_cu_fast_index = false,
-             size_t max_fast_index_slots = size_t{1} << 18)
+  DeltaCuRep(const KeyComparator& cmp, Allocator* allocator)
       : MemTableRep(allocator),
         cmp_(cmp),
-        cu_fast_index_(mem_cu_fast_index, max_fast_index_slots, &metadata_budget_),
         cus_(CuCompare(), allocator),
         read_arena_(4096, nullptr),
         read_cus_(CuCompare(), &read_arena_) {
@@ -1258,7 +1057,7 @@ class DeltaCuRep final : public MemTableRep {
   size_t MetadataBytes() const {
     return sizeof(DeltaCuRep) - Arena::kInlineSize + read_arena_.MemoryAllocatedBytes() +
         read_state_bytes_.load(std::memory_order_relaxed) +
-        lifecycle_bytes_.load(std::memory_order_relaxed) + cu_fast_index_.AllocatedBytes();
+        lifecycle_bytes_.load(std::memory_order_relaxed);
   }
   void SetWriteBufferManager(WriteBufferManager* manager) override {
     metadata_budget_.Attach(manager);
@@ -2908,11 +2707,6 @@ class DeltaCuRep final : public MemTableRep {
     stats.reclaimed_payload_entries = ReclaimedDeltaEntries();
     stats.reclaimed_payload_bytes = ReclaimedDeltaBytes();
     stats.reusable_payload_bytes = ReusableDeltaPayloadBytes();
-    stats.skiplist_lookups =
-        skiplist_lookups_.load(std::memory_order_relaxed);
-    stats.skiplist_hits = skiplist_hits_.load(std::memory_order_relaxed);
-    stats.cu_creates = cu_creates_.load(std::memory_order_relaxed);
-    cu_fast_index_.FillStats(&stats);
     CuList::Iterator cu(&cus_);
     for (cu.SeekToFirst(); cu.Valid(); cu.Next()) {
       const auto* state = reinterpret_cast<const Cu*>(cu.key());
@@ -3284,28 +3078,13 @@ class DeltaCuRep final : public MemTableRep {
     auto& cache = caches[cache_slot];
     if (cache.id == read_id_ && cache.cu != nullptr &&
         memcmp(cache.cu->prefix, key.data(), 16) == 0) {
-      cu_fast_index_.CountTlsHit(cache_slot);
       return cache.cu;
-    }
-    const bool fast_index = cu_fast_index_.enabled();
-    if (fast_index) {
-      if (const Cu* indexed = cu_fast_index_.Find(key.data())) {
-        cache.id = read_id_;
-        cache.cu = indexed;
-        return indexed;
-      }
-    }
-    if (fast_index) {
-      skiplist_lookups_.fetch_add(1, std::memory_order_relaxed);
     }
     CuList::Iterator iter(&cus_);
     iter.Seek(key.data());
     const Cu* result = nullptr;
     if (iter.Valid() && memcmp(iter.key(), key.data(), 16) == 0) {
       result = reinterpret_cast<const Cu*>(iter.key());
-      if (fast_index) {
-        skiplist_hits_.fetch_add(1, std::memory_order_relaxed);
-      }
     }
     cache.id = read_id_;
     cache.cu = result;
@@ -3326,27 +3105,13 @@ class DeltaCuRep final : public MemTableRep {
     auto& cache = caches[cache_slot];
     if (cache.id == read_id_ && cache.cu &&
         memcmp(cache.cu->prefix, key, 16) == 0) {
-      cu_fast_index_.CountTlsHit(cache_slot);
       return cache.cu;
-    }
-    const bool fast_index = cu_fast_index_.enabled();
-    if (fast_index) {
-      if (const Cu* indexed = cu_fast_index_.Find(key)) {
-        cache = {read_id_, const_cast<Cu*>(indexed)};
-        return const_cast<Cu*>(indexed);
-      }
-    }
-    if (fast_index) {
-      skiplist_lookups_.fetch_add(1, std::memory_order_relaxed);
     }
     CuList::Iterator i(&cus_);
     i.Seek(key);
     Cu* cu;
     if (i.Valid() && memcmp(i.key(), key, 16) == 0) {
       cu = const_cast<Cu*>(reinterpret_cast<const Cu*>(i.key()));
-      if (fast_index) {
-        skiplist_hits_.fetch_add(1, std::memory_order_relaxed);
-      }
     } else {
       // Allocate and publish independently: first writes to different CUs
       // must not serialize on one creation lock. Concurrent insertion
@@ -3356,23 +3121,11 @@ class DeltaCuRep final : public MemTableRep {
       memcpy(candidate->prefix, key, 16);
       if (cus_.InsertConcurrently(reinterpret_cast<char*>(candidate))) {
         cu = candidate;
-        if (fast_index) {
-          cu_creates_.fetch_add(1, std::memory_order_relaxed);
-        }
       } else {
         i.Seek(key);
         assert(i.Valid() && memcmp(i.key(), key, 16) == 0);
         cu = const_cast<Cu*>(reinterpret_cast<const Cu*>(i.key()));
-        if (fast_index) {
-          skiplist_hits_.fetch_add(1, std::memory_order_relaxed);
-        }
       }
-    }
-    // Publish only after the ordered list has made this Cu canonical. A
-    // rejected/saturated shard is a partial index, never a correctness issue.
-    if (fast_index) {
-      const bool inserted = cu_fast_index_.Insert(cu);
-      (void)inserted;
     }
     cache = {read_id_, cu};
     return cu;
@@ -3541,9 +3294,6 @@ class DeltaCuRep final : public MemTableRep {
   DeltaMetadataBudget metadata_budget_;
   std::atomic<size_t> read_state_bytes_{0}, lifecycle_bytes_{0}, read_arena_charged_{0};
   const KeyComparator& cmp_;
-  // Heap slots are counted by ApproximateMemoryUsage; canonical CUs still
-  // belong to the original memtable allocator.
-  MemCuFastIndex cu_fast_index_;
   CuList cus_;
   // Stable consume encodings and their directory are counted in the same
   // write-buffer capacity as payload. Generation nodes are charged until their
@@ -3561,17 +3311,13 @@ class DeltaCuRep final : public MemTableRep {
   // normal insertions pay a shared read rather than a contended atomic RMW.
   std::atomic<bool> has_data_{false};
   std::atomic<bool> has_consume_{false};
-  mutable std::atomic<uint64_t> skiplist_lookups_{0};
-  mutable std::atomic<uint64_t> skiplist_hits_{0};
-  mutable std::atomic<uint64_t> cu_creates_{0};
 };
 }  // namespace
 
 MemTableRep* DeltaCuMemTableFactory::CreateMemTableRep(
     const MemTableRep::KeyComparator& cmp, Allocator* allocator,
     const SliceTransform*, Logger*) {
-  return new DeltaCuRep(cmp, allocator, mem_cu_fast_index_,
-                        max_fast_index_slots_);
+  return new DeltaCuRep(cmp, allocator);
 }
 Status DeltaCuMemTableFactory::ValidateOptions(
     const DBOptions&, const ColumnFamilyOptions& cf) const {

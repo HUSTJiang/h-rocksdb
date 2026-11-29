@@ -121,18 +121,14 @@ struct ImmutableDBOptions {
   bool index_cf_cache_index_and_filter_blocks;
   bool enable_delta_cf_acceleration;
   bool delta_cf_use_cu_memtable;
-  bool delta_cf_cu_fast_index;
   bool delta_cf_cache_index_and_filter_blocks;
   bool enable_cudesc_cf_acceleration;
   bool cudesc_cf_cache_index_and_filter_blocks;
   bool enable_cudesc_cf_bloom_filter;
-  bool enable_cudesc_cf_column_partitioner;
   bool enable_cudesc_cf_cu_fence;
   bool enable_cudesc_cf_cu_file_route;
   bool enable_cudesc_cf_cu_block_route;
-  bool enable_index_cudesc_l0_interval_route;
   bool enable_index_cudesc_level_route;
-  bool enable_cudesc_cf_data_block_point_hash;
   bool enable_cudesc_cf_latest_value_cache;
   size_t cudesc_cf_latest_value_cache_bytes;
   bool enable_index_cf_l0_filter_first;

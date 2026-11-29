@@ -97,11 +97,11 @@ bool Validate(const Slice& key, const Slice& value, unsigned value_bytes) {
   return true;
 }
 
-Options MakeOptions(bool accelerate, bool bloom, bool l0_route,
-                    bool level_route, bool partitioner, bool cache_metadata,
-                    bool cu_fence, bool file_route, bool block_route,
+Options MakeOptions(bool accelerate, bool bloom, bool level_route,
+                    bool cache_metadata, bool cu_fence, bool file_route,
+                    bool block_route,
                     size_t write_buffer_mb, size_t target_mb, size_t cache_mb,
-                    unsigned block_restart_interval, bool point_hash,
+                    unsigned block_restart_interval,
                     bool whole_key_filter, bool auto_compaction,
                     bool hyperclock_cache, bool force_lru,
                     int cache_shard_bits) {
@@ -111,14 +111,11 @@ Options MakeOptions(bool accelerate, bool bloom, bool l0_route,
   options.comparator = BytewiseComparator();
   options.enable_cudesc_cf_acceleration = accelerate;
   options.enable_cudesc_cf_bloom_filter = bloom;
-  options.enable_cudesc_cf_column_partitioner = partitioner;
   options.enable_cudesc_cf_cu_fence = cu_fence;
   options.enable_cudesc_cf_cu_file_route = file_route;
   options.enable_cudesc_cf_cu_block_route = block_route;
   options.cudesc_cf_cache_index_and_filter_blocks = cache_metadata;
-  options.enable_index_cudesc_l0_interval_route = l0_route;
   options.enable_index_cudesc_level_route = level_route;
-  options.enable_cudesc_cf_data_block_point_hash = point_hash;
   options.disable_auto_compactions = !auto_compaction;
   options.write_buffer_size = write_buffer_mb << 20;
   options.target_file_size_base = target_mb << 20;
@@ -171,14 +168,11 @@ struct Config {
   bool bloom = false;
   bool accelerate = true;
   bool whole_key_filter = false;
-  bool l0_route = false;
   bool level_route = false;
-  bool partitioner = false;
   bool cache_metadata = false;
   bool cu_fence = false;
   bool file_route = false;
   bool block_route = false;
-  bool point_hash = false;
   bool column_major = false;
   bool skewed = false;
   bool compact = false;
@@ -205,10 +199,10 @@ void ApplyLatestValueCache(Options* options, const Config& c) {
 
 void Prepare(const Config& c) {
   Options options =
-      MakeOptions(c.accelerate, c.bloom, c.l0_route, c.level_route,
-                  c.partitioner, c.cache_metadata, c.cu_fence, c.file_route,
+      MakeOptions(c.accelerate, c.bloom, c.level_route, c.cache_metadata,
+                  c.cu_fence, c.file_route,
                   c.block_route, c.write_buffer_mb, c.target_mb, c.cache_mb,
-                  c.block_restart_interval, c.point_hash,
+                  c.block_restart_interval,
                   c.whole_key_filter, c.auto_compaction,
                   c.hyperclock_cache, c.force_lru, c.cache_shard_bits);
   ApplyLatestValueCache(&options, c);
@@ -342,10 +336,10 @@ void Prepare(const Config& c) {
 
 void RunReads(const Config& c) {
   Options options =
-      MakeOptions(c.accelerate, c.bloom, c.l0_route, c.level_route,
-                  c.partitioner, c.cache_metadata, c.cu_fence, c.file_route,
+      MakeOptions(c.accelerate, c.bloom, c.level_route, c.cache_metadata,
+                  c.cu_fence, c.file_route,
                   c.block_route, c.write_buffer_mb, c.target_mb, c.cache_mb,
-                  c.block_restart_interval, c.point_hash,
+                  c.block_restart_interval,
                   c.whole_key_filter, c.auto_compaction,
                   c.hyperclock_cache, c.force_lru, c.cache_shard_bits);
   ApplyLatestValueCache(&options, c);
@@ -634,12 +628,8 @@ int main(int argc, char** argv) {
       c.hyperclock_cache = number() != 0;
     } else if (name == "force_lru") {
       c.force_lru = number() != 0;
-    } else if (name == "l0_route") {
-      c.l0_route = number() != 0;
     } else if (name == "level_route") {
       c.level_route = number() != 0;
-    } else if (name == "partitioner") {
-      c.partitioner = number() != 0;
     } else if (name == "cache_metadata") {
       c.cache_metadata = number() != 0;
     } else if (name == "cu_fence") {
@@ -648,8 +638,6 @@ int main(int argc, char** argv) {
       c.file_route = number() != 0;
     } else if (name == "block_route") {
       c.block_route = number() != 0;
-    } else if (name == "point_hash") {
-      c.point_hash = number() != 0;
     } else if (name == "column_major") {
       c.column_major = number() != 0;
     } else if (name == "skewed") {

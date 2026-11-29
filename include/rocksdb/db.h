@@ -997,15 +997,9 @@ class DB {
     static const std::string kNumImmutableMemTable;
 
     //  "rocksdb.delta-cu-index-stats" - returns a JSON object with the
-    //      observational counters of the optional Delta CU memtable fast
-    //      index. Aggregates the active and immutable memtables of the
-    //      "delta" CF. Returns false for other column families.
+    //      consume and memory statistics from the active and immutable
+    //      memtables of the "delta" CF. Returns false for other column families.
     static const std::string kDeltaCuIndexStats;
-
-    //  "rocksdb.l0-interval-route-stats" - returns a JSON object describing the
-    //      current Version's optional multi-run L0 view for the "index" and
-    //      "cudesc" column families. Returns false for other column families.
-    static const std::string kL0IntervalRouteStats;
 
     //  "rocksdb.num-immutable-mem-table-flushed" - returns number of immutable
     //      memtables that have already been flushed.

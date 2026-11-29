@@ -74,6 +74,11 @@ static int RegisterSstPartitionerFactories(ObjectLibrary& library,
 Status SstPartitionerFactory::CreateFromString(
     const ConfigOptions& options, const std::string& value,
     std::shared_ptr<SstPartitionerFactory>* result) {
+  // Older CUDesc OPTIONS files persisted the derived partitioner by name.
+  if (value == "CudescColumnPartitioner") {
+    result->reset();
+    return Status::OK();
+  }
   static std::once_flag once;
   std::call_once(once, [&]() {
     RegisterSstPartitionerFactories(*(ObjectLibrary::Default().get()), "");

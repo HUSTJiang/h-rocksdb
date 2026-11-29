@@ -1502,8 +1502,8 @@ struct DBOptions {
   // Internal ownership of the DB-private Env; not a serialized option.
   std::shared_ptr<Env> sst_tiering_env_guard;
 
-  // Only controls building/using the optional SST point-block index for CF
-  // named "index". Metadata placement is controlled independently.
+  // Controls Index CF fast paths, including the optional SST point-block
+  // index and L0 filter-first reads. CF metadata placement is independent.
   bool enable_index_cf_acceleration = true;
   // false: reader owns metadata; true: metadata is evictable in block cache.
   bool index_cf_cache_index_and_filter_blocks = false;
@@ -1513,11 +1513,6 @@ struct DBOptions {
   bool enable_delta_cf_acceleration = true;
   // Only used when Delta acceleration is enabled. False selects SkipList.
   bool delta_cf_use_cu_memtable = true;
-  // Enables the bounded sharded CU fast index inside the Delta CU memtable.
-  // Only used when Delta acceleration and the CU memtable are enabled. Default
-  // false; fixed for the lifetime of an open database. This is an advisory
-  // lookup layer only and never changes visibility or ownership.
-  bool delta_cf_cu_fast_index = false;
   // false keeps filter and index blocks resident in table readers.
   bool delta_cf_cache_index_and_filter_blocks = false;
 
@@ -1529,15 +1524,9 @@ struct DBOptions {
   // prefix extractor is configured, over the 20-byte column prefix. Point
   // reads use the exact key; column range scans can then use the prefix.
   // Keys shorter than 20 bytes are outside the prefix domain and keep the
-  // unfiltered path. Only affects newly built SSTs. Default false; fixed for
-  // the lifetime of an open database.
-  bool enable_cudesc_cf_bloom_filter = false;
-  // Splits cudesc compaction output at 20-byte column-prefix boundaries once
-  // the current output has reached a bounded fraction of the target file
-  // size. This gives each column a compact set of files for point and column
-  // scans without creating tiny files. Only affects future compactions.
-  // Default false; fixed for the lifetime of an open database.
-  bool enable_cudesc_cf_column_partitioner = false;
+  // unfiltered path. Requires CUDesc acceleration and affects newly built
+  // SSTs. Default true; fixed for the lifetime of an open database.
+  bool enable_cudesc_cf_bloom_filter = true;
   // Records the minimum and maximum CU number present in each cudesc SST as
   // table properties. Point Gets use the conservative [min_cu, max_cu] fence
   // to skip files before their Bloom/index blocks are touched. Missing or
@@ -1551,21 +1540,13 @@ struct DBOptions {
   // keys and malformed properties remain on the original candidate path.
   // Default false; fixed for the lifetime of an open database.
   bool enable_cudesc_cf_cu_file_route = false;
-  // Builds a resident per-SST data-block CU directory from the INDEX block
-  // when cudesc index/filter metadata is cached. Point Gets then obtain the
-  // candidate data block directly instead of seeking the INDEX block; when the
-  // index is pinned in the reader, the ordinary path is already cheaper and
-  // the directory is not built. New cudesc SSTs use full index keys while this
-  // is enabled. Files with shortened/malformed index keys or range deletions
-  // fall back to the ordinary index path. Default false; fixed for the
-  // lifetime of an open database.
+  // Builds a per-SST data-block CU directory from the INDEX block, whether
+  // the INDEX is cache-managed or owned by the table reader. Point Gets can
+  // use the directory to locate candidate data blocks directly. New cudesc
+  // SSTs use full index keys. Files with shortened or malformed index keys
+  // or range deletions use the ordinary index path. Default false; fixed
+  // for the lifetime of an open database.
   bool enable_cudesc_cf_cu_block_route = false;
-
-  // Builds an immutable L0 file-interval route for accelerated index/cudesc
-  // point lookups and bounded scans. Only used when the corresponding CF
-  // acceleration is enabled and the user comparator has no timestamp. Default
-  // false; fixed for the lifetime of an open database.
-  bool enable_index_cudesc_l0_interval_route = false;
 
   // Builds immutable radix routes over complete file bounds for sorted L1+
   // levels. A query first narrows to a small file interval using the packed
@@ -1573,16 +1554,6 @@ struct DBOptions {
   // route is advisory and always falls back to FileIndexer/binary search.
   // Default false; fixed for the lifetime of an open database.
   bool enable_index_cudesc_level_route = false;
-
-  // Writes an exact-entry point hash into each cudesc data block. A point
-  // lookup jumps from the full key hash directly to the candidate entry
-  // offset, then verifies the complete key. This only pays off when the entry
-  // is close to a restart point, so new cudesc SSTs are written with
-  // block_restart_interval capped at 2 while this switch is on (an explicit
-  // larger user value is ignored); the index CF keeps the configured interval
-  // and its ordinary block search. Default false; fixed for the lifetime of
-  // an open database.
-  bool enable_cudesc_cf_data_block_point_hash = false;
 
   // Cudesc CF: bounded, sharded latest-value cache consulted only after the
   // memtable misses. It uses the same Version-scoped, latest-only gates as the
@@ -1597,11 +1568,11 @@ struct DBOptions {
   // Index CF: before opening an L0 file during a point lookup, consult only
   // that file's existing Bloom/prefix filter. A negative answer skips the
   // whole table Get; a positive answer lets the subsequent Get skip the
-  // duplicate filter probe. Only applies to latest-version point Gets, L0,
-  // files without range deletions, and when at least
-  // index_cf_l0_filter_first_min_files L0 files exist. Default false; fixed
+  // duplicate filter probe. Requires Index acceleration and applies to L0
+  // files without range deletions when at least
+  // index_cf_l0_filter_first_min_files L0 files exist. Default true; fixed
   // for the lifetime of an open database.
-  bool enable_index_cf_l0_filter_first = false;
+  bool enable_index_cf_l0_filter_first = true;
   size_t index_cf_l0_filter_first_min_files = 8;
 
   // Index CF: bounded, sharded latest-value cache consulted only after the

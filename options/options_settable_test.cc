@@ -123,6 +123,9 @@ TEST_F(OptionsSettableTest, IndexCFIndependentOptionsRoundTrip) {
       "index_cf_cache_index_and_filter_blocks="
       "true;enable_delta_cf_acceleration=false;delta_cf_use_cu_memtable=false;"
       "delta_cf_cu_fast_index=true;"
+      "enable_cudesc_cf_data_block_point_hash=true;"
+      "enable_cudesc_cf_column_partitioner=true;"
+      "enable_index_cudesc_l0_interval_route=true;"
       "delta_cf_cache_index_and_filter_blocks=true;"
       "enable_cudesc_cf_acceleration=false;"
       "cudesc_cf_cache_index_and_filter_blocks=true;"
@@ -132,24 +135,37 @@ TEST_F(OptionsSettableTest, IndexCFIndependentOptionsRoundTrip) {
   ASSERT_TRUE(parsed.index_cf_cache_index_and_filter_blocks);
   ASSERT_FALSE(parsed.enable_delta_cf_acceleration);
   ASSERT_FALSE(parsed.delta_cf_use_cu_memtable);
-  ASSERT_TRUE(parsed.delta_cf_cu_fast_index);
   ASSERT_TRUE(parsed.delta_cf_cache_index_and_filter_blocks);
   ASSERT_FALSE(parsed.enable_cudesc_cf_acceleration);
   ASSERT_TRUE(parsed.cudesc_cf_cache_index_and_filter_blocks);
   ASSERT_TRUE(parsed.enable_index_cf_scan_resident_l0_metadata);
   std::string serialized;
   ASSERT_OK(GetStringFromDBOptions(config, parsed, &serialized));
+  EXPECT_EQ(serialized.find("delta_cf_cu_fast_index"), std::string::npos);
+  EXPECT_EQ(serialized.find("enable_cudesc_cf_data_block_point_hash"),
+            std::string::npos);
+  EXPECT_EQ(serialized.find("enable_cudesc_cf_column_partitioner"),
+            std::string::npos);
+  EXPECT_EQ(serialized.find("enable_index_cudesc_l0_interval_route"),
+            std::string::npos);
   DBOptions roundtrip;
   ASSERT_OK(GetDBOptionsFromString(config, input, serialized, &roundtrip));
   ASSERT_FALSE(roundtrip.enable_index_cf_acceleration);
   ASSERT_TRUE(roundtrip.index_cf_cache_index_and_filter_blocks);
   ASSERT_FALSE(roundtrip.enable_delta_cf_acceleration);
   ASSERT_FALSE(roundtrip.delta_cf_use_cu_memtable);
-  ASSERT_TRUE(roundtrip.delta_cf_cu_fast_index);
   ASSERT_TRUE(roundtrip.delta_cf_cache_index_and_filter_blocks);
   ASSERT_FALSE(roundtrip.enable_cudesc_cf_acceleration);
   ASSERT_TRUE(roundtrip.cudesc_cf_cache_index_and_filter_blocks);
   ASSERT_TRUE(roundtrip.enable_index_cf_scan_resident_l0_metadata);
+}
+
+TEST_F(OptionsSettableTest, LegacyCudescPartitionerOptions) {
+  ColumnFamilyOptions base, parsed;
+  ASSERT_OK(GetColumnFamilyOptionsFromString(
+      ConfigOptions{}, base, "sst_partitioner_factory=CudescColumnPartitioner",
+      &parsed));
+  ASSERT_EQ(nullptr, parsed.sst_partitioner_factory);
 }
 
 TEST_F(OptionsSettableTest, BlockBasedTableOptionsAllFieldsSettable) {

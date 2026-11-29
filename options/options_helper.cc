@@ -65,7 +65,6 @@ DBOptions BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
       immutable_db_options.enable_delta_cf_acceleration;
   options.delta_cf_use_cu_memtable =
       immutable_db_options.delta_cf_use_cu_memtable;
-  options.delta_cf_cu_fast_index = immutable_db_options.delta_cf_cu_fast_index;
   options.delta_cf_cache_index_and_filter_blocks =
       immutable_db_options.delta_cf_cache_index_and_filter_blocks;
   options.enable_cudesc_cf_acceleration =
@@ -74,20 +73,14 @@ DBOptions BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
       immutable_db_options.cudesc_cf_cache_index_and_filter_blocks;
   options.enable_cudesc_cf_bloom_filter =
       immutable_db_options.enable_cudesc_cf_bloom_filter;
-  options.enable_cudesc_cf_column_partitioner =
-      immutable_db_options.enable_cudesc_cf_column_partitioner;
   options.enable_cudesc_cf_cu_fence =
       immutable_db_options.enable_cudesc_cf_cu_fence;
   options.enable_cudesc_cf_cu_file_route =
       immutable_db_options.enable_cudesc_cf_cu_file_route;
   options.enable_cudesc_cf_cu_block_route =
       immutable_db_options.enable_cudesc_cf_cu_block_route;
-  options.enable_index_cudesc_l0_interval_route =
-      immutable_db_options.enable_index_cudesc_l0_interval_route;
   options.enable_index_cudesc_level_route =
       immutable_db_options.enable_index_cudesc_level_route;
-  options.enable_cudesc_cf_data_block_point_hash =
-      immutable_db_options.enable_cudesc_cf_data_block_point_hash;
   options.enable_cudesc_cf_latest_value_cache =
       immutable_db_options.enable_cudesc_cf_latest_value_cache;
   options.cudesc_cf_latest_value_cache_bytes =

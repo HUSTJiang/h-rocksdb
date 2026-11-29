@@ -236,6 +236,7 @@ def summarize(path):
             if seq > record["sequence"]:
                 crossed[cu] = max(at_ms, record["commit_ms"])
                 break
+    result["consume_commit_to_sampled_frontier_count"] = len(crossed)
     result["consume_commit_to_sampled_frontier_p50_ms"] = percentile(
         [at_ms - consumes[cu]["commit_ms"] for cu, at_ms in crossed.items()], 0.5
     )
@@ -350,10 +351,12 @@ def summarize(path):
     result["cover_commit_to_unlink_count"] = len(unlink_delays)
     result["cover_commit_to_unlink_p50_ms"] = percentile(unlink_delays, 0.5)
     result["cover_commit_to_unlink_p95_ms"] = percentile(unlink_delays, 0.95)
+    result["cover_commit_to_sampled_release_count"] = len(release_delays)
     result["cover_commit_to_sampled_release_p50_ms"] = percentile(release_delays, 0.5)
     result["cover_commit_to_sampled_release_p95_ms"] = percentile(release_delays, 0.95)
     result["sampled_frontier_to_unlink_p50_ms"] = percentile(after_frontier_delays, 0.5)
     result["sampled_frontier_to_unlink_p95_ms"] = percentile(after_frontier_delays, 0.95)
+    result["sampled_frontier_to_release_count"] = len(frontier_release_delays)
     result["sampled_frontier_to_release_p50_ms"] = percentile(frontier_release_delays, 0.5)
     result["sampled_frontier_to_release_p95_ms"] = percentile(frontier_release_delays, 0.95)
     result["partial_files_unlinked"] = len(partial_unlink_delays)

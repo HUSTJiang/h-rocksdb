@@ -3260,6 +3260,7 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
   // filter is not queried twice.
   const bool index_l0_filter_first =
       cfd_ != nullptr && cfd_->GetName() == "index" &&
+      cfd_->ioptions()->enable_index_cf_acceleration &&
       cfd_->ioptions()->enable_index_cf_l0_filter_first &&
       storage_info_.num_non_empty_levels() > 0 &&
       storage_info_.LevelFilesBrief(0).num_files >=
@@ -4165,7 +4166,7 @@ void VersionStorageInfo::GenerateLevelFilesBrief() {
 void VersionStorageInfo::PrepareForVersionAppend(
     const ImmutableOptions& immutable_options,
     const MutableCFOptions& mutable_cf_options, bool prepare_index_l0_run,
-    bool prepare_l0_interval_route, bool prepare_level_key_routes,
+    bool prepare_level_key_routes,
     bool prepare_cudesc_cu_file_route) {
   ComputeCompensatedSizes();
   UpdateNumNonEmptyLevels();
@@ -4177,8 +4178,7 @@ void VersionStorageInfo::PrepareForVersionAppend(
   if (immutable_options.enable_delta_local_lifecycle) {
     GenerateDeltaL0Runs();
   }
-  GenerateL0IntervalRoute(prepare_l0_interval_route ||
-                          immutable_options.enable_delta_local_lifecycle);
+  GenerateL0IntervalRoute(immutable_options.enable_delta_local_lifecycle);
   GenerateLevelKeyRoutes(prepare_level_key_routes);
   GenerateCudescCuFileRoute(prepare_cudesc_cu_file_route);
   if (!immutable_options.allow_ingest_behind) {
@@ -4206,8 +4206,6 @@ void Version::PrepareAppend(const MutableCFOptions& mutable_cf_options,
       cfd_->user_comparator()->timestamp_size() == 0;
   storage_info_.PrepareForVersionAppend(
       *cfd_->ioptions(), mutable_cf_options, prepare_index_l0_run,
-      prepare_index_l0_run &&
-          cfd_->ioptions()->enable_index_cudesc_l0_interval_route,
       prepare_index_l0_run &&
           cfd_->ioptions()->enable_index_cudesc_level_route,
       prepare_index_l0_run && cfd_->GetName() == "cudesc" &&

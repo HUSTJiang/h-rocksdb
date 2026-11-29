@@ -16,6 +16,7 @@
 
 #include "db/db_impl/db_impl.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/convenience.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/gaussdb/all_versions_iterator.h"
 #include "rocksdb/listener.h"
@@ -235,7 +236,7 @@ struct Shard {
 class Replay {
  public:
   Replay(const std::string& path, unsigned setup_cus, unsigned insert_rows,
-         unsigned deletes)
+         unsigned deletes, const char* db_option_overrides = nullptr)
       : setup_cus_(setup_cus),
         insert_rows_(insert_rows),
         deletes_(deletes),
@@ -262,6 +263,12 @@ class Replay {
       options.index_cf_cache_index_and_filter_blocks = false;
       options.delta_cf_cache_index_and_filter_blocks = false;
       options.cudesc_cf_cache_index_and_filter_blocks = false;
+      if (db_option_overrides != nullptr) {
+        DBOptions overridden;
+        Check(GetDBOptionsFromString(ConfigOptions{}, options,
+                                     db_option_overrides, &overridden));
+        options = std::move(overridden);
+      }
       TransactionDBOptions txn_options;
       txn_options.write_policy = GAUSSDB;
       txn_options.default_write_batch_flush_threshold = 0;
@@ -882,8 +889,13 @@ int main(int argc, char** argv) {
     replay.RunLocal(shape, schedule == "immediate");
     return 0;
   }
-  if (argc != 5 || std::stoul(argv[2]) < 8) return 2;
+  if ((argc != 5 && argc != 6) || std::stoul(argv[2]) < 8) return 2;
+  const char* overrides = argc == 6 ? argv[5] : nullptr;
+  if (overrides != nullptr) {
+    std::cout << "db_option_overrides=" << overrides << '\n';
+  }
   ROCKSDB_NAMESPACE::Replay replay(argv[1], std::stoul(argv[2]),
-                                   std::stoul(argv[3]), std::stoul(argv[4]));
+                                   std::stoul(argv[3]), std::stoul(argv[4]),
+                                   overrides);
   replay.Run();
 }

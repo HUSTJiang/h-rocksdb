@@ -145,7 +145,6 @@ int main(int argc, char** argv) {
   const bool native_kvpack = comparator_mode == "kvpack-native";
   const bool disable_wal = arg("wal", "0") == "0";
   const bool level_route = arg("level_route", "0") == "1";
-  const bool l0_route = arg("l0_route", "0") == "1";
   const bool l0_filter_first = arg("l0_filter_first", "0") == "1";
   const bool latest_value_cache = arg("latest_value_cache", "0") == "1";
   const bool latest_cache_multiget =
@@ -160,9 +159,18 @@ int main(int argc, char** argv) {
   const size_t target_mb = std::stoull(arg("target_mb", "64"));
   const size_t write_buffer_mb = std::stoull(arg("write_buffer_mb", "64"));
   const uint64_t flush_every = std::stoull(arg("flush_every", "0"));
+  const uint64_t l0_overlap_group = std::stoull(arg("l0_overlap_group", "1"));
   const uint64_t seek_count = std::stoull(arg("seeks", "100000"));
   const unsigned scan_rows = std::stoi(arg("scan_rows", "16"));
   const bool sequential = arg("sequential", "0") == "1";
+  if (l0_overlap_group == 0 ||
+      (l0_overlap_group > 1 &&
+       (!sequential || flush_every == 0 || count % flush_every != 0 ||
+        (count / flush_every) % l0_overlap_group != 0))) {
+    std::cerr << "overlapping L0 groups require sequential keys and complete "
+                 "groups of equally sized flushes\n";
+    return 2;
+  }
   const bool desc = arg("desc", "0") == "1";
   const bool report_cache_tickers = arg("cache_ticker_stats", "0") == "1";
   const bool maintenance_stats = arg("maintenance_stats", "0") == "1";
@@ -178,7 +186,6 @@ int main(int argc, char** argv) {
   options.create_missing_column_families = options.create_if_missing;
   options.enable_index_cf_acceleration = arg("accelerate", "1") == "1";
   options.enable_index_cudesc_level_route = level_route;
-  options.enable_index_cudesc_l0_interval_route = l0_route;
   options.enable_index_cf_l0_filter_first = l0_filter_first;
   options.enable_index_cf_latest_value_cache = latest_value_cache;
   options.index_cf_latest_value_cache_bytes = latest_cache_mb << 20;
@@ -258,7 +265,6 @@ int main(int argc, char** argv) {
             << " scan_total_order=" << scan_total_order
             << " data_block_index=BinaryAndHash"
             << " level_route=" << level_route
-            << " l0_route=" << l0_route
             << " l0_filter_first=" << l0_filter_first
             << " latest_value_cache=" << latest_value_cache
             << " latest_cache_multiget=" << latest_cache_multiget
@@ -266,6 +272,7 @@ int main(int argc, char** argv) {
             << " hot_keys=" << hot_keys
             << " write_buffer_bytes=" << options.write_buffer_size
             << " flush_every=" << flush_every
+            << " l0_overlap_group=" << l0_overlap_group
             << " sequential=" << sequential
             << " target_file_size_bytes=" << options.target_file_size_base
             << " index_restart=1"
@@ -282,7 +289,7 @@ int main(int argc, char** argv) {
             << " cache_type=" << arg("cache_type", "hyperclock") << std::endl;
 #ifndef NDEBUG
   std::atomic<uint64_t> comparator_hits{0}, comparator_builds{0},
-      level_route_hits{0}, l0_point_hits{0}, l0_range_hits{0},
+      level_route_hits{0},
       l0_filter_skips{0}, l0_filter_probes{0};
   if (arg("point_stats", "0") == "1") {
     SyncPoint::GetInstance()->SetCallBack(
@@ -292,10 +299,6 @@ int main(int argc, char** argv) {
                                           [&](void*) { ++comparator_builds; });
     SyncPoint::GetInstance()->SetCallBack(
         "LevelKeyRoute::LowerBound", [&](void*) { ++level_route_hits; });
-    SyncPoint::GetInstance()->SetCallBack(
-        "L0IntervalRoute::PointCandidates", [&](void*) { ++l0_point_hits; });
-    SyncPoint::GetInstance()->SetCallBack(
-        "L0IntervalRoute::RangeCandidates", [&](void*) { ++l0_range_hits; });
     SyncPoint::GetInstance()->SetCallBack(
         "IndexCfL0FilterFirst::Skip", [&](void*) { ++l0_filter_skips; });
     SyncPoint::GetInstance()->SetCallBack(
@@ -347,8 +350,18 @@ int main(int argc, char** argv) {
     begin = Clock::now();
     uint64_t flushed = 0;
     for (uint64_t i = 0; i < count; ++i) {
-      Check(db->Put(wo, handles[1], Key(i, kvpack, native_kvpack, sequential, desc),
-                    Value(i, sequential)));
+      uint64_t key_number = i;
+      if (l0_overlap_group > 1) {
+        // Interleave keys within each group so the files overlap within one
+        // band while leaving the other bands available for range pruning.
+        const uint64_t flush = i / flush_every;
+        const uint64_t first_flush = flush - flush % l0_overlap_group;
+        key_number = first_flush * flush_every +
+                     (i % flush_every) * l0_overlap_group + flush - first_flush;
+      }
+      Check(db->Put(wo, handles[1],
+                    Key(key_number, kvpack, native_kvpack, sequential, desc),
+                    Value(key_number, sequential)));
       if (flush_every > 0 && (i + 1) % flush_every == 0) {
         FlushOptions fo;
         fo.wait = true;
@@ -499,7 +512,9 @@ int main(int argc, char** argv) {
           std::array<PinnableSlice, kBatch> values;
           std::array<Status, kBatch> statuses;
           std::array<uint64_t, kBatch> indices{};
-          for (uint64_t j = t; j < n; j += threads) {
+          const uint64_t keys_per_call = multiget ? kBatch : 1;
+          for (uint64_t j = static_cast<uint64_t>(t) * keys_per_call; j < n;
+               j += threads * keys_per_call) {
             const uint64_t lookup_count = hot_keys != 0 ? hot_keys : count;
             if (!multiget) {
               const uint64_t i = Mix(j) % lookup_count;
@@ -538,7 +553,6 @@ int main(int argc, char** argv) {
                 }
               }
             }
-            j += batch - 1;
           }
         });
       for (auto& worker : workers) worker.join();
@@ -801,8 +815,6 @@ int main(int argc, char** argv) {
   std::cout << "comparator_point_hits=" << comparator_hits.load()
             << " comparator_index_builds=" << comparator_builds.load()
             << " level_route_hits=" << level_route_hits.load()
-            << " l0_point_hits=" << l0_point_hits.load()
-            << " l0_range_hits=" << l0_range_hits.load()
             << " l0_filter_skips=" << l0_filter_skips.load()
             << " l0_filter_probes=" << l0_filter_probes.load()
             << std::endl;

@@ -2710,188 +2710,7 @@ TEST_F(DeltaCuRepTest, ReadHazardCacheBoundsPersistentThreadMigration) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
-class DeltaCuFastIndexTest : public testing::Test {
- public:
-  DeltaCuFastIndexTest()
-      : cmp_(InternalKeyComparator(BytewiseComparator())),
-        fast_rep_(
-            factory_.CreateMemTableRep(cmp_, &arena_, nullptr, nullptr)) {}
-
-  const char* Add(MemTableRep* rep, uint64_t cu, uint32_t off,
-                  uint64_t event, SequenceNumber seq, ValueType type,
-                  size_t value_size) {
-    auto key = CuKey(cu, off, event);
-    InternalKey ikey(key, seq, type);
-    std::string entry;
-    PutLengthPrefixedSlice(&entry, ikey.Encode());
-    PutLengthPrefixedSlice(&entry, std::string(value_size, 'v'));
-    char* buf = nullptr;
-    MemTableRep::AllocationContext context;
-    auto handle = rep->EncodeEntry(
-        entry.size(), key, std::string(value_size, 'v'),
-        PackSequenceAndType(seq, type), &buf, &context, nullptr);
-    EXPECT_TRUE(rep->InsertKeyConcurrently(handle));
-    if (type == kTypeDeletion) {
-      std::lock_guard<std::mutex> lock(pinned_mutex_);
-      pinned_.push_back(entry);
-      return pinned_.back().data();
-    }
-    return buf;
-  }
-
- protected:
-  MemTable::KeyComparator cmp_;
-  ConcurrentArena arena_;
-  DeltaCuMemTableFactory factory_{true};
-  std::unique_ptr<MemTableRep> fast_rep_;
-  std::mutex pinned_mutex_;
-  std::deque<std::string> pinned_;
-};
-
-TEST_F(DeltaCuFastIndexTest, MatchesOrderedAuthorityAndReportsIndexUse) {
-  constexpr uint64_t kCus = 300;
-  DeltaCuMemTableFactory plain_factory(false);
-  std::unique_ptr<MemTableRep> plain(
-      plain_factory.CreateMemTableRep(cmp_, &arena_, nullptr, nullptr));
-  for (uint64_t cu = 1; cu <= kCus; ++cu) {
-    Add(fast_rep_.get(), cu, 0, 1, cu + 10, kTypeDeletion, 0);
-    Add(plain.get(), cu, 0, 1, cu + 10, kTypeDeletion, 0);
-  }
-
-  std::unique_ptr<MemTableRep::Iterator> fast(fast_rep_->GetIterator());
-  std::unique_ptr<MemTableRep::Iterator> ordered(plain->GetIterator());
-  fast->SeekToFirst();
-  ordered->SeekToFirst();
-  size_t count = 0;
-  while (ordered->Valid()) {
-    ASSERT_TRUE(fast->Valid());
-    ASSERT_EQ(GetLengthPrefixedSlice(ordered->key()).ToString(),
-              GetLengthPrefixedSlice(fast->key()).ToString());
-    fast->Next();
-    ordered->Next();
-    ++count;
-  }
-  ASSERT_FALSE(fast->Valid());
-  ASSERT_EQ(kCus, count);
-
-  // The 16-slot TLS cache cannot hold all CUs, so repeated lookups must use
-  // the hash and still return exactly the ordered authority's result.
-  for (unsigned round = 0; round < 2; ++round) {
-    for (uint64_t cu = 1; cu <= kCus; ++cu) {
-      SequenceNumber fast_sequence = 0, ordered_sequence = 0;
-      bool fast_found = false, ordered_found = false;
-      ASSERT_OK(fast_rep_->GetLatestConsumeSequence(
-          CuKey(cu, 0), 0, kMaxSequenceNumber, &fast_sequence, &fast_found));
-      ASSERT_OK(plain->GetLatestConsumeSequence(
-          CuKey(cu, 0), 0, kMaxSequenceNumber, &ordered_sequence,
-          &ordered_found));
-      ASSERT_TRUE(fast_found);
-      ASSERT_EQ(ordered_found, fast_found);
-      ASSERT_EQ(ordered_sequence, fast_sequence);
-      ASSERT_EQ(cu + 10, fast_sequence);
-    }
-  }
-
-  const auto stats = fast_rep_->GetDeltaCuIndexStats();
-  EXPECT_GT(stats.hash_lookups, 0U);
-  EXPECT_GT(stats.hash_hits, 0U);
-  EXPECT_EQ(kCus, stats.hash_inserts);
-  EXPECT_EQ(kCus, stats.cu_creates);
-  EXPECT_GT(stats.hash_slots, 0U);
-  EXPECT_EQ(stats.hash_bytes, stats.hash_slots * sizeof(void*));
-  const auto ordered_stats = plain->GetDeltaCuIndexStats();
-  EXPECT_EQ(0U, ordered_stats.hash_lookups);
-  EXPECT_EQ(0U, ordered_stats.hash_inserts);
-  // Statistics are only maintained while the fast index is enabled, so the
-  // default/disabled path pays no counter atomics.
-  EXPECT_EQ(0U, ordered_stats.skiplist_lookups);
-
-  // A hash miss must not create a CU or fabricate a consume result.
-  for (uint64_t cu : {kCus + 1, kCus + 4096}) {
-    SequenceNumber sequence = 0;
-    bool found = true;
-    ASSERT_OK(fast_rep_->GetLatestConsumeSequence(
-        CuKey(cu, 0), 0, kMaxSequenceNumber, &sequence, &found));
-    ASSERT_FALSE(found);
-  }
-}
-
-TEST_F(DeltaCuFastIndexTest, PointGetMatchesPlainRepAcrossDataAndConsume) {
-  constexpr uint64_t kCus = 64;
-  DeltaCuMemTableFactory plain_factory(false);
-  std::unique_ptr<MemTableRep> plain(
-      plain_factory.CreateMemTableRep(cmp_, &arena_, nullptr, nullptr));
-  for (uint64_t cu = 1; cu <= kCus; ++cu) {
-    for (MemTableRep* rep : {fast_rep_.get(), plain.get()}) {
-      Add(rep, cu, 10, 1, cu + 100, kTypeValue, 8);
-      Add(rep, cu, 10, 1, cu + 200, kTypeDeletion, 0);
-    }
-  }
-  auto callback = [](void* target, const char* entry) -> bool {
-    static_cast<std::vector<std::string>*>(target)->push_back(
-        GetLengthPrefixedSlice(entry).ToString());
-    return true;
-  };
-  for (uint64_t cu = 1; cu <= kCus; ++cu) {
-    LookupKey lookup(CuKey(cu, 10, 1), kMaxSequenceNumber);
-    std::vector<std::string> fast_values, plain_values;
-    Status fast_status, plain_status;
-    fast_rep_->Get(lookup, &fast_values, callback, &fast_status);
-    plain->Get(lookup, &plain_values, callback, &plain_status);
-    ASSERT_OK(fast_status);
-    ASSERT_OK(plain_status);
-    ASSERT_EQ(plain_values, fast_values);
-    ASSERT_FALSE(fast_values.empty());
-  }
-}
-
-TEST_F(DeltaCuFastIndexTest, SaturatedIndexFallsBackWithoutLosingCus) {
-  DeltaCuMemTableFactory small_factory(true, size_t{64} * 4);
-  std::unique_ptr<MemTableRep> rep(
-      small_factory.CreateMemTableRep(cmp_, &arena_, nullptr, nullptr));
-  constexpr uint64_t kCus = 300;
-  for (uint64_t cu = 1; cu <= kCus; ++cu)
-    Add(rep.get(), cu, 0, 1, cu, kTypeDeletion, 0);
-  const auto stats = rep->GetDeltaCuIndexStats();
-  EXPECT_GT(stats.hash_insert_rejected, 0U);
-  EXPECT_LE(stats.hash_slots, size_t{64} * 4);
-  for (uint64_t cu = 1; cu <= kCus; ++cu) {
-    SequenceNumber sequence = 0;
-    bool found = false;
-    ASSERT_OK(rep->GetLatestConsumeSequence(
-        CuKey(cu, 0), 0, kMaxSequenceNumber, &sequence, &found));
-    ASSERT_TRUE(found) << cu;
-    ASSERT_EQ(cu, sequence);
-  }
-}
-
-TEST_F(DeltaCuFastIndexTest, ConcurrentSaturationStaysWithinBudget) {
-  DeltaCuMemTableFactory small_factory(true, size_t{64} * 4);
-  std::unique_ptr<MemTableRep> rep(
-      small_factory.CreateMemTableRep(cmp_, &arena_, nullptr, nullptr));
-  constexpr uint64_t kCus = 512;
-  std::vector<std::thread> writers;
-  for (unsigned thread = 0; thread < 8; ++thread) {
-    writers.emplace_back([&, thread] {
-      for (uint64_t cu = thread + 1; cu <= kCus; cu += 8)
-        Add(rep.get(), cu, 0, 1, cu, kTypeDeletion, 0);
-    });
-  }
-  for (auto& writer : writers) writer.join();
-  const auto stats = rep->GetDeltaCuIndexStats();
-  EXPECT_LE(stats.hash_slots, size_t{64} * 4);
-  EXPECT_GT(stats.hash_insert_rejected, 0U);
-  for (uint64_t cu = 1; cu <= kCus; ++cu) {
-    SequenceNumber sequence = 0;
-    bool found = false;
-    ASSERT_OK(rep->GetLatestConsumeSequence(
-        CuKey(cu, 0), 0, kMaxSequenceNumber, &sequence, &found));
-    ASSERT_TRUE(found) << cu;
-    ASSERT_EQ(cu, sequence);
-  }
-}
-
-TEST_F(DeltaCuFastIndexTest, ConcurrentCreateAndLookup) {
+TEST_F(DeltaCuRepTest, ConcurrentCreateAndLookup) {
   constexpr uint64_t kCus = 512;
   std::atomic<bool> start{false};
   std::vector<std::thread> writers;
@@ -2900,7 +2719,7 @@ TEST_F(DeltaCuFastIndexTest, ConcurrentCreateAndLookup) {
       while (!start.load(std::memory_order_acquire)) {
       }
       for (uint64_t cu = thread + 1; cu <= kCus; cu += 4)
-        Add(fast_rep_.get(), cu, 0, 1, cu, kTypeDeletion, 0);
+        Add(cu, 0, 1, cu, kTypeDeletion, 0);
     });
   }
   std::atomic<bool> done{false};
@@ -2911,7 +2730,7 @@ TEST_F(DeltaCuFastIndexTest, ConcurrentCreateAndLookup) {
         for (uint64_t cu = 1; cu <= kCus; ++cu) {
           SequenceNumber sequence = 0;
           bool found = false;
-          ASSERT_OK(fast_rep_->GetLatestConsumeSequence(
+          ASSERT_OK(rep_->GetLatestConsumeSequence(
               CuKey(cu, 0), 0, kMaxSequenceNumber, &sequence, &found));
           if (found) {
             ASSERT_EQ(cu, sequence);
@@ -2927,7 +2746,7 @@ TEST_F(DeltaCuFastIndexTest, ConcurrentCreateAndLookup) {
   for (uint64_t cu = 1; cu <= kCus; ++cu) {
     SequenceNumber sequence = 0;
     bool found = false;
-    ASSERT_OK(fast_rep_->GetLatestConsumeSequence(
+    ASSERT_OK(rep_->GetLatestConsumeSequence(
         CuKey(cu, 0), 0, kMaxSequenceNumber, &sequence, &found));
     ASSERT_TRUE(found) << cu;
     ASSERT_EQ(cu, sequence);
@@ -5977,12 +5796,11 @@ TEST_F(DeltaCuRepTest, FactoryRoundTripAndComparatorContract) {
   ASSERT_TRUE(decoded->ValidateOptions(options, options).IsInvalidArgument());
 }
 
-TEST_F(DeltaCuRepTest, DBOptionEnablesDeltaCuFastIndex) {
-  const auto path = test::PerThreadDBPath("cu_fast_index_db_option");
+TEST_F(DeltaCuRepTest, DeltaCuIndexStatsCoversActiveAndImmutableMemtables) {
+  const auto path = test::PerThreadDBPath("delta_cu_index_stats");
   Options options;
   options.create_if_missing = true;
   options.create_missing_column_families = true;
-  options.delta_cf_cu_fast_index = true;
   options.disable_auto_compactions = true;
   std::vector<ColumnFamilyDescriptor> descriptors{
       {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
@@ -5997,16 +5815,9 @@ TEST_F(DeltaCuRepTest, DBOptionEnablesDeltaCuFastIndex) {
     ASSERT_OK(batch.Put(handles[1], CuKey(cu, 0), "v"));
   ASSERT_OK(db->Write(WriteOptions(), &batch));
   auto* handle = static_cast<ColumnFamilyHandleImpl*>(handles[1]);
-  const auto stats = handle->cfd()->mem()->GetDeltaCuIndexStats();
-  EXPECT_EQ(256U, stats.cu_creates);
-  EXPECT_EQ(256U, stats.hash_inserts);
-  EXPECT_GT(stats.hash_slots, 0U);
-
   std::string property;
   ASSERT_TRUE(db->GetProperty(handles[1], DB::Properties::kDeltaCuIndexStats,
                               &property));
-  EXPECT_NE(std::string::npos, property.find("\"hash_inserts\":256"));
-  EXPECT_NE(std::string::npos, property.find("\"cu_creates\":256"));
   EXPECT_NE(std::string::npos,
             property.find("\"consume_stored_entries\":0"));
   std::string ignored;
@@ -6038,11 +5849,16 @@ TEST_F(DeltaCuRepTest, DBOptionEnablesDeltaCuFastIndex) {
   ASSERT_OK(db->Write(WriteOptions(), &switched));
   ASSERT_TRUE(db->GetProperty(handles[1], DB::Properties::kDeltaCuIndexStats,
                               &property));
-  EXPECT_NE(std::string::npos, property.find("\"cu_creates\":257"));
+  auto stats = handle->cfd()->mem()->GetDeltaCuIndexStats();
+  const auto immutable_stats =
+      handle->cfd()->imm()->current()->GetDeltaCuIndexStats();
+  ASSERT_GT(immutable_stats.metadata_bytes, 0U);
+  stats += immutable_stats;
+  EXPECT_NE(std::string::npos,
+            property.find("\"metadata_bytes\":" +
+                          std::to_string(stats.metadata_bytes) + ","));
   ASSERT_OK(resume.Resume());
 
-  // The index is in-memory only. A flush/reopen must preserve the SST path and
-  // rebuild the hash for new writes without any persisted dependency.
   ASSERT_OK(db->Flush(FlushOptions()));
   for (auto* cf : handles) ASSERT_OK(db->DestroyColumnFamilyHandle(cf));
   db.reset();
@@ -6052,13 +5868,6 @@ TEST_F(DeltaCuRepTest, DBOptionEnablesDeltaCuFastIndex) {
   std::string value;
   ASSERT_OK(db->Get(ReadOptions(), handles[1], CuKey(1, 0), &value));
   ASSERT_EQ("v", value);
-  WriteBatch after;
-  ASSERT_OK(after.Put(handles[1], CuKey(300, 0), "w"));
-  ASSERT_OK(db->Write(WriteOptions(), &after));
-  handle = static_cast<ColumnFamilyHandleImpl*>(handles[1]);
-  const auto rebuilt = handle->cfd()->mem()->GetDeltaCuIndexStats();
-  EXPECT_EQ(1U, rebuilt.cu_creates);
-  EXPECT_EQ(1U, rebuilt.hash_inserts);
   for (auto* cf : handles) ASSERT_OK(db->DestroyColumnFamilyHandle(cf));
 }
 

@@ -316,7 +316,6 @@ class VersionStorageInfo {
   void PrepareForVersionAppend(const ImmutableOptions& immutable_options,
                                const MutableCFOptions& mutable_cf_options,
                                bool prepare_index_l0_run = false,
-                               bool prepare_l0_interval_route = false,
                                bool prepare_level_key_routes = false,
                                bool prepare_cudesc_cu_file_route = false);
 
