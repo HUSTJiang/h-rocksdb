@@ -154,8 +154,7 @@ AllVersionsIteratorForDelta::AllVersionsIteratorForDelta(
 AllVersionsIteratorForDelta::~AllVersionsIteratorForDelta() {}
 
 void AllVersionsIteratorForDelta::FindValid() {
-  if (!cache_versions_) return FindValidBaseline();
-  FindValidImpl<false>();
+  FindValidBaseline();
 }
 
 void AllVersionsIteratorForDelta::FindValidBaseline() {
