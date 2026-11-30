@@ -42,7 +42,9 @@ static std::unordered_map<std::string, ValueType> value_type_string_map = {
     {"TypeEndPrepareXIDAndLSN", ValueType::kTypeEndPrepareXIDAndLSN},
     {"TypekTypeCommitXIDAndCSNAndLSN", ValueType::kTypeCommitXIDAndCSNAndLSN},
     {"TypekRollbackXIDAndLSN", ValueType::kTypeRollbackXIDAndLSN},
-    {"TypekTypeRollbackToSavePointXIDAndLSN", ValueType::kTypeRollbackToSavePointXIDAndLSN}};
+    {"TypekTypeRollbackToSavePointXIDAndLSN",
+     ValueType::kTypeRollbackToSavePointXIDAndLSN},
+    {"TypeGDCTExactDeleteBatch", ValueType::kTypeGDCTExactDeleteBatch}};
 
 std::string KeyVersion::GetTypeName() const {
   std::string type_name;

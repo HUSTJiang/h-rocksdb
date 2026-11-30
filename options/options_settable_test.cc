@@ -526,6 +526,7 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       config_options, *options,
       "compaction_filter_factory=mpudlojcujCompactionFilterFactory;"
       "table_factory=PlainTable;"
+      "user_key_has_db_rel_meta=true;"
       "prefix_extractor=rocksdb.CappedPrefix.13;"
       "comparator=leveldb.BytewiseComparator;"
       "compression_per_level=kBZip2Compression:kBZip2Compression:"
@@ -597,8 +598,10 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       "compaction_options_fifo={max_table_files_size=3;allow_"
       "compaction=false;age_for_warm=1;};"
       "blob_cache=1M;"
-      "delta_options={enable_l0_partition=false;enable_gdct=false;"
+      "delta_options={default_write_buffer_size=134217728;"
+      "enable_l0_partition=false;enable_gdct=false;"
       "enable_gdct_delete_fast_path=false;"
+      "enable_gdct_flush_interception=true;"
       "enable_gdct_delete_fast_path_skip_duplicate_locks=false;"
       "enable_gdct_batch_markers=false;enable_gdct_barrier_wal_persist=false;"
       "gdct_log_compact_size=33554432;gdct_flush_threshold_records=15;"
@@ -611,6 +614,9 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       new_options));
 
   ASSERT_NE(new_options->blob_cache.get(), nullptr);
+  ASSERT_TRUE(new_options->user_key_has_db_rel_meta);
+  ASSERT_EQ(128u << 20, new_options->delta_options.default_write_buffer_size);
+  ASSERT_TRUE(new_options->delta_options.enable_gdct_flush_interception);
 
   ASSERT_EQ(unset_bytes_base,
             NumUnsetBytes(new_options_ptr, sizeof(ColumnFamilyOptions),

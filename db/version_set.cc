@@ -5599,7 +5599,9 @@ Status VersionSet::ProcessManifestWrites(
             manifest_io_status = io_s;
             break;
           }
-          manifest_write_to_xlog_success = true;
+          // A successful no-op with XLOG disabled must leave MANIFEST errors
+          // recoverable through the normal error path.
+          manifest_write_to_xlog_success = db_options_->write_manifest_to_xlog;
         } else {
           io_s = AppendXlogLsnIfNeeded(*e, record);
         }
