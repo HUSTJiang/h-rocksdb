@@ -8,9 +8,13 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #include "db/db_impl/db_impl_secondary.h"
+
+#include <future>
+
 #include "db/db_test_util.h"
 #include "db/db_with_timestamp_test_util.h"
 #include "port/stack_trace.h"
+#include "rocksdb/gaussdb/all_versions_iterator.h"
 #include "rocksdb/gaussdb/secondary_utils.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/sync_point.h"
@@ -265,6 +269,191 @@ TEST_F(DBSecondaryTest, GaussdbSecondaryReadVisibilityWithoutRtti) {
                            "pending", &value));
   ASSERT_EQ("value", value.ToString());
 }
+
+TEST_F(DBSecondaryTest, GaussdbDeltaFlushReadRefreshesPreparedOutcomes) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.create_missing_column_families = true;
+  options.max_open_files = -1;
+  options.disable_auto_compactions = true;
+  options.write_wal_to_xlog = false;
+  options.write_manifest_to_xlog = false;
+  options.txndb_keep_min_log_policy =
+      TxnDBKeepMinLogPolicy::kKeepEarliestWalLog;
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = GAUSSDB;
+  txn_options.get_oldest_xid_callback = [] { return Xid{3}; };
+  const std::vector<ColumnFamilyDescriptor> cfs{
+      {kDefaultColumnFamilyName, options}, {"delta", options}};
+  const std::string primary_path = dbname_ + "-delta-flush-read";
+  auto destroy = MakeScopeGuard([&] {
+    EXPECT_OK(DestroyDB(primary_path, options));
+  });
+  TransactionDB* primary_raw = nullptr;
+  std::vector<ColumnFamilyHandle*> primary_handles;
+  ASSERT_OK(TransactionDB::Open(options, txn_options, primary_path, cfs,
+                                &primary_handles, &primary_raw));
+  std::unique_ptr<TransactionDB> primary_owner(primary_raw);
+  auto primary_cleanup = MakeScopeGuard([&] {
+    for (auto* cf : primary_handles) delete cf;
+  });
+  auto* primary = primary_raw->GetGaussdbTxnDB();
+  ASSERT_NE(nullptr, primary);
+  auto* delta = primary_handles[1];
+  // The target reads persisted SSTs rather than the source's private WAL.
+  Options read_options = options;
+  read_options.wal_dir = secondary_path_ + "/wal";
+  ASSERT_OK(env_->CreateDirIfMissing(secondary_path_));
+  ASSERT_OK(env_->CreateDirIfMissing(read_options.wal_dir));
+  DB* secondary_raw = nullptr;
+  std::vector<ColumnFamilyHandle*> secondary_handles;
+  ASSERT_OK(DB::OpenAsSecondary(read_options, primary_path, secondary_path_,
+                                cfs, &secondary_handles, &secondary_raw));
+  auto secondary = std::make_unique<GaussdbTxnDB>(secondary_raw, txn_options);
+  auto secondary_cleanup = MakeScopeGuard([&] {
+    for (auto* cf : secondary_handles) delete cf;
+  });
+  ASSERT_OK(InitCsnlogForSecondary(secondary_raw));
+  ASSERT_TRUE(secondary->IsSecondary());
+
+  ReadOptions read;
+  read.xmin = 3;
+  read.snapshot_csn = 1000;
+  for (unsigned round = 0; round != 4; ++round) {
+    SCOPED_TRACE(round);
+    const uint64_t xid = 10000 + round;
+    const CommitSequenceNumber commit = 100 + round;
+    const bool abort = (round % 2) != 0;
+    const CommitSequenceNumber expected = abort ? COMMITSEQNO_ABORTED : commit;
+    std::string key(28, '\0');
+    key[3] = 1;                          // database
+    key[7] = 101;                        // relation
+    key[15] = 2;                         // CU
+    key[19] = static_cast<char>(round);  // tuple offset
+    key[27] = 1;                         // event
+    const Slice lower(key);
+    read.iterate_lower_bound = &lower;
+
+    std::unique_ptr<Transaction> tx(
+        primary_owner->BeginTransaction(WriteOptions()));
+    ASSERT_NE(nullptr, tx);
+    ASSERT_OK(tx->SetName(std::to_string(xid)));
+    ASSERT_OK(tx->PutUnlock(delta, key, "payload"));
+    ASSERT_OK(tx->Prepare());
+    const auto& spans =
+        static_cast<GaussdbTxn*>(tx.get())->TEST_GetUnpreparedSequenceNumbers();
+    ASSERT_FALSE(spans.empty());
+    const SequenceNumber seq = spans.begin()->first;
+    ASSERT_OK(primary->Flush(FlushOptions(), delta));
+    uint64_t redo = 100 + round * 2;
+    ASSERT_OK(primary->Checkpoint(&redo, {delta}));
+    ASSERT_OK(secondary->TryCatchUpWithPrimary());
+
+    // Load the prepared state into the secondary's CSNLOG cache.
+    std::unique_ptr<AllVersionsIterator> prepared(
+        secondary->GetAllVersionsForDelta(read, secondary_handles[1]));
+    prepared->SeekToFirst();
+    ASSERT_OK(prepared->status());
+    ASSERT_TRUE(prepared->Valid());
+    ASSERT_EQ(SequenceType::XID, prepared->Entry().xmin_type);
+    ASSERT_EQ(xid, prepared->Entry().xmin);
+    CommitSequenceNumber csn = kInvalidCsn;
+    ASSERT_OK(secondary->GetCommitSeqeunceNumber(seq, csn));
+    ASSERT_EQ(PackXidAndCommitInProgress(xid), csn);
+
+    if (abort) {
+      ASSERT_OK(tx->Rollback());
+    } else {
+      ASSERT_OK(tx->CommitWithCsn(commit));
+    }
+    CommitSequenceNumber source_csn = kInvalidCsn;
+    ASSERT_OK(primary->GetCommitSeqeunceNumber(seq, source_csn));
+    ASSERT_EQ(expected, source_csn);
+    redo = 101 + round * 2;
+    ASSERT_OK(primary->Checkpoint(&redo, {delta}));
+    ASSERT_OK(secondary->GetCommitSeqeunceNumber(seq, csn));
+    ASSERT_EQ(PackXidAndCommitInProgress(xid), csn);
+    ASSERT_OK(secondary->TryCatchUpWithPrimary());
+    ASSERT_OK(secondary->GetCommitSeqeunceNumber(seq, csn));
+    EXPECT_EQ(expected, csn);
+
+    std::unique_ptr<AllVersionsIterator> caught_up(
+        secondary->GetAllVersionsForDelta(read, secondary_handles[1]));
+    caught_up->SeekToFirst();
+    ASSERT_OK(caught_up->status());
+    ASSERT_EQ(!abort, caught_up->Valid());
+    if (!abort) {
+      EXPECT_EQ(SequenceType::CSN, caught_up->Entry().xmin_type);
+      EXPECT_EQ(commit, caught_up->Entry().xmin);
+      EXPECT_EQ(key, caught_up->Entry().key.ToString());
+    }
+  }
+}
+
+#ifndef NDEBUG
+TEST_F(DBSecondaryTest, GaussdbSecondaryCatchUpDrainsOldCsnlogReads) {
+  ASSERT_OK(InitCsnlogForSecondary(db_));
+  ASSERT_OK(Put("pending", "value"));
+  const uint64_t seq = db_->GetLatestSequenceNumber();
+  auto& source_csnlog = dbfull()->lsn_csn_log_;
+  ASSERT_OK(source_csnlog.CSNLogSetCommitSeqNo(&seq, 1, COMMITSEQNO_INPROGRESS));
+  source_csnlog.CheckPointCSNLOG();
+  ASSERT_OK(Flush());
+  Options options = CurrentOptions();
+  options.max_open_files = -1;
+  OpenSecondary(options);
+  ASSERT_OK(InitCsnlogForSecondary(db_secondary_));
+  auto secondary = std::make_unique<GaussdbTxnDB>(db_secondary_,
+                                                   TransactionDBOptions());
+  db_secondary_ = nullptr;
+  ASSERT_OK(ResetCsnlogCacheForSecondary(secondary.get()));
+
+  std::promise<void> page_read, resume_read;
+  auto page_read_future = page_read.get_future();
+  auto resume_read_future = resume_read.get_future();
+  std::once_flag resume_once;
+  auto resume = [&] {
+    std::call_once(resume_once, [&] { resume_read.set_value(); });
+  };
+  const auto main_thread = std::this_thread::get_id();
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("SlruCtlData::SimpleLruReadPage:AfterPhysicalRead",
+                    [&](void*) {
+                      if (std::this_thread::get_id() != main_thread) {
+                        page_read.set_value();
+                        resume_read_future.wait();
+                      }
+                    });
+  sync->SetCallBack("CSNLOGCtlData::ResetCSNLOG:BeforeWaitForRead",
+                    [&](void*) { resume(); });
+  sync->EnableProcessing();
+  Status read_status;
+  CommitSequenceNumber old = kInvalidCsn;
+  std::thread reader([&] {
+    read_status = secondary->GetCommitSeqeunceNumber(seq, old);
+  });
+  auto cleanup = MakeScopeGuard([&] {
+    resume();
+    if (reader.joinable()) reader.join();
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+  });
+
+  ASSERT_EQ(std::future_status::ready,
+            page_read_future.wait_for(std::chrono::seconds(5)));
+  // Persist the new value while a secondary read still owns the old page.
+  ASSERT_OK(source_csnlog.CSNLogSetCommitSeqNo(&seq, 1, 100));
+  source_csnlog.CheckPointCSNLOG();
+  ASSERT_OK(secondary->TryCatchUpWithPrimary());
+  resume();
+  reader.join();
+  ASSERT_OK(read_status);
+  ASSERT_EQ(COMMITSEQNO_INPROGRESS, old);
+  CommitSequenceNumber current = kInvalidCsn;
+  ASSERT_OK(secondary->GetCommitSeqeunceNumber(seq, current));
+  ASSERT_EQ(100U, current);
+}
+#endif  // NDEBUG
 
 TEST_F(DBSecondaryTest, FailOpenIfLoggerCreationFail) {
   Options options = GetDefaultOptions();

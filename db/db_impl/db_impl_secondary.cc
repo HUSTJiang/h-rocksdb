@@ -636,6 +636,12 @@ Status DBImplSecondary::TryCatchUpWithPrimary() {
       s = Status::OK();
     }
     if (s.ok()) {
+      // Transaction outcomes can change in an existing CSNLOG page without
+      // an SST or WAL change. Invalidate the secondary's pages before making
+      // the caught-up read view available, even if no column family changed.
+      s = ResetCsnlogCache();
+    }
+    if (s.ok()) {
       for (auto cfd : cfds_changed) {
         cfd->imm()->RemoveOldMemTables(cfd->GetLogNumber(),
                                        &job_context.memtables_to_free);

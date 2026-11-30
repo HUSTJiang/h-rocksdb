@@ -14,6 +14,7 @@
 #include "rocksdb/io_status.h"
 #include "rocksdb/status.h"
 #include "logging/logging.h"
+#include "test_util/sync_point.h"
 
 #include "utilities/transactions/csnlog/csnlog.h"
 #include "utilities/transactions/gaussdb/lsn_csn_log.h"
@@ -421,12 +422,19 @@ void CSNLOGCtlData::ShutdownCSNLOG(void)
 void CSNLOGCtlData::ResetCSNLOG(void)
 {
     for (int i = 0; i < NUM_CSNLOG_PARTITIONS; i++) {
-        SlruSharedData *shared = CsnlogCtl(i)->shared;
+        SlruCtlData *ctl = CsnlogCtl(i);
+        SlruSharedData *shared = ctl->shared;
         if (shared == nullptr) {
             continue;
         }
         shared->controlLock.WriteLock();
         for (int slotno = 0; slotno < shared->num_slots; slotno++) {
+            // An older read may already have fetched the page while the
+            // control lock was released. Let it finish before dropping it.
+            while (shared->page_status[slotno] == SLRU_PAGE_READ_IN_PROGRESS) {
+                TEST_SYNC_POINT("CSNLOGCtlData::ResetCSNLOG:BeforeWaitForRead");
+                ctl->SimpleLruWaitIO(slotno);
+            }
             if (shared->page_status[slotno] == SLRU_PAGE_VALID) {
                 shared->page_status[slotno] = SLRU_PAGE_EMPTY;
                 shared->page_dirty[slotno] = false;

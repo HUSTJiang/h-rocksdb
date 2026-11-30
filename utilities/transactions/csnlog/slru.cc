@@ -43,6 +43,7 @@
 #include "env/io_posix.h"
 #include "logging/logging.h"
 #include "rocksdb/io_status.h"
+#include "test_util/sync_point.h"
 #include "utilities/transactions/csnlog/slru.h"
 
 #define MAXPGPATH 1024
@@ -423,6 +424,7 @@ Status SlruCtlData::SimpleLruReadPage(int64_t pageNo, bool writeOk, uint64_t lsn
 
         /* Do the read */
         bool ok = SlruPhysicalReadPage(pageNo, slotNo);
+        TEST_SYNC_POINT("SlruCtlData::SimpleLruReadPage:AfterPhysicalRead");
 
         /* Re-acquire control lock and update page state */
         shared->controlLock.WriteLock();
