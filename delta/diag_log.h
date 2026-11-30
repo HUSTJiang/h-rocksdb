@@ -14,6 +14,3 @@
 void DiagLogOpen(const char* path);
 void DiagLogf(const char* fmt, ...) DIAG_PRINTF_ATTR;
 void DiagLogSetStderrEnabled(bool enabled);
-
-void LifecycleLogOpen(const char* path);
-void LifecycleLogf(const char* fmt, ...) DIAG_PRINTF_ATTR;

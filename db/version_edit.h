@@ -86,8 +86,7 @@ enum Tag : uint32_t {
   // on-disk value so existing Delta MANIFEST files remain readable.
   kDeltaL0PartitionSnapshot = 8202,
 
-  // Keep the on-disk values used by the Delta branch. Values 8203-8209 are
-  // reserved by Delta records that are intentionally not part of this port.
+  // Values 8203-8209 are reserved for older Delta MANIFEST records.
   kGDCTBarrierAdd = 8210,
   kGDCTBarrierErase = 8211,
   kGDCTFileRefDelta = 8212,

@@ -44,31 +44,3 @@ void DiagLogf(const char* fmt, ...) {
     fflush(g_diag_file);
   }
 }
-
-static FILE* g_lifecycle_file = nullptr;
-static std::mutex g_lifecycle_mutex;
-
-void LifecycleLogOpen(const char* path) {
-  std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
-  if (g_lifecycle_file != nullptr) {
-    fclose(g_lifecycle_file);
-    g_lifecycle_file = nullptr;
-  }
-  g_lifecycle_file = fopen(path, "a");
-}
-
-void LifecycleLogf(const char* fmt, ...) {
-  std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
-  if (g_lifecycle_file == nullptr) {
-    return;
-  }
-
-  char buffer[4096];
-  va_list args;
-  va_start(args, fmt);
-  vsnprintf(buffer, sizeof(buffer), fmt, args);
-  va_end(args);
-
-  fputs(buffer, g_lifecycle_file);
-  fflush(g_lifecycle_file);
-}

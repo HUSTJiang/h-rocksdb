@@ -1601,9 +1601,9 @@ if(WITH_BENCHMARK_TOOLS)
   target_link_libraries(index_iterator_bench ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
   add_executable(sst_point_bench tools/sst_point_bench.cc)
   target_link_libraries(sst_point_bench ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
-  add_executable(sst_candidate_options_bench
-    tools/sst_candidate_options_bench.cc)
-  target_link_libraries(sst_candidate_options_bench
+  add_executable(gaussdb_read_chain_bench${ARTIFACT_SUFFIX}
+    tools/gaussdb_read_chain_bench.cc)
+  target_link_libraries(gaussdb_read_chain_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
   add_executable(db_bench${ARTIFACT_SUFFIX}
     tools/simulated_hybrid_file_system.cc

@@ -445,7 +445,7 @@ class Bench {
   }
 
   // Update merge pre-advances the iterator before deleting the returned row,
-  // matching DirtyScanGetNext / HtapMergeCleanRow in the supplied caller. A
+  // matching DirtyScanGetNext / HtapMergeCleanRow in GaussDB. A
   // threshold of one makes each Delete reach the mutable memtable immediately.
   Selected ScanAndDelete(uint32_t table, uint64_t cuid, Transaction* txn,
                          RoundStats* stats) {

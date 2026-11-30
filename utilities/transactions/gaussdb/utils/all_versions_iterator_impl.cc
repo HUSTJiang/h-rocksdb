@@ -225,8 +225,7 @@ void AllVersionsIteratorForDelta::FindValidImpl() {
       continue;
     }
 
-    // Preserve Delta merge's scan boundary inputs without changing the new
-    // xmin/xmax version-entry representation used by the mainline iterator.
+    // Delta merge uses the highest visible sequence and committed CSN.
     max_visible_lsn_ = std::max(max_visible_lsn_, ikey.sequence);
     if (COMMITSEQNO_IS_COMMITTED(csn)) {
       max_visible_csn_ = std::max<uint64_t>(max_visible_csn_, GetCSN(csn));

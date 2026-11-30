@@ -20,10 +20,6 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-// Delta key parsing is shared with GDCT in delta/delta_key.h. The partition
-// implementation below retains the reference branch's prefix and legacy-key
-// handling so range bounds and historic test data remain supported.
-
 inline bool SliceLooksLikeLegacyDeltaTextKey(const Slice& user_key) {
   for (size_t i = 0; i < user_key.size(); ++i) {
     if (user_key[i] == '_') {
@@ -51,8 +47,6 @@ inline bool TryParseDeltaBinaryKeyOrPrefixTableId(const Slice& user_key,
   return true;
 }
 
-// 尝试从历史测试用的文本格式 user key 中解析 table id。
-// 该函数只作为兼容旧测试数据的 fallback；真实 Delta key 使用固定宽度二进制格式。
 inline bool TryParseLegacyDeltaTableIdFromUserKey(const Slice& user_key,
                                                   uint64_t* tableid) {
   // Legacy fallback for historical synthetic test data such as

@@ -446,6 +446,7 @@ BENCH_MAIN_SOURCES =                                                    \
   memtable/memtablerep_bench.cc                                         \
   table/table_reader_bench.cc                                           \
   tools/gdct_simulation_bench.cc                                        \
+  tools/gaussdb_read_chain_bench.cc                                     \
   tools/gdct_exact_delete_bench.cc                                      \
   tools/db_bench.cc                                                     \
   util/filter_bench.cc                                                  \

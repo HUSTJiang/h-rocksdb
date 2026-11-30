@@ -98,11 +98,11 @@ cmake-build-*
 third-party/folly/
 
 !java/test-libs/*.jar
-a_test_tmp
-build-debug
-design.md
-build-*
-bench_logs
-docs/bench_results
-docs/sst_native*
-INDEX_TABLE_OPTIMIZATION.md
+/a_test_tmp/
+/design.md
+/build-*/
+/bench_logs/
+/docs/bench_results/
+/docs/sst_native*
+/INDEX_TABLE_OPTIMIZATION.md
+/docs/Index与CUDesc本地读链测试总结.md

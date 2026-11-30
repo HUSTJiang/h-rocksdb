@@ -1276,8 +1276,7 @@ Iterator* GaussdbTxn::GetIterator(const ReadOptions& options,
   assert(db_iter);
 
   // Delta merge may issue a delete followed by an update in one transaction.
-  // Preserve read-your-own-write for this Delta-only iterator path while the
-  // base iterator continues to apply mainline GaussDB visibility rules.
+  // Include the transaction's write batch so its Delta iterator sees both.
   Iterator* iter = db_iter;
   if (column_family != nullptr &&
       IsDeltaColumnFamilyName(column_family->GetName())) {

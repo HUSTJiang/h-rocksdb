@@ -1,4 +1,3 @@
-// for delta HUST
 // SimulationTest: Multi-threaded benchmark simulating real Delta table workload.
 // Compares native tombstone vs GDCT-suppressed delta merge at scale.
 
@@ -53,7 +52,7 @@ namespace {
 struct SimContext;
 
 struct SimConfig {
-  std::string db_root = "/home/wam/h-rocksdb/a_test_tmp/simulation";
+  std::string db_root;
   std::string archive_log_dir;
   std::string mode = "all";
   // "delta" keeps vanilla on the Delta transaction path. "default" is
@@ -784,7 +783,6 @@ bool UseDefaultColumnFamilyForWorkload(const SimConfig& config,
   return mode == "vanilla" && config.vanilla_workload_cf == "default";
 }
 
-// for delta HUST
 void ArchiveRocksDBLogs(const std::string& db_path,
                         const std::string& archive_dir,
                         const std::string& mode) {
@@ -1477,7 +1475,7 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
     // A merge scan has one snapshot boundary for selecting visible rows.
     const CommitSequenceNumber scan_start_csn =
         CurrentReaderSnapshotCsn(ctx);
-    // Mainline pessimistic transactions require this before merge deletes.
+    // Pessimistic transactions require this before merge deletes.
     // Delta visibility still uses scan_start_csn below.
     txn->SetSnapshot();
     RequireOk(txn->SetCsnForValidation(scan_start_csn), "SetCsn");
@@ -1819,7 +1817,6 @@ void OpenDB(const SimConfig& config, const std::string& mode,
       std::bind(&MockOldestXidGetter::GetOldestXid, &ctx->oldest_xid_getter);
   ctx->txn_db_options.rollback_deletion_type_callback =
       [](TransactionDB*, ColumnFamilyHandle*, const Slice&) { return false; };
-  // for delta HUST
   // In this path, transaction_sync_timeout == 0 means immediate timeout.
   // Set a realistic timeout and a no-op callback so high-concurrency stress
   // reads of COMMITTING rows do not throw std::bad_function_call.
@@ -2672,6 +2669,16 @@ SimConfig ParseArgs(int argc, char** argv) {
 int main(int argc, char** argv) {
   using namespace ROCKSDB_NAMESPACE;
   SimConfig config = ParseArgs(argc, argv);
+  const bool use_temp_root = config.db_root.empty();
+  if (use_temp_root) {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("gdct-simulation-" + Env::Default()->GenerateUniqueId());
+    if (!std::filesystem::create_directory(path)) {
+      std::cerr << "Temporary database directory already exists: " << path << "\n";
+      return 1;
+    }
+    config.db_root = path.string();
+  }
 
   std::cerr << "Config: cuid_count=" << config.cuid_count
             << " rows_per_cuid=" << config.rows_per_cuid
@@ -2760,6 +2767,9 @@ int main(int argc, char** argv) {
     auto r = std::make_unique<SimResult>();
     RunOneMode(config, "vanilla", r.get());
     PrintResult(config, *r);
+  }
+  if (use_temp_root && config.destroy_after) {
+    std::filesystem::remove(config.db_root);
   }
   return 0;
 }

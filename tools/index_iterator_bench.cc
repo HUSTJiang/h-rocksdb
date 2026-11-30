@@ -1,6 +1,5 @@
 // Copyright (c) 2026. Licensed under Apache 2.0 / GPLv2.
-// Index-only projection of the supplied GaussDB workload. Both engines must
-// build this exact source; no candidate-specific API or performance shortcut.
+// GaussDB index workload using transaction point reads and range iterators.
 #ifdef __linux__
 #include <linux/perf_event.h>
 #include <sched.h>

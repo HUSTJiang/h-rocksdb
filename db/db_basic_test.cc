@@ -424,7 +424,6 @@ TEST_F(DBBasicTest, NativePointRangeOnlyOutputAndReclamation) {
   ASSERT_EQ("NOT_FOUND", Get(1, NativePointKey(49)));
 }
 
-// Real GaussdbTxn/WBWI/CSNLOG with the user-authorized KVPack semantic model.
 TEST_F(DBBasicTest, NativePointGaussdbTxnKVPackCallbackChain) {
   for (bool reference_model : {true, false}) {
     SCOPED_TRACE(reference_model);

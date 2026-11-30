@@ -677,7 +677,7 @@ class GDCTTxnTest : public TransactionTestBase {
     for (; iter->Valid(); iter->Next()) {
       const VersionEntry entry = iter->Entry();
       if (entry.key == key && entry.xmin_type == SequenceType::CSN) {
-        // Mainline's all-version API exposes transaction visibility through
+        // The all-version API exposes transaction visibility through
         // xmin/xmax rather than raw internal sequence numbers. A compaction
         // may safely elide an internal sequence number and report the value as
         // COMMITSEQNO_FROZEN, so compaction-specific checks accept either form.
@@ -985,8 +985,7 @@ TEST_F(GDCTTxnTest, IndexLatestPointHistoriesSnapshotsAndPublishedFallback) {
     ASSERT_OK(writer->PutUnlock(cf, a, "published"));
   ASSERT_OK(writer->FlushWriteBufferToDB());
   for (auto* cf : {index, control}) ASSERT_OK(db->Flush(FlushOptions(), cf));
-  // The index fast path must honor the upstream command boundary just like
-  // the control CF, including when our writes have already reached an SST.
+  // The command snapshot applies to both CFs after the writes reach an SST.
   for (const auto* expected : {"base", "published"}) {
     compare(writer.get(), GetReadOptions());
     for (auto* cf : {index, control}) {
@@ -2267,9 +2266,7 @@ TEST_F(GDCTTxnTest, GetAllVersionsForDeltaCuidPrefixReturnsWholeCuid) {
   EXPECT_EQ(scan.entries[1].key, row2);
   EXPECT_EQ(scan.entries[1].value, "row-2");
   EXPECT_OK(scan.status);
-  // New mainline's all-version API intentionally does not expose raw LSNs.
-  // A non-zero scan maximum confirms that both returned versions contribute
-  // to the GDCT physical-reclamation boundary.
+  // GDCT uses the scan maximum as its physical-reclamation boundary.
   EXPECT_GT(scan.max_visible_lsn, 0U);
   EXPECT_EQ(scan.max_visible_csn, std::max(row1_csn, row2_csn));
 
@@ -2484,12 +2481,8 @@ TEST_F(GDCTTxnTest, DeltaL0ReopenRestoresDirectoryState) {
             delta_stats.at("old_parent_l0_file_count"));
 }
 
-// 回归（DWS upsert/update 写路径）：TxnPut 走 PutUnlock（不取锁、不校验），
-// needsFlush 时 FlushWriteBufferToDB 会把本事务的写落库并分配 sequence，
-// 随后同一事务再 Delete 同一个 key（upsert 重试/覆盖写都会这样）。
-// 这种“本事务自己的、已落库的写”不能被 Delete 的快照校验判成写写冲突：
-// 修复前这里返回裸 Status::Busy，DWS 侧表现为
-//   Delete failed, dbid=..., error msg=Resource busy:
+// DWS upserts may delete their own unlocked write after it has been flushed
+// and assigned a sequence number.
 TEST_F(GDCTTxnTest, DeleteAfterUnlockedPutAndFlushOnFallbackPath) {
   const std::string key = "dws-upsert-fallback-key";
   constexpr Xid kXid = 204;
@@ -2669,7 +2662,7 @@ TEST_F(GDCTTxnTest, ExactPendingDeleteSelfReadOtherReaderAndAllVersions) {
   ExpectTxnNotFoundAt(txn.get(), GetCurrentCsn(), key);
   ASSERT_OK(txn->FlushWriteBufferToDB());
   EXPECT_EQ(GetDeltaColumnFamilyData()->mem()->GetGDCTDeleteCount(), 1U);
-  // The upstream command snapshot excludes subsequently published own writes.
+  // The command snapshot excludes subsequently published own writes.
   // Advance to the next command before checking the pending deletion.
   ASSERT_OK(TxnSetSnapshot(txn.get()));
   ExpectTxnNotFoundAt(txn.get(), GetCurrentCsn(), key);

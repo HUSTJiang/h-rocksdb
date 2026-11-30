@@ -1310,6 +1310,9 @@ db_bench: $(OBJ_DIR)/tools/db_bench.o $(BENCH_OBJECTS) $(TESTUTIL) $(LIBRARY)
 gdct_simulation_bench: $(OBJ_DIR)/tools/gdct_simulation_bench.o $(LIBRARY)
 	$(AM_LINK)
 
+gaussdb_read_chain_bench: $(OBJ_DIR)/tools/gaussdb_read_chain_bench.o $(LIBRARY)
+	$(AM_LINK)
+
 gdct_exact_delete_bench: $(OBJ_DIR)/tools/gdct_exact_delete_bench.o $(LIBRARY)
 	$(AM_LINK)
 

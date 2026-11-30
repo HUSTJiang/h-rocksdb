@@ -131,7 +131,6 @@ HotspotManager::HotspotManager(const ImmutableDBOptions& db_options,
                         : delta_options_.sharding_count) {
   env_->CreateDirIfMissing(data_dir_);
   DiagLogOpen((data_dir_ + "/delta_diag.log").c_str());
-  LifecycleLogOpen((data_dir_ + "/hotsst_lifecycle.log").c_str());
 }
 
 HotspotManager::~HotspotManager() = default;

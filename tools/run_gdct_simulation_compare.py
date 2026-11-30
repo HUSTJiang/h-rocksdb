@@ -39,7 +39,6 @@ def main():
         "primary_metric": "writer_seconds: fixed workload wall time, including scans and merge commits",
         "merge_metric": "merge_txn_seconds_sum sums concurrent transactions, not wall time",
         "limitations": ["simulation, not upper-layer application binary",
-                        "historical harness disables background GDCT GC",
                         "no CU-table value materialization in this harness",
                         "single host; repeated runs do not establish statistical significance"],
     }
