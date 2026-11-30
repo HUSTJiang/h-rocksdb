@@ -121,10 +121,8 @@ class TableBackupReadView {
                              const ReadOptions& read_options,
                              std::unique_ptr<Iterator>* iterator) = 0;
 
-  // Returns the current plain value. Phase 1 does not encode wide-column
-  // entities, so implementations must fail instead of projecting away named
-  // columns. The returned Slice only needs to remain valid until the iterator
-  // advances.
+  // Returns the current plain value. Implementations must reject wide-column
+  // entities with named columns. The Slice is valid until the iterator advances.
   virtual Status GetPlainValue(const Iterator& iterator,
                                Slice* value) const = 0;
 
@@ -195,16 +193,12 @@ struct DefaultTableBackupRequest {
   size_t readahead_size = 2ULL << 20;
 };
 
-// Internal visibility context, normalized by the kernel-side adapter from
-// the existing upstream backup context. These are not new mandatory SQL
-// arguments. C is the GaussDB read boundary (committed CSN < C); xmin is the
-// associated XID history boundary. Neither is an XLOG LSN.
+// The kernel-side adapter supplies the GaussDB read boundary C (committed
+// CSN < C) and the associated XID history boundary xmin.
 //
 // The caller guarantees that all transactions visible at C are published
 // before Backup captures its RocksDB snapshot, and retains the required data,
 // transaction history and physical identities for the entire synchronous call.
-// No new lease/token service is required. The engine trusts that contract;
-// it neither creates a global barrier nor converts an LSN into a read view.
 struct GaussdbTableBackupContext {
   CommitSequenceNumber snapshot_csn = kInvalidCsn;
   Xid xmin = kInvalidXid;
@@ -235,8 +229,7 @@ using GaussdbBackupRecordVisitor =
 
 // Per-request state: one fixed read view plus the resolved physical targets.
 // Publication completeness, history retention and stable identities must hold
-// throughout the call. They may be maintained externally by the upstream
-// backup protocol; no new upstream catalog or lease/token API is required.
+// throughout the call. The upstream backup protocol may maintain them.
 class TableBackupRuntimeContext : public TableBackupReadView {
  public:
   ~TableBackupRuntimeContext() override = default;
@@ -288,10 +281,8 @@ class GaussdbTableBackupSourceLease {
   virtual ~GaussdbTableBackupSourceLease() = default;
   ReadOptions read_options;
   std::vector<DefaultTableBackupTarget> targets;
-  // The integration may rely on externally maintained guarantees instead
-  // of introducing a new upstream lease/token API. Override if their validity
-  // can be checked. The default does NOT establish retention/publication/DDL
-  // protection; the caller must maintain those guarantees for the full call.
+  // Override to check the caller's publication, retention and DDL guarantees.
+  // The default trusts the caller to maintain them for the full call.
   virtual Status Revalidate() const { return Status::OK(); }
 
   // Called once after S has been captured. An upstream implementation may
@@ -349,10 +340,10 @@ struct TableRestoreOptions {
   // exclusive with `targets`. Both empty means restore all recorded tables.
   std::vector<TableBackupTableIdentity> tables;
 
-  // Phase-1 restore only supports identity mapping into a physically pristine
-  // default CF. Other CFs need not be pristine or bound,
-  // but the caller must keep the DB offline (no reads, writes, snapshots, DDL,
-  // or compactions) for the whole call.
+  // SST ingestion preserves physical IDs and requires a physically pristine
+  // default CF. The caller must keep the DB offline (no reads, writes,
+  // snapshots, DDL or compactions) for the whole call. Other CFs may contain
+  // data. The record visitor overload ignores this option.
   bool require_pristine_column_families = true;
 };
 

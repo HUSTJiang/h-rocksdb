@@ -6,3 +6,11 @@ _site
 .sass-cache
 *.psd
 *~
+
+# Local test reports and superseded backup design drafts
+/Delta表本地测试总结.md
+/Index与CUDesc本地读链测试总结.md
+/gdct_runtime_backup_validation.md
+/table_backup_restore_group_meeting_ppt_outline.md
+/table_backup_restore_project_design_chapter.md
+/table_range_backup_restore_design.md

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the default-only backup regression suite on the upstream baseline.
+# Run the table backup and restore regression suites.
 # No user database is opened or removed. Test artifacts remain in test temp dirs.
 set -euo pipefail
 

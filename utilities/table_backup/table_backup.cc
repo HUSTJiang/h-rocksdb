@@ -3246,9 +3246,8 @@ Status TableBackupEngine::Restore(DB* db, ColumnFamilyHandle* default_cf,
   s = ValidateSelectedFileSummaries(manifest, selected, actual_summaries);
   if (!s.ok()) return s;
 
-  // The caller's offline gate is an API prerequisite. This local check is
-  // repeated immediately before ingestion so stale/live files and memtable
-  // entries fail closed in the phase-1 whole-CF-pristine model.
+  // The caller keeps the DB offline. Check that the target CF is physically
+  // empty immediately before ingesting the verified files.
   s = CheckRestoreTargetPristine(db, default_cf);
   if (!s.ok()) return s;
 
