@@ -1,301 +1,38 @@
--- Test for LSM CVW flush-read mode
--- This test verifies that cross-VW queries with flushRead mode
--- automatically trigger check&flush on source VW and catchup on target VW
-
-CREATE SCHEMA lsm_cvw_flushread;
-SET SEARCH_PATH TO lsm_cvw_flushread;
-
-set enable_fast_query_shipping = off;
-set enable_cudesc_streaming = off;
-set enable_lsm_cvw_flushread = on;
-set enable_lsm_cvw_delayedread = off;
-
-update pgxc_node set nodeis_central = true where node_name = 'coordinator1';
-
--- add subscription
-select pgxc_group_add_subscription('write_group', 'compute_group1');
-
--- =====================================================
--- Part 1: Create tables and initial data load
--- 首次查询触发 flush
--- =====================================================
-
-SELECT public.change_user('write_user');
-
--- 1.1 Create normal table with primary key
-drop table if exists flush_test_normal;
-create table flush_test_normal(a int PRIMARY KEY, b int, c varchar(20)) 
-    with (ORIENTATION = COLUMN, COLVERSION = 3.0, clsm_mode = all) 
-    DISTRIBUTE BY hash(a) TO GROUP write_group;
-
--- 1.2 Create partitioned table with primary key
-drop table if exists flush_test_part;
-create table flush_test_part(a int PRIMARY KEY, b int, c varchar(20)) 
-    with (ORIENTATION = COLUMN, COLVERSION = 3.0, clsm_mode = all) 
-    DISTRIBUTE BY hash(a) TO GROUP write_group
-    PARTITION BY RANGE(a)
-    (
-        PARTITION p1 VALUES LESS THAN (1000),
-        PARTITION p2 VALUES LESS THAN (2000),
-        PARTITION p3 VALUES LESS THAN (3000)
-    );
-
--- 1.3 Insert large amount of data and merge to CU
-insert into flush_test_normal select generate_series(1, 1000), generate_series(1, 1000), 'row_' || generate_series(1, 1000);
-insert into flush_test_part select generate_series(1, 1000), generate_series(1, 1000), 'part_' || generate_series(1, 1000);
-select hstore_full_merge('flush_test_normal');
-select hstore_full_merge('flush_test_part');
-
--- 1.4 Insert more data to delta (CU + delta 混合)
-insert into flush_test_normal values(1001, 1001, 'delta_row1');
-insert into flush_test_normal values(1002, 1002, 'delta_row2');
-insert into flush_test_normal values(1003, 1003, 'delta_row3');
-insert into flush_test_part values(1001, 1001, 'delta_part1');
-insert into flush_test_part values(1002, 1002, 'delta_part2');
-insert into flush_test_part values(1003, 1003, 'delta_part3');
-
--- 首次查询：触发 flush
-SELECT public.change_user('user1');
-
--- 验证计划走 Cvw Shared CStore Scan
-explain (costs off) select * from flush_test_normal;
-select count(*) from flush_test_normal;
-explain (costs off) select * from flush_test_part;
-select count(*) from flush_test_part;
-
--- 验证索引扫描（不需要再次 flush）
-set enable_seqscan = off;
-set enable_indexscan = on;
-explain (costs off) select * from flush_test_normal where a = 1;
-select * from flush_test_normal where a = 1;
-explain (costs off) select * from flush_test_part where a = 50;
-select * from flush_test_part where a = 50;
-set enable_seqscan = on;
-set enable_indexscan = on;
-
--- =====================================================
--- Part 2: DML operations on write VW
--- 合并所有 DML，统一查询验证，只触发一次 flush
--- =====================================================
-
-SELECT public.change_user('write_user');
-
--- 2.1 INSERT
-insert into flush_test_normal values(2001, 2001, 'insert1');
-insert into flush_test_normal values(2002, 2002, 'insert2');
-insert into flush_test_part values(2001, 502, 'part1_insert1');
-insert into flush_test_part values(2002, 102, 'part2_insert1');
-
--- 2.2 UPDATE
-update flush_test_normal set c = 'updated1' where a = 1;
-update flush_test_normal set c = 'updated_delta' where a = 1001;
-update flush_test_part set c = 'updated_part1' where a = 50;
-update flush_test_part set c = 'updated_delta_part' where a = 150;
-
--- 2.3 DELETE
-delete from flush_test_normal where a = 3;
-delete from flush_test_normal where a = 1003;
-delete from flush_test_part where a = 250;
-
--- 2.4 UPSERT
-insert into flush_test_normal values(1, 999, 'upsert1') on conflict(a) do update set c = 'upserted';
-insert into flush_test_normal values(1001, 999, 'upsert1') on conflict(a) do update set c = 'upserted_delta';
-insert into flush_test_part values(50, 999, 'upsert_part1') on conflict(a) do update set c = 'upserted_part';
-
--- 统一查询验证（首次查询触发 flush）
-SELECT public.change_user('user1');
-select count(*) from flush_test_normal;
-select count(*) from flush_test_part;
-select * from flush_test_normal where a = 1;
-select * from flush_test_normal where a = 1001;
-select * from flush_test_part where a = 50;
-select * from flush_test_part where a = 150;
-select * from flush_test_normal where a >= 2000 order by a;
-select * from flush_test_part where a in (2001, 2002) order by a;
-
--- =====================================================
--- Part 3: Complex queries
--- 先构造数据变化，再统一查询验证，只触发一次 flush
--- =====================================================
-
-SELECT public.change_user('write_user');
-
--- 3.1 为复杂查询准备数据
--- 插入用于 join 匹配的数据
-insert into flush_test_normal values(3001, 3001, 'join_test1');
-insert into flush_test_normal values(3002, 3002, 'join_test2');
-insert into flush_test_part values(3001, 3001, 'join_part1');
-insert into flush_test_part values(3002, 3002, 'join_part2');
-
--- 3.2 为聚合查询准备数据
-update flush_test_normal set b = b + 100 where a between 10 and 20;
-
--- 3.3 为子查询准备数据
-insert into flush_test_normal values(4001, 55, 'subquery_test');
-
--- 统一查询验证（首次查询触发 flush）
-SELECT public.change_user('user1');
-
--- 3.4 Join - 验证计划走 Cvw Shared CStore Scan
-explain (costs off)
-select n.a, n.b, p.c 
-from flush_test_normal n 
-join flush_test_part p on n.b = p.b 
-order by n.a limit 10;
-
-select n.a, n.b, p.c 
-from flush_test_normal n 
-join flush_test_part p on n.b = p.b 
-order by n.a limit 10;
-
--- 3.5 Aggregation - 验证计划走 Cvw Shared CStore Scan
-explain (costs off) select count(*), sum(b) from flush_test_normal;
-select count(*), sum(b) from flush_test_normal;
-
-explain (costs off) select count(*), sum(b) from flush_test_part;
-select count(*), sum(b) from flush_test_part;
-
--- 3.6 Subquery - 验证计划走 Cvw Shared CStore Scan
-explain (costs off)
-select * from flush_test_normal 
-where b in (select b from flush_test_part where a < 100)
-order by a limit 10;
-
-select * from flush_test_normal 
-where b in (select b from flush_test_part where a < 100)
-order by a limit 10;
-
--- =====================================================
--- Part 4: DDL operations on write VW
--- 合并所有 DDL，统一查询验证，只触发一次 flush
--- =====================================================
-
-SELECT public.change_user('write_user');
-
--- 4.1-4.4: 对主表执行 DDL
-alter table flush_test_normal add column d int default 100;
-alter table flush_test_part drop column c;
-alter table flush_test_normal modify column d varchar(12);
-alter table flush_test_part add partition p4 values less than (4000);
-
--- 4.5 创建并准备 truncate 测试表
-drop table if exists flush_test_truncate;
-create table flush_test_truncate(a int PRIMARY KEY, b int) 
-    with (ORIENTATION = COLUMN, COLVERSION = 3.0, clsm_mode = all) 
-    DISTRIBUTE BY hash(a) TO GROUP write_group;
-insert into flush_test_truncate select generate_series(1, 100), generate_series(1, 100);
-
--- 4.6 创建并准备 vacuum full 测试表
-drop table if exists flush_test_vacuum;
-create table flush_test_vacuum(a int PRIMARY KEY, b int) 
-    with (ORIENTATION = COLUMN, COLVERSION = 3.0, clsm_mode = all) 
-    DISTRIBUTE BY hash(a) TO GROUP write_group;
-insert into flush_test_vacuum select generate_series(1, 100), generate_series(1, 100);
-delete from flush_test_vacuum where a <= 50;
-
--- 4.7 创建并准备 truncate partition 测试表
-drop table if exists flush_test_truncate_part;
-create table flush_test_truncate_part(a int PRIMARY KEY, b int) 
-    with (ORIENTATION = COLUMN, COLVERSION = 3.0, clsm_mode = all) 
-    DISTRIBUTE BY hash(a) TO GROUP write_group
-    PARTITION BY RANGE(a)
-    (
-        PARTITION p1 VALUES LESS THAN (100),
-        PARTITION p2 VALUES LESS THAN (200),
-        PARTITION p3 VALUES LESS THAN (MAXVALUE)
-    );
-insert into flush_test_truncate_part select generate_series(1, 300), generate_series(1, 300);
-
--- 4.8 创建并准备 drop partition 测试表
-drop table if exists flush_test_drop_part;
-create table flush_test_drop_part(a int PRIMARY KEY, b int) 
-    with (ORIENTATION = COLUMN, COLVERSION = 3.0, clsm_mode = all) 
-    DISTRIBUTE BY hash(a) TO GROUP write_group
-    PARTITION BY RANGE(a)
-    (
-        PARTITION p1 VALUES LESS THAN (100),
-        PARTITION p2 VALUES LESS THAN (200),
-        PARTITION p3 VALUES LESS THAN (MAXVALUE)
-    );
-insert into flush_test_drop_part select generate_series(1, 300), generate_series(1, 300);
-
--- 执行 DDL 操作
-truncate flush_test_truncate;
-vacuum full flush_test_vacuum;
-alter table flush_test_truncate_part truncate partition p1;
-alter table flush_test_drop_part drop partition p1;
-
--- 统一查询验证（首次查询触发 flush）
-SELECT public.change_user('user1');
-
--- 验证主表 DDL 后的计划
-explain (costs off) select count(*) from flush_test_normal;
-select count(*) from flush_test_normal;
-explain (costs off) select count(*) from flush_test_part;
-select count(*) from flush_test_part;
-select a, d from flush_test_normal where a = 1;
-select a, b from flush_test_part where a = 1;
-
--- 验证 DDL 测试表
-select count(*) from flush_test_truncate;
-select count(*) from flush_test_vacuum;
-select count(*) from flush_test_truncate_part;
-select count(*) from flush_test_drop_part;
-
--- =====================================================
--- Part 5: Read VW query then insert into local table / write VW table
--- =====================================================
-
-SELECT public.change_user('user1');
-
--- 5.1 Create local table
-drop table if exists local_table;
-create table local_table(a int, b int, c varchar(20));
-
--- 5.2 Read and insert into local table
-insert into local_table 
-select a, b, c from flush_test_normal order by a limit 10;
-insert into local_table 
-select a, b, c from flush_test_normal where a > 100 order by a limit 10;
-
-select count(*) from local_table;
-select * from local_table order by a limit 5;
-
--- 5.3 Insert into write VW table using cudesc streaming
-SELECT public.change_user('write_user');
-drop table if exists flush_test_insert_target;
-create table flush_test_insert_target(a int PRIMARY KEY, b int, c varchar(20)) 
-    with (ORIENTATION = COLUMN, COLVERSION = 3.0, clsm_mode = all) 
-    DISTRIBUTE BY hash(a) TO GROUP write_group;
-
-SELECT public.change_user('user1');
-set enable_cudesc_streaming = on;
-insert into flush_test_insert_target 
-select a, b, c from flush_test_normal where a <= 10 order by a;
-set enable_cudesc_streaming = off;
-
--- 验证 cudesc streaming 插入结果（触发 flush）
-explain (costs off) select * from flush_test_insert_target;
-select count(*) from flush_test_insert_target;
-select * from flush_test_insert_target order by a;
-
--- =====================================================
--- Part 6: Cleanup
--- =====================================================
-
-SELECT public.change_user('write_user');
-drop table if exists flush_test_normal;
-drop table if exists flush_test_part;
-drop table if exists flush_test_truncate;
-drop table if exists flush_test_vacuum;
-drop table if exists flush_test_truncate_part;
-drop table if exists flush_test_drop_part;
-drop table if exists flush_test_insert_target;
-
-SELECT public.change_user('user1');
-drop table if exists local_table;
-
-SELECT public.change_user('write_user');
-select pgxc_group_drop_subscription('write_group', 'compute_group1');
-
-DROP SCHEMA lsm_cvw_flushread cascade;
+改动
+void AllVersionsIteratorForDelta::FindValid() {
+  FindValidBaseline();          // 原：if (!cache_versions_) ... else FindValidImpl<false>()
+}
+enable_delta_cf_acceleration 仍为 true，只改 delta CF 的读版本解析路径。
+1. 原来有两条读路径，只差「CSN 从哪来」
+delta 扫描时，对每个内部 key 要拿到它的 CSN，才能判断可见性。
+- baseline 路径 FindValidBaseline()（all_versions_iterator_impl.cc:167）
+status_ = gaussdb_->GetCommitSeqeunceNumber(ikey.sequence, csn);  // 直接查权威 CSNLOG
+- 加速路径 FindValidImpl<false>()（:394）
+status_ = GetCommitSeqeunceNumber(ikey.sequence, &csn);  // 成员函数，先查缓存
+成员 GetCommitSeqeunceNumber（:267）在 cache_versions_=true 时依次查：
+1. 迭代器本地缓存 LookupVersion；
+2. DB 级镜像缓存 gaussdb_->LookupPublishedVersionSpan()（gaussdb_txn_db.cc:784）；
+3. 都没命中才回退到权威 CSNLOG。
+所以加速路径 = 「先信缓存，miss 才查 CSNLOG」。
+2. 为什么缓存会返回错误的 CSN
+published_spans_ 是 CSNLOG 的派生镜像，由事务提交/回滚路径写入：
+// gaussdb_txn_db.cc:779
+if (status.ok() && (CSNIsCommitted(csn) || CSNIsAborted(csn)))
+    RememberPublishedVersionSpans(spans, csn, trailing_start, trailing_count);
+在写 VW（primary）上，它是和 CSNLOG 在同一次提交里一起写的，所以一致。
+但 clsm_cvw_flushread 的计算 VW 是 RocksDB 次级实例：
+- catchup 时 FindAndRecoverLogFiles 重放 WAL，CSNLOG 被更新；
+- 随后只调了 ResetCsnlogCache()（db_impl_secondary.cc:646）→ lsn_csn_log_.ResetCSNLOG()（db_impl_gaussdb.cc:46），只失效 CSNLOG 页缓存；
+- 而 ResetCsnlogCacheForSecondary()（gaussdb_txn_db.cc:1584）也只做这一件事，没有失效 published_spans_。
+结果：次级实例 catchup 后，权威 CSNLOG 已经是新状态，但 published_spans_ 还是旧的 → LookupPublishedVersionSpan 返回过期/错误的 CSN。
+3. 一个错误 CSN 如何变成「丢行/读旧值」
+FindValidImpl 拿到 CSN 后直接用它做可见性判断：
+- CSNIsAborted(csn) → continue（all_versions_iterator_impl.cc:193），该版本被当成已回滚跳过 → 行消失；
+- CSNIsCommitted(csn) → 用它当 xmin（:235），错误的 xmin 会改变「哪个版本可见 / 哪个 delete 生效」 → 读回旧值或选中错误版本。
+这正好对应 regression.diffs 里观察到的现象：计数变少（1006→819、201→181）、order by a 返回的行被替换（21,22 → 14,18）。而且只有计算 VW 错、写 VW 对——因为写 VW 没有 catchup，缓存与 CSNLOG 始终一致。
+4. 为什么改成 FindValidBaseline() 就对了
+- 它绕开了整个派生缓存，每次都直接查唯一权威源 CSNLOG，不存在「缓存与权威源不一致」的问题，可见性判断必然和当前已提交状态一致。
+- 它本身就是 stage4 之前 baseline 的 FindValid() 逻辑，等于恢复原版读语义，风险最低。
+- 只影响读侧的版本解析，Delta CF 生命周期优化（flush/consume/reclaim、CU memtable）本身不受影响，enable_delta_cf_acceleration 保持 true。
+- 代价是少了一层读缓存、每次多查一次 CSNLOG；用这点性能换正确性。
+补充：之前试过「在 ResetCsnlogCacheForSecondary 里清 published_spans_」，但实测不稳定（第一次过、复跑失败）——因为只是在一个点失效缓存，仍有其它时序窗口；而直接不走缓存是确定性的。
