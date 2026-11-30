@@ -37,18 +37,18 @@ Questions and discussions are welcome on the [RocksDB Developers Public](https:/
 
 **Delta** 使用 `gdct_simulation_bench` 在 Delta 列族上分别运行原生删除、仅 L0 分区、仅 GDCT、L0 分区加 GDCT 四种模式。每组对 2 张表、4 个 CU 执行插入、更新、合并删除和扫描，并核对完成数和数据错误数。
 
-**Index** 比较当前分支 `enable_index_cf_acceleration` 关闭和开启两组。每组独立建库、写入并刷盘，再用 8 个线程预热和计时。每次查询先从 Index 取出行位置，按它在 Delta 上执行 1 次 Seek，再对该 CU 的 14 个 CUDesc 描述逐个执行 Get。两组使用相同的数据、查询序列和 256 MiB Index 块缓存。
+**Index** 沿用 `stage4` 分支提交 `8fb7d5e` 中的 Q3 客户点查负载。脚本分别关闭和开启本分支的 `enable_index_cf_acceleration`，为每组生成相同的数据，并等待刷盘与自动合并完成。每组先用 `--read_mode=checked` 执行 256 次查询，检查 Index 返回的行位置、Delta 历史和 CUDesc 描述，再单独运行 `--read_mode=pure` 预热和计时。计时阶段使用模型中的行位置，跳过值解码，每次执行 1 次 Index Get、1 次 Delta Seek 和 14 次 CUDesc Get。负载源码见 [gaussdb_read_chain_bench.cc](tools/gaussdb_read_chain_bench.cc)。
 
-| Index 规模 | 每组 Index 记录 | 每组预热查询 | 每组计时查询 |
+| Index 规模 | 各表合计 Index 记录 | 每组预热查询（8 线程合计） | 每组计时查询 |
 | --- | ---: | ---: | ---: |
-| `smoke`（默认） | 120,000 | 1,024 | 8,192 |
-| `full` | 60,000,000 | 1,000,000 | 20,000,000 |
+| `smoke`（默认） | 127,444 | 1,024 | 8,192 |
+| `full` | 60,014,125 | 1,000,000 | 20,000,000 |
 
 ```sh
 ./tools/test_index_local.sh full
 ```
 
-Index 的 `phase=read` 输出包含实测调用次数、完整查询吞吐、墙钟耗时、采样 P50/P95/P99 延迟、每查询 CPU 时间和读进程峰值 RSS。完整规模每组应完成 2,000 万次 Index Get、2,000 万次 Delta Seek 和 2.8 亿次 CUDesc Get。
+两组使用相同的查询种子和 256 MiB 块缓存总预算，Index 独享 128 MiB，其余列族共享 128 MiB。原程序在 `q3:` 行输出查询数、墙钟耗时和吞吐，随后输出采样 P50/P95/P99 延迟及各列族调用次数。完整规模每组应完成 2,000 万次 Index Get、2,000 万次 Delta Seek 和 2.8 亿次 CUDesc Get。
 
 两套脚本均以退出码 0 表示通过。默认共用 `build-local-tests/` 构建目录，可用 `BUILD_DIR` 和 `JOBS` 调整构建位置和并行度。测试库使用临时目录，运行结束后自动清理。完整规模请将 `TMPDIR` 指向预留数十 GiB 空间的磁盘。
 

@@ -5,13 +5,14 @@ usage() {
   cat <<'EOF'
 Usage: tools/test_index_local.sh [smoke|full]
 
-Each profile prepares and reads an independent database for both settings of
-enable_index_cf_acceleration. Eight threads execute one Index Get, one Delta
-Seek and fourteen CUDesc Gets per query.
+Run the original GaussDB Q3 customer point lookup with Index acceleration off
+and on. Each group prepares its own database, checks 256 queries in checked
+mode, then warms up and measures the pure read workload using eight threads.
+Each query issues one Index Get, one Delta Seek and fourteen CUDesc Gets.
 
-Profile   Index rows    Warmup queries   Timed queries (per setting)
-smoke        120,000             1,024           8,192
-full      60,000,000         1,000,000      20,000,000
+Profile   Total Index rows    Warmup queries per thread    Timed queries per group
+smoke              127,444                          128                      8,192
+full            60,014,125                      125,000                 20,000,000
 
 The default is smoke. BUILD_DIR selects the CMake build directory, JOBS sets
 build parallelism (default 2), and TMPDIR selects the parent for temporary
@@ -25,8 +26,16 @@ if (( $# > 1 )); then
   exit 2
 fi
 case "${1:-smoke}" in
-  smoke) rows=120000; warmup=1024; reads=8192 ;;
-  full)  rows=60000000; warmup=1000000; reads=20000000 ;;
+  smoke)
+    dimensions=(--warehouses=4 --items=1000 --orders=20 --lines=1)
+    warmup=128
+    reads=8192
+    ;;
+  full)
+    dimensions=(--warehouses=375)
+    warmup=125000
+    reads=20000000
+    ;;
   -h|--help) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -41,9 +50,27 @@ cmake --build "$build_dir" --target gaussdb_read_chain_bench --parallel "${JOBS:
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/rocksdb-index-read-chain.XXXXXXXX")
 trap 'rm -rf -- "$work_dir"' EXIT
 bench="$build_dir/gaussdb_read_chain_bench"
-for group in baseline optimized; do
-  db="$work_dir/$group"
-  "$bench" prepare "$db" "$group" "$rows"
-  "$bench" read "$db" "$group" "$rows" "$warmup" "$reads"
+run_q3() {
+  local mode=$1 warmup_per_thread=$2 queries=$3
+  local log="$work_dir/$mode.log"
+  shift 3
+  "$bench" "$@" --mode=read "--read_mode=$mode" "--warmup=$warmup_per_thread" \
+    "--reads=$queries" | tee "$log"
+  if ! grep -Eq "^q3: queries=$queries .* rows=$queries " "$log" ||
+     ! grep -Eq "^  index:Get=$queries Seek=0 Next=0 delta:Seek=$queries Next=[0-9]+ entries=[0-9]+ cudesc:Get=$((queries * 14))$" "$log" ||
+     ! grep -Fxq "  classes: q3=$queries" "$log"; then
+    echo "Unexpected Q3 read counts in $mode mode (expected $queries queries)" >&2
+    return 1
+  fi
+}
+
+for acceleration in 0 1; do
+  db="$work_dir/db-$acceleration"
+  common=("--db=$db" --benchmarks=q3 --threads=8 --cache_bytes=268435456
+          "--cf_acceleration=$acceleration" "${dimensions[@]}")
+  echo "Preparing Q3 fixture with Index acceleration=$acceleration"
+  "$bench" "${common[@]}" --mode=prepare
+  run_q3 checked 0 256 "${common[@]}"
+  run_q3 pure "$warmup" "$reads" "${common[@]}"
   rm -rf -- "$db"
 done
