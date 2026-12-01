@@ -1,9 +1,869 @@
-最终改动（仅一处）
-gaussdb/rocksdb/utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc
-void AllVersionsIteratorForDelta::FindValid() {
-  // delta 读路径固定走权威 CSNLOG，绕开 stage4 新增、且在次级实例
-  // catchup 后会过期的 published-span 版本缓存。
-  FindValidBaseline();
+# TPC-C 负载与 RocksDB Delta 优化的错配分析
+
+> 目的：基于 GaussDB 源码与 RocksDB 源码的实际调用链，逐条指出当前 TPC-C 负载与 Delta CF 生命周期优化之间的不匹配点，并给出"负载侧 + RocksDB 侧"如何更好结合的详细方向。
+>
+> 方法：本文所有结论来自代码阅读与本地实测，不引用 RocksDB 优化说明文档。代码行号以当前工作区为准。
+>
+> 代码基线：
+> - GaussDB：`/ssd2/wx1485003/projects/gaussdb/Code/src`
+> - RocksDB：`/ssd2/wx1485003/projects/gaussdb/rocksdb`（分支 `stage4`，HEAD `c96af906e5 init rocksdb`，父提交 `2128bbbcc0`）
+> - 负载：`/ssd2/wx1485003/projects/test/tpcc_gsql_benchmark/tpcc_gsql_benchmark`
+
+---
+
+## 目录
+
+1. [环境与负载概况](#1-环境与负载概况)
+2. [调用链：SQL 行为如何变成 RocksDB 行为](#2-调用链sql-行为如何变成-rocksdb-行为)
+3. [Delta 优化真正生效的六个判定点](#3-delta-优化真正生效的六个判定点)
+4. [当前负载的逐项错配](#4-当前负载的逐项错配)
+5. [量化分析](#5-量化分析)
+6. [如何更好结合：负载侧](#6-如何更好结合负载侧)
+7. [如何更好结合：RocksDB 侧](#7-如何更好结合rocksdb-侧)
+8. [判定点 × 负载参数矩阵](#8-判定点--负载参数矩阵)
+9. [验证方法与观测指标](#9-验证方法与观测指标)
+10. [正确性边界与风险](#10-正确性边界与风险)
+11. [附录：关键代码位置索引](#11-附录关键代码位置索引)
+
+---
+
+## 1. 环境与负载概况
+
+### 1.1 集群
+
+| 项 | 值 |
+|---|---|
+| 拓扑 | 单 DN（`coordinator1` + `datanode1`），GTM |
+| CN 端口 | 50510 |
+| DN 端口 | 50511 |
+| `max_connections` | 500（`datanode1/postgresql.conf`） |
+| `max_prepared_transactions` | 400 |
+| `table_buckets` | 4 |
+| 表空间 | `cu_obs_tbs`（本地 `/ssd2` 目录，逻辑上作为 OBS 表空间） |
+| RocksDB | `stage4`，Delta CF 生命周期优化默认开启 |
+
+### 1.2 表定义
+
+`01_create_tables.sql` 中 9 张表全部为：
+
+```sql
+WITH (orientation=column, enable_hstore_opt=on, clsm_mode=all)
+```
+
+即 v3 hstore_opt + turbo + CLSM。注意：
+
+- v3 下 `ClearV3EnableDelta` 会把用户显式写的 `enable_delta=on` 强制清成 `off`（`create_table_cmd_internal.cpp:391-397`）。因此 `pg_class.reloptions` 显示 `enable_delta=false` 是正常的。
+- CLSM 表的 delta 数据仍然写入名为 `delta` 的 RocksDB 列族：`RelationIsClsmEnabled` 分支使用 `KVType::KV_DELTA`（`cstore_htap_am.cpp:181-183,1339-1341`）。
+- 所以"`enable_delta=false` 导致 delta 优化没跑"是误判；delta 路径是通的，问题在负载形态。
+
+### 1.3 benchmark 参数
+
+`config.json`：
+
+```json
+{
+  "warehouses": 100,
+  "write_clients": 500,
+  "max_concurrent": 500,
+  "batches_per_client": 1,
+  "order_batch": 200,
+  "partition": false,
+  "table_type": "lsm",
+  "ratios": {
+    "order_line": 10,
+    "stock_update": 10,
+    "orders": 1,
+    "new_order": 1,
+    "warehouse_update": 0.25,
+    "district_update": 0.25,
+    "customer_update": 0.5,
+    "history_insert": 1
+  }
 }
-- 这就是 baseline 原有的读语义（FindValidBaseline 即原 FindValid 的逻辑），属于恢复原版行为；
-- enable_delta_cf_acceleration 保持 true，Delta 生命周期优化的其余部分不受影响；
+```
+
+由此推导出的每 client 每 batch 语句数：
+
+| 表 | 操作 | 语句数 | 形态 |
+|---|---|---:|---|
+| order_line | INSERT | 1 条 | 多行 VALUES，2000 行 |
+| stock | UPDATE | 2000 条 | 单行主键点查 |
+| orders | UPSERT | 200 条 | `INSERT ... ON CONFLICT DO UPDATE` |
+| new_order | INSERT | 1 条 | 多行 VALUES，200 行 |
+| warehouse | UPDATE | 50 条 | 单行主键点查 |
+| district | UPDATE | 50 条 | 单行主键点查 |
+| customer | UPDATE | 100 条 | 单行主键点查 |
+| history | INSERT | 1 条 | 多行 VALUES，200 行 |
+
+DELETE 阶段（`gen_workload_delete.py`）：
+
+| 表 | 操作 | 语句数 | 形态 |
+|---|---|---:|---|
+| order_line | DELETE | 1 条 | 范围条件 `ol_number BETWEEN 1 AND 2000` |
+| stock | UPDATE | 2000 条 | 单行主键点查 |
+| new_order | DELETE | 1 条 | 范围条件 `no_o_id BETWEEN ...` |
+| orders | UPDATE | 1 条 | 范围条件 `o_id BETWEEN ...` |
+| warehouse | UPDATE | 50 条 | 单行主键点查 |
+| district | UPDATE | 50 条 | 单行主键点查 |
+| customer | UPDATE | 100 条 | 单行主键点查 |
+| history | DELETE | 200 条 | 单行条件（`h_c_w_id/h_c_d_id/h_c_id/h_date`） |
+
+合计每 client 每 batch：INSERT 阶段约 4403 条语句；DELETE 阶段 202 条 DELETE + 2201 条 UPDATE。
+
+### 1.4 阶段顺序
+
+`run_all.sh`：
+
+```
+Step 1 setup（建表 + COPY 加载 + 建主键 + ANALYZE）
+Step 2 write（并发 INSERT）
+Step 3 delete（并发 DELETE/UPDATE）
+Step 4 query（并发查询，每个查询迭代 3 次）
+```
+
+前次运行观测（2026-11-30 ~ 12-01）：
+
+- DELETE 阶段 20:32:39 → 23:57:43，约 3.4 小时。
+- Query 阶段 `05_query_stock_level` 的 `CStore Scan on stock` A-time 443,952 ms。
+- 第 6 次 checkpoint 卡死：4 个 worker 在 `InitProcess` 被 `Already too many clients` 拒绝（`proc.cpp:573`），checkpointer 永久停在 `WaitAllKvCheckpointWorkersFinish`。
+
+---
+
+## 2. 调用链：SQL 行为如何变成 RocksDB 行为
+
+### 2.1 分层
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│ SQL 语义层                                                    │
+│   backend/parser、rewrite、optimizer、executor                │
+│   执行器入口：executor/vecexecutor/vecnode/vecmodifytable.cpp │
+│              executor/vecexecutor/vecnode/scan/veccstore*.cpp │
+└──────────────────────────┬──────────────────────────────────┘
+                           │  CStoreInsertSet / CStoreUpdate / CStoreDelete
+┌──────────────────────────▼──────────────────────────────────┐
+│ 列存/CLSM 存储格式层（access）                                 │
+│   access/cstore：CStoreInsert、HtapInsert、HtapDelete、       │
+│                  CStoreScan、CStoreIndexScan                  │
+│   access/clsm：ClsmCommon、InsertMultiOprToHstoreOpt4LSM、    │
+│                GetAllVersion*DeltaScanIter                    │
+└──────────────────────────┬──────────────────────────────────┘
+                           │  KVHandle / KVDelta / KVCudesc / KVIndex
+┌──────────────────────────▼──────────────────────────────────┐
+│ KV 抽象层（access）                                           │
+│   access/kvstore：KVHandle::TxnPut/TxnDelete、KVStore::*、     │
+│                   KVStoreScan、kv_checkpointer               │
+└──────────────────────────┬──────────────────────────────────┘
+                           │  GaussdbTxn / GaussdbTxnDB
+┌──────────────────────────▼──────────────────────────────────┐
+│ RocksDB 引擎（独立源码树）                                     │
+│   rocksdb/utilities/transactions/gaussdb/*                    │
+│   rocksdb/memtable/delta_cu_rep.cc                            │
+│   rocksdb/db/flush_job.cc、builder.cc、                       │
+│   db/db_impl/db_impl_compaction_flush.cc                      │
+└─────────────────────────────────────────────────────────────┘
+```
+
+行存（`access/heap`）走 buffer manager，不经过 RocksDB；当前所有表都是列存 CLSM，所以全部走上面这条链。
+
+### 2.2 INSERT / COPY
+
+```
+executor/vecexecutor/vecnode/vecmodifytable.cpp:624
+  ExecVecInsert<CStoreInsertSet, ...>
+  └─ access/cstore/cstore_insert_set.cpp:393 / :423   BatchInsert
+       └─ access/cstore/cstore_insert_func.cpp:229    BatchInsertForBulkRows
+            └─ access/cstore/cstore_insert_delta.cpp:412
+                 m_htapInsert->InsertBatch(batchRowPtr, options, bucketId, binlogAction)
+                 └─ access/cstore/cstore_htap_am.cpp:1679  HtapInsert::InsertBatch
+                      └─ :1633  InsertBatch4Opt
+                           ├─ cstore_htap_buffer_insert.cpp:1549  HtapGetNextCU
+                           └─ access/clsm/clsmdelta.cpp:122
+                                InsertMultiOprToHstoreOpt4LSM
+                                └─ :139  kvDelta.TxnPut(..., needFlush = (i == tupleCount-1))
+                                     └─ access/kvstore/kv_handle.cpp:242  KVHandle::TxnPut
+                                          └─ access/kvstore/kv_store.cpp:747  KVStore::TxnPut
+                                               └─ rocksdb: GaussdbTxn::PutUnlock
+                                                    └─ WriteBatch → DeltaCuRep → WAL/memtable
+```
+
+COPY 使用同一段下半部分，入口在 `commands/copy/copyfrom.cpp:860,888`。
+
+### 2.3 UPDATE
+
+```
+executor/vecexecutor/vecnode/vecmodifytable.cpp:666
+  ExecVecUpdate<CStoreUpdate>
+  └─ access/cstore/cstore_update.cpp
+       ├─ :571  m_htapInsert->InsertTuple(values, nulls, options)   ← 新值
+       └─ 旧值删除走 HtapDelete / ClsmCommon
+```
+
+UPDATE 在 delta CF 上同时产生 **Put（新值）** 和 **Delete（旧值 consume）**。
+
+### 2.4 DELETE
+
+```
+executor/vecexecutor/vecnode/vecmodifytable.cpp:875
+  ExecVecDelete<CStoreDelete>
+  └─ access/cstore/cstore_delete.cpp:148   HtapDelete
+       └─ access/cstore/cstore_htap_am_delete.cpp
+            └─ access/clsm/clsmdelta.cpp:852   kvDelta.TxnDelete(...)
+                 └─ access/kvstore/kv_handle.cpp:491  KVHandle::TxnDelete
+                      └─ access/kvstore/kv_store.cpp:1153  KVStore::TxnDelete
+                           └─ rocksdb: GaussdbTxn::Delete
+```
+
+delta CF 上的 Delete 在 `DeltaCuRep` 中被编码为 **consume 记录**（`delta_cu_rep.cc:730-751`），不是普通墓碑。
+
+### 2.5 SELECT
+
+```
+executor/vecexecutor/vecnode/scan/veccstore.cpp          CStore Scan
+executor/vecexecutor/vecnode/scan/veccstoreindexscan.cpp CStore Index Scan
+  └─ access/cstore/cstore_am.cpp / cstore_am_bucket.cpp / cstore_am_opt.cpp
+       ├─ CUDescKVScan / KVStoreScan → access/kvstore/kv_scan.cpp、kv_cursor_impl.cpp
+       └─ KVDelta::GetAllVersionDeltaData  access/kvstore/kv_delta.cpp:27
+            └─ rocksdb: TransactionDB::GetAllVersionsForDelta
+                 └─ AllVersionsIteratorForDelta
+                      └─ utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc
+```
+
+点查（`TxnGet`）不创建 `AllVersionsIterator`；只有 range/prefix/CU 扫描才会。
+
+### 2.6 事务
+
+| 行为 | 位置 |
+|---|---|
+| 事务开始挂接 KVStore | `access/transam/xact.cpp:4071 AtStart_KVStore` |
+| 事务 prepare | `access/transam/xact.cpp:900 AtPrepare_KVStore` |
+| 子事务回滚 | `access/transam/xact.cpp:3004 AtSubAbort_KVStore` |
+| KV 事务封装 | `access/kvstore/kv_xact.cpp`、`kv_handle.cpp` |
+| checkpoint worker | `access/kvstore/kv_store.cpp`、`kv_checkpointer.cpp` |
+| 线程创建/回收 | `postmaster/postmaster.cpp`（`IS_KV_WORK_THREAD`） |
+
+---
+
+## 3. Delta 优化真正生效的六个判定点
+
+下面每个判定点都是 RocksDB 代码里明确的条件，不是文档描述。
+
+### 判定点 1：写批 >256 KiB 且 ≤1 MiB、≥512 条
+
+`gaussdb_txn_db.cc:217-224`：
+
+```cpp
+if (copy_records != nullptr && contents.size() > (256U << 10) &&
+    contents.size() <= (1U << 20) && batch->Count() >= 512 &&
+    contents[WriteBatchInternal::kHeader] == static_cast<char>(kTypeNoop)) {
+  copy_records->end_offset = WriteBatchInternal::kHeader + 1;
+  copy_records->records.reserve(batch->Count());
+}
+```
+
+调用顺序：`CountSubBatches`（`gaussdb_txn.cc:481`）在 `MarkEndPrepare`（`:495`）之前，此时第一条记录仍是 `kTypeNoop`，条件有效。
+
+只有 `copy_records` 非空，`WriteImpl` 才拿到它（`gaussdb_txn.cc:546-547`），才有"一次解析 + 并行 memtable 追加"。
+
+### 判定点 2：同一 WriteBatch 单 CF、同方向、严格递增、无重复
+
+`gaussdb_txn_db.cc:120-153`（`CfOrderedBatchCounter::CountKey`）：
+
+```cpp
+if (keys->cf != cf) eligible_ = false;                 // 跨 CF 出局
+const int cmp = keys->comparator->Compare(keys->previous, key);
+if (cmp == 0) { ... ++batches_; }                      // 重复 key 开新子批
+else { if (keys->direction != 0 && keys->direction != direction) eligible_ = false; }
+```
+
+`bulk_delta_` 要求所有 key 都在 `delta` CF 且 `BytewiseComparator`（`:133-134`）。`DeleteCF`/`SingleDeleteCF`/`MergeCF` 会置 `bulk_delta_=false`（`:75-85`）。
+
+### 判定点 3：同一批 Put 落在同一 CU 的连续 offset
+
+`delta_cu_rep.cc:687-712`：
+
+```cpp
+cu = batch->cu;
+if (!cu || memcmp(cu->prefix, key.data(), 16)) {   // 16 字节 CU 前缀变化
+  EndBatchContext(batch);
+  cu = batch->cu = FindCu(key.data());
+  ...
+}
+if (!batch->locked) { cu->writer.lock(); ... }     // 每个 CU 一把 writer 锁
+```
+
+CU/offset 由 `GetV3OptNextCU`（`cstore_htap_buffer_insert.cpp:752-795`）分配：
+
+- `rows == MaxBatchRows(60000)` → 全新整 CU（`rowOffset=0`，`:767-773`）；
+- 否则复用当前 CU 剩余空间：`deltaSize+size < 512MB && rowOffset+rows <= 60000`（`:776-784`）；
+- 否则切下一个 CU（`:785-794`）。
+
+常量：
+
+| 常量 | 值 | 位置 |
+|---|---|---|
+| `BatchMaxSize` | 1000 | `postgres.h:658` |
+| `RelMaxFullCuSize` | 60000 行/CU | `rel_gs.h:569` |
+| `MAX_BATCH_ROWS` | 60000 | `relation.h:178` |
+| `BULKLOAD_MAX_MEMSIZE` | 1 GB（CU 切换阈值 /2 = 512 MB） | `cstore_vector.h:18` |
+
+### 判定点 4：单次 flush 数据量 ≥ 2×64 MB 才启用并行 flush
+
+`flush_job.cc:1388-1390`：
+
+```cpp
+DeltaFlushWorkerReservation workers(
+    target != 0 && total_data_size / target >= 2 &&
+    !mutable_cf_options_.enable_blob_files);
+```
+
+`target = target_file_size_base = 64 MB`（`:1373`），即 flush 输入 ≥128 MB 才最多起 2 个额外线程（`kMaxExtraDeltaFlushWorkers=4`，`DeltaFlushWorkerReservation` 每次最多 2 个，`:57,68`）。
+
+### 判定点 5：CU 扫描预告
+
+`all_versions_iterator_impl.cc:104-108`：
+
+```cpp
+if (delta_scan_cf_ != 0 && iterate_lower_bound_ != nullptr &&
+    iterate_lower_bound_->size() == 16 && Valid() &&
+    entry_.key.size() == 28 && entry_.key.starts_with(*iterate_lower_bound_)) {
+  db->PreviewDeltaRetirement(delta_scan_cf_, *iterate_lower_bound_);
+}
+```
+
+条件很硬：**lower_bound 必须正好是 16 字节的 CU 前缀**。`PreviewDeltaRetirement`（`db_impl_compaction_flush.cc:2200-2266`）随后按该 CU 记录相交的 DATA 文件，最多 64 个 CU × 16 个文件。
+
+`flush_job.cc:1125-1133` 从 `delta_scan_previews` 构造 `scanned_cus`，传给 `PlanDeltaFlushWindows`（`:1374-1376`）。previews 只影响窗口边界的微调（`:209-234`），窗口本身仍按 target 切分。
+
+### 判定点 6：flush 淘汰和文件退役都必须先有 consume 文件
+
+`builder.cc:405-419`：
+
+```cpp
+if (delta_data_only && version != nullptr &&
+    delta_flush_min_sequence != kMaxSequenceNumber &&
+    version->storage_info()->HasDeltaConsumeFiles() && ... &&
+    (!snapshot_checker || (snapshot_checker->UseCustomJobSnapshot() &&
+                           snapshot_checker->HasStableTerminalKeyStates()))) {
+  auto proof = std::make_unique<DeltaPersistentReclaim>(...);
+```
+
+`db_impl_compaction_flush.cc:2309`：
+
+```cpp
+if (!cfd->ioptions()->enable_delta_local_lifecycle || ...
+    !cfd->current()->storage_info()->HasDeltaConsumeFiles()) return Status::OK();
+```
+
+consume 的来源是 delta CF 上的 Delete（`delta_cu_rep.cc:730-751`），同一 CU 内连续 offset 的 consume 能合并成一个 span（`:908-959`），不连续的只能单点记录（`:966`）。
+
+`SweepDeltaReclamation`（`db_impl_compaction_flush.cc:2101-2145`）只有在 `num_deletes + imm deletes != 0` 时才做内存 payload 回收，只有 `HasDeltaConsumeFiles()` 才做 `ReclaimDeltaFiles`。
+
+---
+
+## 4. 当前负载的逐项错配
+
+### 4.1 写批形态
+
+#### 4.1.1 单条 INSERT 落在 256 KiB 门槛之下
+
+- 代码假设：`copy_records` 需要 `>256 KiB && ≤1 MiB && ≥512 条`（`gaussdb_txn_db.cc:217-224`）。
+- 负载实际：order_line 单条 INSERT 实测 **196,008 字节 / 2007 行**（`workload/insert/client_0.sql`）。
+- 差 66 KB。
+- 后果：`copy_records=nullptr`，解析复用 + 并行追加不触发。`ordered` 仍成立，所以只拿到 `batch_cnt=1` 的轻量收益。
+
+#### 4.1.2 单行 UPDATE/DELETE 无法形成批量
+
+- 代码假设：`CfOrderedBatchCounter` 对单个 WriteBatch 判定；`DeltaCuRep` 的 batch context 对同一批内连续 key 复用（`delta_cu_rep.cc:687-712`）。
+- 负载实际：stock 2000 条、warehouse/district/customer 各几十条，**每条一条 SQL、autocommit 一个事务**（`gen_workload.py:171-251`、`gen_workload_delete.py:170-204`）。
+- 后果：每个 WriteBatch 只有 1 行，走 `Count==1` 快路径（`gaussdb_txn_db.cc:182-212`）；`DeltaCuRep` 无 batch context（`EncodeEntry` 的 else 分支 `:713-716`），每次 `FindCu` + CU 锁；没有批量收益。
+
+#### 4.1.3 UPSERT 破坏 `bulk_delta_`
+
+- 代码假设：同 CF、同方向、无重复；`DeleteCF`/`SingleDeleteCF`/`MergeCF` 置 `bulk_delta_=false`（`gaussdb_txn_db.cc:75-85,133-134`）。
+- 负载实际：orders 的 `INSERT ... ON CONFLICT DO UPDATE`（`gen_workload.py:194-199`）。
+- 后果：UPSERT 产生的 Put+Delete 混合让 `eligible_=false`，退回普通 `SubBatchCounter`。
+
+#### 4.1.4 UPDATE 的 Put+Delete 混合
+
+- 代码假设：同 4.1.3。
+- 负载实际：每条 UPDATE 在 delta CF 产生新值 Put + 旧值 Delete（`cstore_update.cpp:571`）。
+- 后果：单条 UPDATE 的 WriteBatch 内 Put/Delete 交替，ordered 判定失败。
+
+#### 4.1.5 CU 连续性假设与数据分布
+
+- 代码假设：`DeltaCuRep` 按 16 字节 CU 前缀切 batch；`GetV3OptNextCU` 的整 CU 分支需要 `rows == 60000`（`cstore_htap_buffer_insert.cpp:767`）。
+- 负载实际：order_line 2000 行/批，`rows != 60000`，走"复用当前 CU 剩余空间"分支（`:776-784`）；60000 行/CU，每 30 批跨一次。
+- 后果：拿不到整 CU 分配；跨 CU 批次切 batch context。
+
+#### 4.1.6 500 并发与 CU writer 锁
+
+- 代码假设：每个 CU 一把 `cu->writer` 锁（`delta_cu_rep.cc:698,981`）。
+- 负载实际：500 clients、`table_buckets=4`，少量 CU 被高并发写。
+- 后果：同一 CU 写串行化；`FindCu` 的 16 槽 thread_local 缓存（`:31`）在跨 CU 批次间易抖动。
+
+### 4.2 consume / 退役
+
+#### 4.2.1 单点 consume 无法形成连续 span
+
+- 代码假设：连续 offset 的 consume 才 `ExtendSpan` 合并（`delta_cu_rep.cc:908-959`）；离散 offset 单点记录（`:966`）。
+- 负载实际：stock/warehouse/district/customer 是单行 UPDATE；history 是单行 DELETE（`gen_workload_delete.py:209-221`）。
+- 后果：consume 碎片化，flush 淘汰和整文件退役难以命中。
+
+#### 4.2.2 点查不产生 `delta_scan_previews`
+
+- 代码假设：`PreviewDeltaRetirement` 需要 16 字节 lower_bound + key starts_with（`all_versions_iterator_impl.cc:104-108`），且由 AllVersionsIterator 触发。
+- 负载实际：q1-q8、q10-q15 全是 PK 点查（`04_query_point_lookup.sql`），走 `TxnGet`/Index Scan，不创建 delta AllVersionsIterator；只有 q9 是 order_line range。
+- 后果：`delta_scan_previews` 基本为空 → `PlanDeltaFlushWindows` 的 preview 边界微调失效（`flush_job.cc:209-234`）；`ReclaimDeltaFiles` 的 previewed candidate 为空（`db_impl_compaction_flush.cc:2316-2319`）。
+
+#### 4.2.3 退役依赖 consume 文件 + 稳定终态
+
+- 代码假设：`persistent_reclaim` 需要 `HasDeltaConsumeFiles()` + `HasStableTerminalKeyStates()`（`builder.cc:405-412`）；`ReclaimDeltaFiles` 需要 consume 文件（`db_impl_compaction_flush.cc:2309`）。
+- 负载实际：500 并发、查询阶段快照长期存在。
+- 后果：flush 编码前淘汰和文件退役在 OLTP 并发下可能长期不满足条件。
+
+#### 4.2.4 阶段顺序：写后隔了 3.4 小时才读
+
+- 代码假设：consume 在 flush 之前就位，才能触发编码前淘汰（`builder.cc:405-419`）。
+- 负载实际：`run_all.sh` 顺序 setup → write → delete → query；delete 阶段 20:32→23:57（约 3.4 h），query 在其后。
+- 后果：写阶段的 flush 没有 consume 可用；query 的扫描发生在数据落盘之后，无法减少写阶段 flush 量。
+
+### 4.3 flush / compaction
+
+#### 4.3.1 并行 flush 门槛 128 MB
+
+- 代码假设：`total_data_size / target >= 2`（`flush_job.cc:1388-1390`），`target=64 MB`。
+- 负载实际：`batches_per_client=1`，每 client 单批；flush 数据量由 write_buffer_size（256 MB 下限，`column_family.cc:602-604`）决定。
+- 后果：小 flush 单线程；并行 flush 是否触发不受负载显式控制。
+
+#### 4.3.2 `CompactOnDeletionCollector(1024, 256, 0.25)`
+
+- 代码假设：每 1024 条或 25% 删除触发 compaction（`column_family.cc:624`）。
+- 负载实际：delete 阶段大量单行 DELETE/UPDATE，删除比例高。
+- 后果：可能频繁 compaction；consume 记录被当普通删除计数。
+
+### 4.4 读路径
+
+#### 4.4.1 读缓存被禁用
+
+- 代码假设：`cache_versions_ = enable_delta_cf_acceleration`（`all_versions_iterator_impl.cc:148-151`），但 `FindValid` 已改为 `FindValidBaseline`（`:156-165`），缓存被绕过。
+- 负载实际：q1-q15 大量点查/范围查。
+- 后果：每次读都查 CSNLOG；读缓存优化对当前负载不生效。
+
+#### 4.4.2 `PreviewDeltaRetirement` 的 DB mutex
+
+- 代码假设：每次 iterator `SeekToFirst` 持 `mutex_`（`db_impl_compaction_flush.cc:2205`），并遍历最多 64 个 L0 文件。
+- 负载实际：500 并发查询。
+- 后果：读路径全局串行化；优化自身的 hint 记录成为瓶颈。
+
+### 4.5 不属于 RocksDB 错配、但会掩盖问题的
+
+| 项 | 性质 |
+|---|---|
+| checkpoint 卡在 `WaitAllKvCheckpointWorkersFinish` | GaussDB 的 PGPROC 耗尽（`proc.cpp:573`），不是 RocksDB 路径 |
+| history 无索引导致约 10 万次全表扫描 | GaussDB/负载问题；history 的 DELETE 仍产生 delta consume，只是单行、分散、扫描约 99 ms/次 |
+| warehouse/district 小表走 CStore Scan 冷读 | GaussDB 规划器选择问题，不是 delta 路径 |
+
+---
+
+## 5. 量化分析
+
+### 5.1 写批大小
+
+| 项 | 值 | 说明 |
+|---|---:|---|
+| order_line 单条 INSERT | 196,008 B | 实测 `workload/insert/client_0.sql` |
+| `copy_records` 下限 | 262,144 B | `256 << 10` |
+| 差值 | 66,136 B | 约 33.7% |
+| 单行字节数 | 约 98 B | 196,008 / 2,007 |
+| 跨过门槛所需行数 | 约 2,675 行 | 262,144 / 98 |
+| `order_batch` 换算 | 约 268 | `INSERT_BATCH = order_batch × 10` |
+| 建议安全区间 | `order_batch` 300~500 | 3000~5000 行 ≈ 294~490 KB |
+| 上限 | 1 MiB ≈ 10,700 行 | `order_batch` 不超过约 1000 |
+
+### 5.2 CU 填充
+
+| 项 | 值 |
+|---|---:|
+| 每 CU 行数 | 60,000（`RelMaxFullCuSize`） |
+| 每批 order_line 行数 | 2,000 |
+| 填满一个 CU 所需批数 | 30 |
+| 整 CU 分配条件 | `rows == 60,000` |
+| 当前是否命中 | 否，走"复用剩余空间"分支 |
+
+### 5.3 DELETE 阶段语句量
+
+每 client 每 batch：
+
+| 类型 | 语句数 | 每次涉及行数 |
+|---|---:|---:|
+| DELETE order_line | 1 | 最多 2,000 |
+| UPDATE stock | 2,000 | 1 |
+| DELETE new_order | 1 | 最多 200 |
+| UPDATE orders | 1 | 最多 2,000 |
+| UPDATE warehouse | 50 | 1 |
+| UPDATE district | 50 | 1 |
+| UPDATE customer | 100 | 1 |
+| DELETE history | 200 | 1（需全表扫描定位） |
+
+500 clients × 1 batch：
+
+- 单行 UPDATE 语句：`(2000 + 50 + 50 + 100) × 500 = 1,100,000` 条。
+- 单行 history DELETE：`200 × 500 = 100,000` 条。
+- 每条约产生 1 个 offset 的 consume，碎片化严重。
+
+### 5.4 history 全表扫描
+
+| 项 | 值 |
+|---|---:|
+| history 行数 | 约 3,050,171 |
+| 每次扫描 `Rows Removed by Filter` | 3,050,171 |
+| 热缓存单次耗时 | 约 99 ms |
+| 总扫描次数 | 100,000 |
+| 估算总耗时 | 约 2.75 h（99 ms × 100,000） |
+| 实测 DELETE 阶段 | 约 3.4 h |
+
+history 的 DELETE 本身会写 delta CF（产生 consume），但定位行依赖 CStore Scan，扫描代价主导。
+
+### 5.5 flush 并行门槛
+
+| 项 | 值 |
+|---|---:|
+| `target_file_size_base` | 64 MB（`advanced_options.h:591`） |
+| 并行 flush 门槛 | 128 MB |
+| delta CF `write_buffer_size` 下限 | 256 MB（`column_family.cc:602-604`） |
+| 每 bucket 最少内存 | 256 MB × 4 buckets = 1 GB |
+
+---
+
+## 6. 如何更好结合：负载侧
+
+核心原则：**让 SQL 层的一个事务/一条语句，在 `access/cstore` 和 `access/kvstore` 的批处理边界处形成"单 CF、同向、连续 offset、≥256 KiB"的 WriteBatch，并让 consume 与 CU 扫描先于 flush 发生。**
+
+### 6.1 批大小对齐 256 KiB
+
+| 项 | 当前 | 方向 | 命中判定点 |
+|---|---|---|---|
+| `order_batch` | 200（2000 行，196 KB） | 300~500（3000~5000 行，294~490 KB） | 1 |
+| 上限 | — | 不超过 1 MiB（约 1 万行） | 1 |
+| 多行 INSERT 的表 | order_line/new_order/history | 保持单条 SQL 多行 VALUES | 1、2 |
+| COPY 文件 | 整表一个文件 | 按 60,000 行对齐切分，让每批正好整 CU | 3 |
+
+### 6.2 把单行 UPDATE/DELETE 改成同 CU 连续范围
+
+| 表 | 当前 | 方向 |
+|---|---|---|
+| stock | 2000 条单行 UPDATE | 一条 `UPDATE stock SET ... WHERE s_w_id=? AND s_i_id BETWEEN ? AND ?`，每批 1000~60000 行 |
+| warehouse/district/customer | 单行 UPDATE | 合并为范围/批量 UPDATE |
+| history | 200 条单行 DELETE | 加索引后按范围 DELETE，或从 delta 测试中剔除 |
+| order_line/new_order | 已是范围 DELETE | 保持，并让范围覆盖同一 CU 的连续 offset |
+
+依据：`delta_cu_rep.cc:908-959` 只对连续 offset 做 `ExtendSpan`；`:966` 的离散 offset 只能单点记录。
+
+### 6.3 阶段顺序：写 → 扫描 → 删 → 查询
+
+当前：setup → write → delete → query。
+
+建议：setup → write → **CU 扫描（consume 预告 + consume 就位）** → delete → query。
+
+依据：
+
+- `PreviewDeltaRetirement` 需要 AllVersionsIterator 的 16 字节 CU lower_bound（`all_versions_iterator_impl.cc:104-108`）。
+- `persistent_reclaim` 需要 `HasDeltaConsumeFiles()`（`builder.cc:407`）。
+- `SweepDeltaReclamation` 需要 deletes + consume（`db_impl_compaction_flush.cc:2114-2145`）。
+
+### 6.4 并发
+
+| 项 | 当前 | 方向 | 依据 |
+|---|---|---|---|
+| `write_clients` | 500 | 128~200 | CU writer 锁（`delta_cu_rep.cc:698,981`）；500 并发也导致 checkpoint worker 拿不到 PGPROC |
+| `max_concurrent` | 500 | 与 write_clients 同步 | 同上 |
+| `batches_per_client` | 1 | 5~10 | 让 delta 数据累积，flush 有机会 ≥128 MB（`flush_job.cc:1388-1390`） |
+
+### 6.5 操作组合
+
+| 项 | 当前 | 方向 |
+|---|---|---|
+| orders UPSERT | `INSERT ... ON CONFLICT DO UPDATE` | 拆成纯 INSERT 与纯 UPDATE 两条负载 |
+| 单条 SQL 内操作 | 已分表分语句 | 保持一条 SQL 只做一种操作 |
+
+依据：`CfOrderedBatchCounter` 遇到跨 CF 或重复 key 即 `eligible_=false`（`gaussdb_txn_db.cc:122-147`）。
+
+### 6.6 数据分布
+
+| 项 | 当前 | 方向 |
+|---|---|---|
+| DISTRIBUTE BY | order_line/stock 按 `w_id` | 保持单批内 `w_id` 固定，落同一 bucket/DB |
+| `table_buckets` | 4 | 单批数据避免跨 bucket |
+
+依据：`KVDelta(GetValidVgroupId(colRel), bucketId, true)`（`clsmdelta.cpp:130`），跨 bucket 会被拆到不同 DB 的 WriteBatch。
+
+---
+
+## 7. 如何更好结合：RocksDB 侧
+
+以下方向都只改 RocksDB 代码，不依赖 GaussDB 传参。
+
+### 7.1 A 组：让已有优化覆盖小批/高并发
+
+#### A1. 降低 `copy_records` 的 256 KiB 门槛
+
+- 现状：`gaussdb_txn_db.cc:217-224`。
+- 方向：改成"`≥512 条` 且 `ordered` 成立"即可启用，或把 256 KiB 降到 64 KiB；保留 ≤1 MiB 上限。
+- 预期：当前 196 KB 批次命中解析复用。
+- 风险：低（`copy_records` 只复用解析，正确性由后续校验保证）。
+
+#### A2. `CountSubBatches` 加提前退出
+
+- 现状：`gaussdb_txn_db.cc:225-227` 全量 `batch->Iterate(&ordered)`；`CountKey` 在 `eligible_=false` 后仍继续。
+- 方向：一旦 `eligible_=false` 或方向翻转，立即停止遍历并回退到 `SubBatchCounter`；或利用 WriteBatch record 偏移只检查首尾 key。
+- 预期：高并发小事务写 CPU 降低。
+- 风险：低。
+
+#### A3. 降低并行 flush 门槛
+
+- 现状：`flush_job.cc:1388-1390`，`total/target >= 2`（128 MB）。
+- 方向：改成 `total_data_size >= target`（64 MB），或 `scanned_cus.size() >= 2` 即并行。
+- 预期：小 flush 延迟下降。
+- 风险：低（全局额外线程已限制为 4）。
+
+#### A4. `PreviewDeltaRetirement` 的 DB mutex
+
+- 现状：`db_impl_compaction_flush.cc:2205` 每次 `SeekToFirst` 持全局 `mutex_`。
+- 方向：预告只是 hint（`flush_job.cc:206-207` 注释明确"has no role in deletion proofs"），可以安全丢弃：
+  - `try_lock` 失败直接跳过；
+  - 或线程本地累积、周期性合并；
+  - 或用 `SuperVersion` 快照，不持全局 mutex。
+- 预期：高并发读扩展性改善。
+- 风险：中（Version 生命周期）。
+
+#### A5. CU writer 锁分片
+
+- 现状：`delta_cu_rep.cc:698,981` 每个 CU 一把 `cu->writer` 锁。
+- 方向：按 256-slot 页（offset >> 8）分片锁，或对 `kDirectInstall` 路径用 CAS 安装。
+- 预期：高并发写同一 CU 的吞吐。
+- 风险：中（同 slot 冲突）。
+
+### 7.2 B 组：让 flush/退役在 OLTP 下生效
+
+#### B1. 放宽 `persistent_reclaim` 的终态依赖
+
+- 现状：`builder.cc:405-412` 需要 `HasStableTerminalKeyStates()`。
+- 方向：对"已提交且低于安全水位"的 consume 走内存证明（`DeltaMemtableReclaimFilter` 已存在），或把终态检查降级为逐 key 校验。
+- 预期：flush 减量在 OLTP 下真正生效。
+- 风险：高（跨层存在性证明，见第 10 节）。
+
+#### B2. 退役候选不依赖读预告
+
+- 现状：`ReclaimDeltaFiles` 用 `delta_scan_previews`（`db_impl_compaction_flush.cc:2316-2319`）。
+- 方向：flush/compaction 时记录 CU→文件相交，或写路径（`DeltaCuRep::EncodeEntry`）记录 CU 与当前文件的关联。
+- 预期：空间回收。
+- 风险：中（证明必须完整）。
+
+#### B3. `CompactOnDeletionCollector` 参数
+
+- 现状：`column_family.cc:624` `(1024, 256, 0.25)`。
+- 方向：对 delta CF 用更宽松参数，或把 consume 与普通删除分开计数。
+- 预期：减少无效 compaction。
+- 风险：低。
+
+### 7.3 C 组：降低优化自身开销
+
+#### C1. 修复并重新启用 `published_spans_` 读缓存
+
+- 现状：`all_versions_iterator_impl.cc:156-165` 已改回 `FindValidBaseline()`。
+- 方向：在 `ResetCsnlogCacheForSecondary` 里清空 `published_spans_`，再重新启用 `cache_versions_`。
+- 预期：点查读放大降低。
+- 风险：高（`clsm_cvw_flushread` 的旧 bug 就在这里）。
+
+#### C2. `CompactReadIndex` 调用频率
+
+- 现状：`delta_cu_rep.cc:674`（batch 结束）、`:3008`（单 Put）每次调用；内部阈值 `kReadIndexCompactMin=4096`（`:86`）。
+- 方向：按条目数/时间阈值触发，而不是每次写入都检查。
+- 预期：写 CPU 降低。
+- 风险：低。
+
+#### C3. `write_buffer_size` 256 MB 下限
+
+- 现状：`column_family.cc:602-604`，delta CF 强制 ≥256 MB；`table_buckets=4` 时至少 1 GB。
+- 方向：按 bucket 数/可用内存动态调整，或降到 64 MB；`max_write_buffer_number=3, min_merge=2`（`:607-610`）可提到 4~6。
+- 预期：内存占用、flush 及时性。
+- 风险：低。
+
+### 7.4 D 组：可观测性
+
+建议在 `DB::Properties` 暴露：
+
+| 指标 | 位置 |
+|---|---|
+| `ordered` / `copy_records` 命中率 | `CountSubBatches`（`gaussdb_txn_db.cc:167`） |
+| preview 命中/争用/跳过 | `PreviewDeltaRetirement`（`db_impl_compaction_flush.cc:2200`） |
+| 并行 flush 次数/窗口数 | `flush_job.cc:1388,1478` |
+| flush 淘汰字节/条目 | `builder.cc:424-439` |
+| CU 锁等待 | `delta_cu_rep.cc:698,981` |
+| 退役候选/实际退役 | `ReclaimDeltaFiles`（`db_impl_compaction_flush.cc:2268`） |
+
+现有 `TEST_SYNC_POINT` 已埋点：
+
+- `GaussdbCF::OrderedBatchCount`（`gaussdb_txn_db.cc:207,241`）
+- `FlushJob::DeltaCuParallelBuild`（`flush_job.cc:1478`）
+- `BuildTable::DeltaPersistentFlushReclaim`（`builder.cc:434`）
+- `DBImpl::ReclaimDeltaFiles:PreviewedCandidate`（`db_impl_compaction_flush.cc:2398`）
+- `DBImpl::ReclaimDeltaFiles:DirectoryProof`（`:2420`）
+- `DeltaCuRep::Batch:Lock`（`delta_cu_rep.cc:711`）
+
+---
+
+## 8. 判定点 × 负载参数矩阵
+
+| 判定点 | 关键负载参数 | 当前值 | 命中所需 |
+|---|---|---|---|
+| 1. 256 KiB 解析复用 | `order_batch` | 200 | ≥300 |
+| 2. 单 CF 同向递增 | 操作组合 | UPSERT/UPDATE 混合 | 一条 SQL 一种操作 |
+| 3. 单 CU 连续 offset | 每批行数、CU 容量 | 2000 行/批，60000 行/CU | 同 CU 连续；COPY 按 60000 行对齐 |
+| 4. 并行 flush | `batches_per_client`、写入量 | 1 | 5~10，或单次 flush ≥128 MB |
+| 5. CU 扫描预告 | 查询形态 | 点查为主 | 加 range/CU 扫描 |
+| 6. consume 文件 | UPDATE/DELETE 形态 | 单行 | 范围 UPDATE/DELETE |
+
+---
+
+## 9. 验证方法与观测指标
+
+### 9.1 分阶段计时
+
+不要只看总时长，分别记录：
+
+| 阶段 | 关注点 |
+|---|---|
+| setup/COPY | 整 CU 写入、批量解析 |
+| write | ordered/copy_records 命中、CU 批次复用 |
+| delete | consume span 长度、flush 淘汰 |
+| query | 读路径 CSNLOG、preview 争用 |
+
+### 9.2 RocksDB 日志与属性
+
+| 指标 | 来源 |
+|---|---|
+| delta SST 写出量 | RocksDB LOG |
+| 首次 flush 字节 | RocksDB LOG / `DB::Properties` |
+| 退役读块量、证明 CPU | RocksDB LOG |
+| 写组大小分布 | RocksDB LOG |
+
+### 9.3 TEST_SYNC_POINT
+
+见第 7.4 节列表。
+
+### 9.4 对照实验
+
+| 实验 | 目的 |
+|---|---|
+| 同负载、同硬件，baseline `2128bbbcc0` vs stage4 | 确认代码优势 |
+| 只改 `order_batch` 300 vs 200 | 验证判定点 1 |
+| 单行 UPDATE vs 范围 UPDATE | 验证判定点 3、6 |
+| 写后立即扫描 vs 写后隔 3.4 h 扫描 | 验证判定点 5、6 |
+| `write_clients` 500 vs 128 | 验证 CU 锁与 checkpoint |
+
+### 9.5 排除项
+
+- checkpoint 卡死是 GaussDB PGPROC 问题（`proc.cpp:573`），不属于 RocksDB 优化范围；任何对比前先修掉或降低并发。
+- history 无索引全表扫描是 GaussDB/负载问题，会淹没 delta 收益。
+
+---
+
+## 10. 正确性边界与风险
+
+### 10.1 跨层存在性证明
+
+Delta 优化的 elide/drop 依赖"不存在更旧版本"的证明。CLSM 的旧版本可能存在于 CU（列存），而证明只覆盖 delta CF 一层时存在充分性缺口。
+
+历史证据（`clsm_cvw_flushread` 回归）：
+
+- 全量失败、隔离有时通过。
+- 计算 VW 读旧值，写 VW 正确。
+- 根因是 `published_spans_` 镜像缓存未随 CSNLOG 失效。
+
+因此：
+
+- 不要放宽跨层 elide/drop 的证明，除非按"承载层 × 读路径"矩阵补齐。
+- 重新启用 `cache_versions_` 必须先修 `ResetCsnlogCacheForSecondary` 的失效逻辑。
+- B 组建议（B1/B2）必须带 `clsm` 前置状态验证，不能只跑简单场景。
+
+### 10.2 不要改 delta key 格式
+
+`DeltaCuRep::EncodeEntry` 有 `assert(key.size() == 28)`（`delta_cu_rep.cc:686`），GaussDB 的 `KVPack::DeltaBinpacker` 依赖该格式。
+
+### 10.3 不要把 checkpoint 卡死归因到 RocksDB
+
+等待发生在 GaussDB 的 `WaitAllKvCheckpointWorkersFinish`（`kv_store.cpp:1488-1521`），worker 在 `InitProcess`（`proc.cpp:573`）就退出了，RocksDB 代码没有执行到。
+
+---
+
+## 11. 附录：关键代码位置索引
+
+### 11.1 GaussDB
+
+| 文件:行 | 作用 |
+|---|---|
+| `access/cstore/cstore_insert_set.cpp:393,423` | `CStoreInsertSet::BatchInsert` |
+| `access/cstore/cstore_insert_func.cpp:229` | `BatchInsertForBulkRows` |
+| `access/cstore/cstore_insert_delta.cpp:412` | `m_htapInsert->InsertBatch` |
+| `access/cstore/cstore_htap_am.cpp:1633` | `HtapInsert::InsertBatch4Opt` |
+| `access/cstore/cstore_htap_am.cpp:1679` | `HtapInsert::InsertBatch` |
+| `access/cstore/cstore_htap_buffer_insert.cpp:752` | `GetV3OptNextCU` |
+| `access/cstore/cstore_htap_buffer_insert.cpp:1549` | `HtapGetNextCU` |
+| `access/cstore/cstore_update.cpp:571` | UPDATE 新值插入 |
+| `access/cstore/cstore_delete.cpp:148` | `HtapDelete` |
+| `access/clsm/clsmdelta.cpp:122` | `InsertMultiOprToHstoreOpt4LSM` |
+| `access/clsm/clsmdelta.cpp:139` | `TxnPut(..., needFlush)` |
+| `access/clsm/clsmdelta.cpp:852` | `TxnDelete` |
+| `access/kvstore/kv_handle.cpp:242` | `KVHandle::TxnPut` |
+| `access/kvstore/kv_handle.cpp:491` | `KVHandle::TxnDelete` |
+| `access/kvstore/kv_store.cpp:747` | `KVStore::TxnPut` |
+| `access/kvstore/kv_store.cpp:1153` | `KVStore::TxnDelete` |
+| `access/kvstore/kv_delta.cpp:27` | `GetAllVersionDeltaData` |
+| `access/transam/xact.cpp:4071,900,3004` | KVStore 事务钩子 |
+| `executor/vecexecutor/vecnode/vecmodifytable.cpp:624,666,875` | INSERT/UPDATE/DELETE 执行器入口 |
+| `include/nodes/relation.h:178` | `MAX_BATCH_ROWS=60000` |
+| `include/utils/rel_gs.h:569-570` | `RelMaxFullCuSize=60000` |
+| `include/postgres.h:658` | `BatchMaxSize=1000` |
+| `include/access/cstore/cstore_vector.h:18` | `BULKLOAD_MAX_MEMSIZE=1GB` |
+
+### 11.2 RocksDB
+
+| 文件:行 | 作用 |
+|---|---|
+| `utilities/transactions/gaussdb/gaussdb_txn.cc:430` | `FlushWriteBatchToDBInternal` |
+| `utilities/transactions/gaussdb/gaussdb_txn.cc:481` | `CountSubBatches` 调用 |
+| `utilities/transactions/gaussdb/gaussdb_txn.cc:546` | `WriteImpl(..., &copy_records)` |
+| `utilities/transactions/gaussdb/gaussdb_txn_db.cc:167` | `CountSubBatches` |
+| `utilities/transactions/gaussdb/gaussdb_txn_db.cc:217-224` | 256 KiB/1 MiB/512 条门槛 |
+| `utilities/transactions/gaussdb/gaussdb_txn_db.cc:120-153` | `CfOrderedBatchCounter::CountKey` |
+| `memtable/delta_cu_rep.cc:687-712` | CU batch context |
+| `memtable/delta_cu_rep.cc:730-751` | Delete → consume |
+| `memtable/delta_cu_rep.cc:908-959` | consume `ExtendSpan` |
+| `memtable/delta_cu_rep.cc:966` | 单点 consume |
+| `memtable/delta_cu_rep.cc:698,981` | CU writer 锁 |
+| `memtable/delta_cu_rep.cc:3094-3132` | `FindCu` + thread_local 缓存 |
+| `db/flush_job.cc:1388-1390` | 并行 flush 门槛 |
+| `db/flush_job.cc:166-243` | `PlanDeltaFlushWindows` |
+| `db/builder.cc:405-419` | `persistent_reclaim` 条件 |
+| `db/db_impl/db_impl_compaction_flush.cc:2101-2145` | `SweepDeltaReclamation` |
+| `db/db_impl/db_impl_compaction_flush.cc:2200-2266` | `PreviewDeltaRetirement` |
+| `db/db_impl/db_impl_compaction_flush.cc:2268-2309` | `ReclaimDeltaFiles` |
+| `db/column_family.cc:585-624` | delta CF 选项注入 |
+| `utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc:104-108` | preview 条件 |
+| `utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc:148-165` | `cache_versions_` / `FindValidBaseline` |
+| `include/rocksdb/advanced_options.h:591` | `target_file_size_base=64MB` |
+
+---
+
+## 附：一句话总结
+
+RocksDB 的 delta 优化在当前负载下不是没跑，而是每条假设都只被满足一半：
+
+- 批量 INSERT 满足"单 CF 递增"，但没跨 256 KiB；
+- UPDATE/DELETE 产生 consume，但是单点碎片；
+- 查询触发扫描，但点查不产生 preview；
+- flush 有数据，但没到 128 MB 且没有前置 consume。
+
+负载侧要做的是"把批做大、把 offset 做连续、把读放到 flush 之前"；RocksDB 侧要做的是"降低门槛、去掉全局锁、让 flush/退役不依赖点查预告"。
