@@ -364,6 +364,9 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
 
   // map transaction xid to lsn
   XidOldestLsnMapping xid_oldest_lsn_mapping_;
+  bool track_data_batch_end_ = false;
+
+  void MapDataBatchEnd(Xid xid, SequenceNumber end);
 
   // mutex for GaussdbTxnDB::Checkpoint
   InstrumentedMutex checkpoint_mutex_;

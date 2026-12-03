@@ -562,7 +562,7 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
 
   if (log_number_ == 0) {
     log_number_ = last_log_number_;
-    // first write batch, update xid_oldest_lsn_mapping
+    // For write modes without ordered batch-end tracking, map the first write.
     gaussdb_->MapXidToLsn(xid_, seq_used);
   }
   if (prepared) {

@@ -153,7 +153,11 @@ def sha(path):
 
 
 def schema(reference):
-    """CSV field order and key order come from the reference DDL."""
+    """Read CSV columns for the historical, unindexed history replay.
+
+    The live SQL test can add a generated history ID. That column is absent
+    from both the CSV and the frozen replay schema.
+    """
     ddl = (Path(reference) / '01_create_tables.sql').read_text()
     result = {}
     for table, body in re.findall(r'CREATE TABLE (\w+)\s*\((.*?)\)\s*WITH',
@@ -193,7 +197,8 @@ def generate(reference, output, clients=16, batches=1, order_batch=200,
     reference, output = Path(reference).resolve(), Path(output).resolve()
     raw = json.loads((reference / 'config.json').read_text())
     raw.update(write_clients=clients, max_concurrent=clients,
-               batches_per_client=batches, order_batch=order_batch)
+               batches_per_client=batches, order_batch=order_batch,
+               history_index=False)
     if warehouses is not None:
         raw['warehouses'] = warehouses
     if min(clients, batches, order_batch, raw['warehouses']) < 1:

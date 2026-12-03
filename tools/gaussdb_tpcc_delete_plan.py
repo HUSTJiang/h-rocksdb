@@ -12,6 +12,7 @@ from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
+import re
 
 from gaussdb_tpcc_workload import generate, PRIMARY_KEYS
 
@@ -49,9 +50,10 @@ def matches(row, predicates):
     return True
 
 
-def build(profile, output):
+def build(profile, output, history_index=False):
     profile = Path(profile)
-    cfg = json.loads((profile / 'profile.json').read_text())['config']
+    metadata = json.loads((profile / 'profile.json').read_text())
+    cfg = {**metadata['config'], 'history_index': history_index}
     clients, warehouses = cfg['write_clients'], cfg['warehouses']
     base = {t: BASE_ROWS[t] * warehouses for t in TABLES}
     base['item'] = 100000
@@ -74,8 +76,10 @@ def build(profile, output):
             by_key[table][key] = (tid, row)
             for n in range(len(pk) + 1):
                 prefixes[table, tail([row[k] for k in pk[:n]])].append((tid, row))
-        else:
-            prefixes[table, ''].append((tid, row))
+        if table == 'history':
+            if history_index:
+                # The suffix is unique even when all business columns agree.
+                record['key'] = tail([*(row[k] for k in history_columns), tid + 1])
             history_matches[tuple(value(row[k]) for k in history_columns)].append((tid, row))
         return tid, row
 
@@ -115,6 +119,11 @@ def build(profile, output):
     # none matches the generated 10,000,000+ DML order-id predicate.
     domains = {(c // 10 + 1, c % 10 + 1) for c in range(clients)}
     for w, d in sorted(domains):
+        if history_index:
+            for customer in range(1, 3001):
+                add('history', dict(h_c_w_id=w, h_c_d_id=d, h_c_id=customer,
+                                    h_date='2020-01-01 00:00:00'),
+                    ((w - 1) * 10 + d - 1) * 3000 + customer - 1)
         for order in range(1, 3001):
             add('orders', dict(o_w_id=w, o_d_id=d, o_c_id=order,
                                o_id=order, o_entry_d='2019-01-01 00:00:00'),
@@ -133,14 +142,19 @@ def build(profile, output):
         compiled = []
         for command in commands:
             table = command['table']
+            kind = command['lookup']['kind']
             fields = [v for _, v in command['lookup']['equality_prefix']]
-            prefix = tail(fields)
-            candidates = ([(by_key[table][prefix])] if command['lookup']['kind'] == 'get'
-                          and prefix in by_key[table] else
-                          prefixes.get((table, prefix), []))
             if table == 'history':
                 equal = {k: v for k, op, v in command['predicate'] if op == '='}
-                candidates = history_matches.get(tuple(value(equal[k]) for k in history_columns), [])
+                history_key = tuple(value(equal[k]) for k in history_columns)
+                candidates = history_matches.get(history_key, [])
+                if history_index:
+                    kind, fields = 'prefix', list(history_key)
+            prefix = tail(fields)
+            if table != 'history':
+                candidates = ([(by_key[table][prefix])] if kind == 'get'
+                              and prefix in by_key[table] else
+                              prefixes.get((table, prefix), []))
             selected = sorted(tid for tid, row in candidates
                               if (table, tid) not in deleted and matches(row, command['predicate']))
             # new_order has a tight range on the next PK component.
@@ -155,9 +169,12 @@ def build(profile, output):
                     if col == pk[n] and op == '<':
                         upper = tail(fields + [v])
             op = dict(table=TABLES.index(table), delete=command['op'] == 'delete',
-                      kind=command['lookup']['kind'], prefix=prefix, lower=lower,
+                      kind=kind, prefix=prefix, lower=lower,
                       upper=upper, expected=selected,
                       statement=command['statement'])
+            if table == 'warehouse' and kind == 'get' and re.fullmatch(
+                    r'w_ytd = w_ytd \+ [1-9]\d*\.00', command.get('set', '')):
+                op['warehouse_increment'] = True
             compiled.append(op)
             counts[table + '.' + command['op'] + '.statements'] += 1
             counts[table + '.' + command['op'] + '.rows'] += len(selected)
@@ -166,7 +183,7 @@ def build(profile, output):
         result.append(compiled)
     rows = sorted(records.values(), key=lambda x: (x['table'], x['tid']))
     plan = dict(format='gaussdb-test-delete-storage-v1', config=cfg,
-                source_sha256=json.loads((profile / 'profile.json').read_text())['source_sha256'],
+                source_sha256=metadata['source_sha256'],
                 clients=result, seed=rows, base_rows=base,
                 final_index_rows=sum(bool(r['key']) and
                                      (TABLES[r['table']], r['tid']) not in deleted for r in rows),
@@ -175,6 +192,7 @@ def build(profile, output):
                     'Projected post-insert fixture: only accessed index domains, complete orders prefix candidates, column bodies outside RocksDB.',
                     'Initial scalar overlays collapse insert-phase updates at the post-insert logical snapshot; initial row values use reference-width opaque bytes.',
                     'Base history bodies are column-resident; descriptor cardinality covers the configured base table. Generated history misses are retained.',
+                    'Indexed history includes base keys for all replayed warehouse/district domains and generated insert keys; h_id is represented by a unique integer per physical row.',
                     'The current run_all.sh does not invoke the standalone run_hstore_merge.sh; physical cleanup is an explicit supplementary phase.'])
     output = Path(output)
     output.write_text(json.dumps(plan, separators=(',', ':')))
@@ -189,11 +207,18 @@ def main():
     p.add_argument('--batches', type=int, default=1)
     p.add_argument('--order-batch', type=int, default=200)
     p.add_argument('--warehouses', type=int, default=100)
+    p.add_argument('--profile', type=Path,
+                   help='reuse an existing frozen reference profile and trace')
+    p.add_argument('--history-index', action='store_true',
+                   help='seed and use the indexed SQL history primary key')
     p.add_argument('--reference', type=Path, default=Path(__file__).resolve().parents[2] / 'gaussdb-read-reference/test')
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=False)
-    generate(a.reference, a.out / 'reference', a.clients, a.batches, a.order_batch, a.warehouses)
-    build(a.out / 'reference', a.out / 'plan.json')
+    profile = a.profile
+    if profile is None:
+        profile = a.out / 'reference'
+        generate(a.reference, profile, a.clients, a.batches, a.order_batch, a.warehouses)
+    build(profile, a.out / 'plan.json', history_index=a.history_index)
 
 
 if __name__ == '__main__':

@@ -100,7 +100,7 @@ GaussdbTxnCommitPreReleaseCallback::GaussdbTxnCommitPreReleaseCallback(
     GaussdbTxnDB* db, DBImpl* db_impl,
     const std::map<SequenceNumber, size_t>& unprep_seqs, size_t data_batch_cnt,
     bool publish_seq, CommitSequenceNumber csn, bool for_rollback,
-    TwoPhaseTxnHandle* two_phase_handle)
+    TwoPhaseTxnHandle* two_phase_handle, Xid data_xid)
     : db_(db),
       db_impl_(db_impl),
       unprep_seqs_(unprep_seqs),
@@ -109,7 +109,8 @@ GaussdbTxnCommitPreReleaseCallback::GaussdbTxnCommitPreReleaseCallback(
       publish_seq_(publish_seq),
       csn_(csn),
       for_rollback_(for_rollback),
-      two_phase_handle_(two_phase_handle) {
+      two_phase_handle_(two_phase_handle),
+      data_xid_(data_xid) {
   assert(unprep_seqs.size() > 0 || data_batch_cnt > 0 || for_rollback);
 }
 
@@ -125,6 +126,9 @@ Status GaussdbTxnCommitPreReleaseCallback::Callback(SequenceNumber commit_seq,
       unprep_seqs_, for_rollback_ ? COMMITSEQNO_ABORTED : csn_, commit_seq,
       includes_data_ ? data_batch_cnt_ : 0);
   if (!status.ok()) return status;
+  if (includes_data_) {
+    db_->MapDataBatchEnd(data_xid_, last_commit_seq);
+  }
 
   // After commit + csnlog has been written, set finish and do not
   // delay checkpoint anymore
@@ -191,6 +195,7 @@ Status GaussdbTxnWritePreReleaseCallback::Callback(SequenceNumber prepare_seq,
     }
   } else {
     db_->AddWritten(prepare_seq, sub_batch_cnt_, xid_);
+    db_->MapDataBatchEnd(xid_, prepare_seq + sub_batch_cnt_ - 1);
   }
   const auto policy =
       db_impl_->immutable_db_options().txndb_keep_min_log_policy;

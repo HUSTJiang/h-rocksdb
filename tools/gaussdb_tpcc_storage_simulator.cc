@@ -142,7 +142,7 @@ struct Table {
   // encoded base row remains authoritative and is materialized on matches.
   std::vector<HistoryProjection> history_base;
   std::atomic<uint64_t> next{0};
-  uint64_t index_puts = 0, index_deletes = 0;
+  std::atomic<uint64_t> index_puts{0}, index_deletes{0};
   int fd = -1;
   const char* mapped = nullptr;
   size_t mapped_bytes = 0;
@@ -175,6 +175,7 @@ class Workload {
       phases_.insert(phase);
   }
   void SetClients(unsigned clients) { clients_ = clients; }
+  void SetMaxConcurrent(unsigned limit) { max_concurrent_ = limit; }
   void SetFlushBatchRows(unsigned rows) { flush_batch_rows_ = rows; }
   void SetOfflineIndexSkipUnique(bool skip) {
     offline_index_skip_unique_ = skip;
@@ -189,6 +190,10 @@ class Workload {
     Require(!phases_.empty(), "--phases selects no phase");
   }
   unsigned clients() const { return clients_; }
+  unsigned concurrent_clients() const {
+    return max_concurrent_ == 0 ? clients_
+                               : std::min(clients_, max_concurrent_);
+  }
   bool has_phase(const std::string& phase) const {
     return phases_.count(phase) != 0;
   }
@@ -270,18 +275,27 @@ class Workload {
     std::string tid;
     Big(&tid, row, 8);
     Put(tx, table, kIndex, row, key, tid);
-    ++table.index_puts;
+    table.index_puts.fetch_add(1, std::memory_order_relaxed);
     if (flush) Flush(tx, table, row);
   }
   template <class Function>
-  void Parallel(unsigned clients, Function function) {
+  void Parallel(unsigned clients, Function function, unsigned concurrency = 0) {
     std::vector<std::thread> workers;
     std::mutex mutex;
     std::exception_ptr failure;
-    for (unsigned client = 0; client < clients; ++client)
-      workers.emplace_back([&, client] {
+    const unsigned worker_count =
+        concurrency == 0 ? clients : std::min(clients, concurrency);
+    std::atomic<unsigned> next_client{worker_count};
+    workers.reserve(worker_count);
+    for (unsigned worker = 0; worker < worker_count; ++worker)
+      workers.emplace_back([&, worker] {
         try {
-          function(client);
+          // Assign an entire stream at once so its statement order and
+          // generated keys stay the same at every concurrency setting.
+          for (unsigned client = worker; client < clients;
+               client = next_client.fetch_add(1, std::memory_order_relaxed)) {
+            function(client);
+          }
         } catch (...) {
           std::lock_guard<std::mutex> lock(mutex);
           if (!failure) failure = std::current_exception();
@@ -825,7 +839,7 @@ class Workload {
             const auto bucket = Bucket(table, tid);
             Check(tx.Get(bucket)->Delete(sim.buckets[bucket].handles[kIndex],
                                          IndexKey(table, row)));
-            ++table.index_deletes;
+            table.index_deletes.fetch_add(1, std::memory_order_relaxed);
           }
           row.clear();
         } else
@@ -858,24 +872,41 @@ class Workload {
         commands[client].push_back(ParseJson(line));
     }
     const auto flushes = flushes_.load();
+    const auto xlog_sync_before = sim.journal->GetSyncStats();
+    const auto commit_before = sim.commit_ns.load();
+    size_t statements = 0;
+    for (const auto& stream : commands) statements += stream.size();
     const auto start = Clock::now();
-    Parallel(clients_, [&](unsigned client) {
-      for (const auto& command : commands[client]) Execute(command, client);
-    });
+    Parallel(
+        clients_,
+        [&](unsigned client) {
+          for (const auto& command : commands[client]) Execute(command, client);
+        },
+        concurrent_clients());
+    const auto elapsed = Seconds(start);
+    const auto xlog_sync_after = sim.journal->GetSyncStats();
     std::printf(
         "phase=%s clients=%u statements_per_client=%zu seconds=%.6f "
-        "flushes=%llu\n",
-        phase.c_str(), clients_, commands[0].size(), Seconds(start),
-        (unsigned long long)(flushes_.load() - flushes));
+        "flushes=%llu concurrent=%u statements=%zu commit_worker_seconds=%.6f "
+        "xlog_syncs=%llu xlog_sync_seconds=%.6f\n",
+        phase.c_str(), clients_, commands[0].size(), elapsed,
+        (unsigned long long)(flushes_.load() - flushes), concurrent_clients(),
+        statements, (sim.commit_ns.load() - commit_before) * 1e-9,
+        static_cast<unsigned long long>(xlog_sync_after.calls -
+                                        xlog_sync_before.calls),
+        (xlog_sync_after.nanoseconds - xlog_sync_before.nanoseconds) * 1e-9);
   }
   void Queries(unsigned repeats) {
     auto queries = ParseJson(ReadFile(input_ / "queries.json"));
     const auto start = Clock::now();
-    Parallel(clients_, [&](unsigned client) {
-      for (unsigned repeat = 0; repeat < repeats; ++repeat)
-        for (const auto& command : queries["point_queries"].GetArray())
-          Execute(command, client);
-    });
+    Parallel(
+        clients_,
+        [&](unsigned client) {
+          for (unsigned repeat = 0; repeat < repeats; ++repeat)
+            for (const auto& command : queries["point_queries"].GetArray())
+              Execute(command, client);
+        },
+        concurrent_clients());
     std::printf(
         "phase=point_prefix_queries clients=%u repeats=%u seconds=%.6f\n",
         clients_, repeats, Seconds(start));
@@ -960,7 +991,7 @@ class Workload {
                 "Stock-Level DISTINCT result mismatch");
         stock_count_.fetch_add(items.size());
       }
-    });
+    }, concurrent_clients());
     std::printf(
         "phase=stock_level plan=index_nested_loop clients=%u repeats=%u "
         "result_sum=%llu seconds=%.6f\n",
@@ -987,62 +1018,52 @@ class Workload {
                 (unsigned long long)count);
   }
   void VerifyIndex() {
+    struct IndexCount {
+      const Table* table;
+      uint64_t keys = 0;
+    };
+    std::map<uint64_t, IndexCount> counts;
+    for (const auto& entry : tables) {
+      const auto& table = *entry.second;
+      if (table.pk.empty()) continue;
+      const auto prefix = Meta(table.id + 1000);
+      counts.emplace(Number(prefix.data(), 8), IndexCount{&table});
+    }
+
     uint64_t total = 0;
-    for (auto& entry : tables) {
-      auto& table = *entry.second;
-      if (table.pk.empty() || table.base_count == 0) continue;
-      auto prefix = Meta(table.id + 1000);
-      prefix.push_back(char(test::KVPackPointComparator::kNoTag));
-      prefix.append(2, '\0');
-      const Slice lo(prefix);
-      uint64_t count = 0;
-      for (unsigned bucket = 0; bucket < sim.cfg.buckets; ++bucket) {
-        SqlTxn tx(&sim);
-        {
-          auto options = sim.Read(tx, kIndex);
-          std::unique_ptr<Iterator> it(tx.Get(bucket)->GetIterator(
-              options, sim.buckets[bucket].handles[kIndex]));
-          for (it->Seek(lo); it->Valid() && it->key().starts_with(lo);
-               it->Next())
-            ++count;
-          Check(it->status());
-          if (count == 0) {
-            std::fprintf(stderr, "verify-index table=%s scan-count=0\n",
-                         table.name.c_str());
-            it->Seek(lo);
-            std::fprintf(stderr, "  seek-valid=%d\n", it->Valid() ? 1 : 0);
-            if (it->Valid()) {
-              std::fprintf(stderr, "  seek-key:");
-              for (size_t i = 0; i < it->key().size() && i < 32; ++i)
-                std::fprintf(stderr, "%02x",
-                             static_cast<unsigned char>(it->key()[i]));
-              std::fprintf(stderr, "\n");
-            }
-            it->SeekToFirst();
-            if (it->Valid()) {
-              std::fprintf(stderr, "  first-key:");
-              for (size_t i = 0; i < it->key().size() && i < 32; ++i)
-                std::fprintf(stderr, "%02x",
-                             static_cast<unsigned char>(it->key()[i]));
-              std::fprintf(stderr, "\n  prefix:");
-              for (size_t i = 0; i < lo.size(); ++i)
-                std::fprintf(stderr, "%02x",
-                             static_cast<unsigned char>(lo[i]));
-              std::fprintf(stderr, "\n");
-            }
-            Check(it->status());
-          }
-        }
-        tx.Rollback();
+    for (unsigned bucket = 0; bucket < sim.cfg.buckets; ++bucket) {
+      SqlTxn tx(&sim);
+      auto options = sim.Read(tx, kIndex);
+      options.total_order_seek = true;
+      // A raw KVPack metadata prefix is not a seek key for the comparator.
+      // Walk each bucket once and tally the relation prefix on full keys.
+      std::unique_ptr<Iterator> it(tx.Get(bucket)->GetIterator(
+          options, sim.buckets[bucket].handles[kIndex]));
+      for (it->SeekToFirst(); it->Valid(); it->Next()) {
+        const auto key = it->key();
+        Require(key.size() >= 11, "invalid index key");
+        const auto count = counts.find(Number(key.data(), 8));
+        Require(count != counts.end(), "unexpected index relation");
+        ++count->second.keys;
+        ++total;
       }
-      const uint64_t expected = table.index_puts - table.index_deletes;
-      Require(count == expected,
+      Check(it->status());
+      it.reset();
+      tx.Rollback();
+    }
+    for (const auto& entry : counts) {
+      const auto& count = entry.second;
+      const auto& table = *count.table;
+      const uint64_t expected = table.index_puts.load(std::memory_order_relaxed) -
+                                table.index_deletes.load(
+                                    std::memory_order_relaxed);
+      Require(count.keys == expected,
               "index key count mismatch: " + table.name +
                   " expected=" + std::to_string(expected) +
-                  " actual=" + std::to_string(count));
-      total += count;
+                  " actual=" + std::to_string(count.keys));
     }
-    std::printf("verify=index keys=%llu PASS\n", (unsigned long long)total);
+    std::printf("verify=index keys=%llu PASS\n",
+                static_cast<unsigned long long>(total));
   }
   Simulation sim;
 
@@ -1054,6 +1075,7 @@ class Workload {
   std::atomic<uint64_t> flushes_{0};
   std::set<std::string> phases_;
   unsigned clients_ = 16;
+  unsigned max_concurrent_ = 0;
   unsigned flush_batch_rows_ = 0;
   bool offline_index_skip_unique_ = false;
   bool merged_ = false;
@@ -1063,6 +1085,7 @@ int Run(int argc, char** argv) {
   fs::path input;
   unsigned repeats = 3;
   unsigned clients_opt = 0;
+  unsigned max_concurrent = 0;
   unsigned flush_batch_rows = 0;
   bool offline_index_skip_unique = false;
   bool verify_index = false;
@@ -1076,7 +1099,13 @@ int Run(int argc, char** argv) {
       repeats = unsigned(std::stoul(option.substr(16)));
     else if (option.rfind("--clients=", 0) == 0)
       clients_opt = unsigned(std::stoul(option.substr(10)));
-    else if (option.rfind("--flush_batch_rows=", 0) == 0)
+    else if (option.rfind("--max-concurrent=", 0) == 0) {
+      const std::string_view value(option.data() + 17, option.size() - 17);
+      const auto parsed = std::from_chars(value.begin(), value.end(),
+                                          max_concurrent);
+      Require(parsed.ec == std::errc() && parsed.ptr == value.end(),
+              "--max-concurrent expects an unsigned integer");
+    } else if (option.rfind("--flush_batch_rows=", 0) == 0)
       flush_batch_rows = unsigned(std::stoul(option.substr(19)));
     else if (option == "--offline_index_skip_unique")
       offline_index_skip_unique = true;
@@ -1101,6 +1130,7 @@ int Run(int argc, char** argv) {
             "profile.json has no config.write_clients");
     workload.SetClients(profile["config"]["write_clients"].GetUint());
   }
+  workload.SetMaxConcurrent(max_concurrent);
   workload.SetFlushBatchRows(flush_batch_rows);
   workload.SetOfflineIndexSkipUnique(offline_index_skip_unique);
   if (!phases.empty()) workload.SetPhases(phases);
@@ -1124,9 +1154,10 @@ int Run(int argc, char** argv) {
   std::printf(
       "RESULT PASS mode=tpcc-storage clients=%u flush_batch_rows=%u "
       "offline_index_skip_unique=%d phases=%s pipeline_seconds=%.6f "
-      "total_seconds=%.6f\n",
+      "total_seconds=%.6f concurrent=%u\n",
       workload.clients(), flush_batch_rows, offline_index_skip_unique ? 1 : 0,
-      phases.empty() ? "all" : phases.c_str(), pipeline, Seconds(start));
+      phases.empty() ? "all" : phases.c_str(), pipeline, Seconds(start),
+      workload.concurrent_clients());
   return 0;
 }
 }  // namespace tpcc

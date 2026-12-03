@@ -511,6 +511,10 @@ Status GaussdbTxnDB::Initialize(
          cfd->ioptions()->memtable_factory->IsInstanceOf(
              DeltaCuMemTableFactory::kClassName()))) {
       xid_oldest_lsn_mapping_.SetLsnStepBeforeWrites(256, true);
+      const auto& options = db_impl_->immutable_db_options();
+      track_data_batch_end_ = !is_secondary_ && !options.two_write_queues &&
+                              !options.unordered_write &&
+                              !options.enable_pipelined_write;
       break;
     }
   }
@@ -1113,7 +1117,8 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
   // Since this is not 2pc, there is no need for AddPrepared but having it in
   // the PreReleaseCallback enables an optimization.
   GaussdbTxnCommitPreReleaseCallback update_lsn_log(
-      this, db_impl_, unprep_seqs, batch_cnt, do_one_write, csn);
+      this, db_impl_, unprep_seqs, batch_cnt, do_one_write, csn, false,
+      nullptr, xid_);
   GaussdbTxnWritePreReleaseCallback push_lsn_log(
       this, db_impl_, batch_cnt,
       db_impl_->immutable_db_options().two_write_queues,
@@ -1219,7 +1224,17 @@ void GaussdbTxnDB::UpdateCFComparatorMap(ColumnFamilyHandle* h) {
 }
 
 void GaussdbTxnDB::MapXidToLsn(Xid xid, SequenceNumber lsn) {
-  xid_oldest_lsn_mapping_.MapXidToLsn(xid, lsn);
+  if (!track_data_batch_end_) {
+    xid_oldest_lsn_mapping_.MapXidToLsn(xid, lsn);
+  }
+}
+
+void GaussdbTxnDB::MapDataBatchEnd(Xid xid, SequenceNumber end) {
+  if (track_data_batch_end_ && xid != kInvalidXid) {
+    // Ordered writers register every batch before LastSequence publishes
+    // it. A concurrent compaction cannot advance past an unregistered XID.
+    xid_oldest_lsn_mapping_.MapXidToLsn(xid, end);
+  }
 }
 
 namespace {

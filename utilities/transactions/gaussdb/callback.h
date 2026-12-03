@@ -101,7 +101,8 @@ class GaussdbTxnCommitPreReleaseCallback : public PreReleaseCallback {
       const std::map<SequenceNumber, size_t>& unprep_seqs,
       size_t data_batch_cnt = 0, bool publish_seq = true,
       CommitSequenceNumber csn = kInvalidCsn, bool for_rollback = false,
-      TwoPhaseTxnHandle* two_phase_handle = nullptr);
+      TwoPhaseTxnHandle* two_phase_handle = nullptr,
+      Xid data_xid = kInvalidXid);
 
   virtual Status Callback(SequenceNumber commit_seq,
                           bool is_mem_disabled __attribute__((__unused__)),
@@ -122,6 +123,7 @@ class GaussdbTxnCommitPreReleaseCallback : public PreReleaseCallback {
   CommitSequenceNumber csn_;
   bool for_rollback_;
   TwoPhaseTxnHandle *two_phase_handle_;
+  Xid data_xid_;
 };
 
 class GaussdbTxnWritePreReleaseCallback : public PreReleaseCallback {

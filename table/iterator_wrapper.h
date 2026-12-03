@@ -75,7 +75,7 @@ class IteratorWrapperBase {
   }
   bool TryNextInDataBlock() {
     if (!iter_->TryNextInDataBlock()) return false;
-    Update();
+    Update(true /* value_prepared */);
     return true;
   }
   bool PrepareValue() {
@@ -173,13 +173,13 @@ class IteratorWrapperBase {
   }
 
  private:
-  void Update() {
+  void Update(bool value_prepared = false) {
     valid_ = iter_->Valid();
     if (valid_) {
       assert(iter_->status().ok());
       result_.key = iter_->key();
       result_.bound_check_result = IterBoundCheck::kUnknown;
-      result_.value_prepared = false;
+      result_.value_prepared = value_prepared;
     }
   }
 
