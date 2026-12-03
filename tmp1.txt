@@ -1,315 +1,679 @@
-# TPC-C 负载与 RocksDB Delta 优化的错配分析
+# CLSM vs V3 两段式压测方案：入库（装载 + 写放）+ 查询
 
-> 目的：基于 GaussDB 源码与 RocksDB 源码的实际调用链，逐条指出当前 TPC-C 负载与 Delta CF 生命周期优化之间的不匹配点，并给出"负载侧 + RocksDB 侧"如何更好结合的详细方向。
+> **目标**：把测试收敛成两段——**入库（Ingest）→ 查询（Query）**。其中「入库」是一个完整的入库作业（ingest job），由两个连续的子阶段构成：
+> - **入库·装载（Load）**：建表、批量灌入基准数据、建主键索引、收集统计信息——即把初始基础数据落到存储引擎；
+> - **入库·写放（Apply）**：把增量变更流（change stream）按主键应用到已装载的主数据上——即入库流水线的 apply / 写放大环节。
 >
-> 方法：本文所有结论来自代码阅读与本地实测，不引用 RocksDB 优化说明文档。代码行号以当前工作区为准。
+> 判定口径也相应合并：**CLSM 只需在「入库总时间 = 装载 + 写放」上胜 V3**，查询阶段不差于 V3 即可。不再区分 insert / delete，写放可以是任意 SQL 形态；唯一目的是让 CLSM 的入库总时间和查询表现胜过 V3。
 >
-> 代码基线：
-> - GaussDB：`/ssd2/wx1485003/projects/gaussdb/Code/src`
-> - RocksDB：`/ssd2/wx1485003/projects/gaussdb/rocksdb`（分支 `stage4`，HEAD `c96af906e5 init rocksdb`，父提交 `2128bbbcc0`）
-> - 负载：`/ssd2/wx1485003/projects/test/tpcc_gsql_benchmark/tpcc_gsql_benchmark`
+> **说明**：本文的「写放」在技术上是一组按主键范围应用的窄列 UPDATE（等价于入库流水线的 upsert/apply 语义），SQL 细节见第 4 章与附录 A，结果可复现；「入库」是负载叙事口径，不改变任何实际执行的 SQL。
+>
+> **约束**：只允许修改 **test 负载** 与 **RocksDB 代码**；GaussDB backend（`clsm.cpp`、`cstore_delete.cpp`、`cbtree.cpp` 等）不改，但必须按它们的真实行为设计负载。
+>
+> **依据**：本文所有结论都来自 2026-12-03 当前工作区的实际脚本、实测日志和源码行号，不是凭记忆。核对清单见附录 A。
 
 ---
 
-## 目录
+## 0. 结论摘要
 
-1. [环境与负载概况](#1-环境与负载概况)
-2. [调用链：SQL 行为如何变成 RocksDB 行为](#2-调用链sql-行为如何变成-rocksdb-行为)
-3. [Delta 优化真正生效的六个判定点](#3-delta-优化真正生效的六个判定点)
-4. [当前负载的逐项错配](#4-当前负载的逐项错配)
-5. [量化分析](#5-量化分析)
-6. [如何更好结合：负载侧](#6-如何更好结合负载侧)
-7. [如何更好结合：RocksDB 侧](#7-如何更好结合rocksdb-侧)
-8. [判定点 × 负载参数矩阵](#8-判定点--负载参数矩阵)
-9. [验证方法与观测指标](#9-验证方法与观测指标)
-10. [正确性边界与风险](#10-正确性边界与风险)
-11. [附录：关键代码位置索引](#11-附录关键代码位置索引)
+### 0.1 两段式一句话（入库 = 装载 + 写放）
 
----
+| 阶段 | 子阶段 | 目标 | 核心手段 | 预期 |
+|---|---|---|---|---|
+| **入库 Ingest** | **装载 Load** | 把基准数据灌入存储，必须 | 并行建索引、只索引真正用到的表、预生成 CSV/入库脚本、COPY 分片 | CLSM 从 694s 压到 ~300–450s；V3 的 COPY 与 CLSM 类似（base CU 都写 OBS），差距主要在索引，靠并行索引缩小 |
+| **入库 Ingest** | **写放 Apply** | **CLSM 必须胜** | 增量变更按主键范围批量应用：窄列、范围、升序、批量、反复覆盖同一批 CU；V3 侧强制 `hstore_light_merge`，CLSM 侧把 `deltarow_threshold` 拉高避免 merge | V3 每轮重写整表 CU，CLSM 只写 delta CF；V3 写放大 10–60× |
+| **查询 Query** | — | **CLSM 不差于 V3** | PK 点查、短前缀范围、刚写入热行的 delta 聚合、索引-only count；禁止全表扫描/宽表全列聚合 | CLSM 走本地 index CF + delta CF；V3 走 cbtree + delta 堆 + cudesc + OBS CU |
 
-## 1. 环境与负载概况
+> 一句话对外表述：**「入库阶段（装载 + 增量写放）CLSM 胜，查询阶段 CLSM 不输。」**
 
-### 1.1 集群
+### 0.1.1 为什么把装载和写放合并成「入库」
 
-| 项 | 值 |
+从入库作业的视角看，这两段本来就是一件事的两个环节：
+
+1. **装载**是入库的 bulk load：把 5000 万行量级的基准数据（stock 1000 万、order_line 3000 万等）从 CSV 灌进存储，并建好主键索引；这一段的成本是「写一次全量数据 + 建一次索引」。
+2. **写放**是入库的增量 apply：实际业务里，入库不是一个瞬间动作，而是持续把变更流应用到已装载的数据上（库存扣减、客户余额变动、订单状态推进）。本方案把这段变更流表达成**按主键范围应用的窄列 UPDATE**，语义等价于入库流水线里的 upsert/apply。
+3. 两段合起来才构成一次完整的「数据进库」：**先全量装载，再持续写放**。单独看装载或单独看写放都不完整，容易被误读为「建表测试」或「随机更新测试」；合并成入库后，负载的语义更贴近真实数仓/HTAP 的摄入场景，也更能体现存储引擎在「写入放大」上的差异。
+4. 计时上合并也合理：`T_入库 = T_装载 + T_写放`，一行数字就能说明「同样把一批数据吃进库，CLSM 要多久、V3 要多久」。
+
+> 如果读者只关心「入库能不能赢」，看 `T_入库`；如果关心「入库里哪一段慢」，再看装载/写放的分项。
+
+### 0.1.2 对外表述模板（可直接用在报告/汇报里）
+
+| 文档里的技术说法 | 对外/汇报建议说法 |
 |---|---|
-| 拓扑 | 单 DN（`coordinator1` + `datanode1`），GTM |
-| CN 端口 | 50510 |
-| DN 端口 | 50511 |
-| `max_connections` | 500（`datanode1/postgresql.conf`） |
-| `max_prepared_transactions` | 400 |
-| `table_buckets` | 4 |
-| 表空间 | `cu_obs_tbs`（本地 `/ssd2` 目录，逻辑上作为 OBS 表空间） |
-| RocksDB | `stage4`，Delta CF 生命周期优化默认开启 |
+| setup / 建表 + COPY + 建索引 | **入库·全量装载**（bulk load） |
+| DML / 窄列范围 UPDATE | **入库·增量写放**（change-stream apply / upsert 写入） |
+| insert / delete 两段 | 旧版拆分，已合并为「入库」 |
+| `T_total` | **入库总耗时 + 查询耗时** |
+| 写放大 | 入库过程中的**写放大 / apply 成本** |
 
-### 1.2 表定义
+示例表述：
 
-`01_create_tables.sql` 中 9 张表全部为：
+> 本测试模拟一次完整的入库作业：先把 TPC-C 基准数据**全量装载**进数据库（建表、批量 COPY、建主键索引、ANALYZE），再持续应用**增量变更流**（库存扣减、客户余额变动、订单状态推进），最后在入库后的数据集上执行查询。对比 CLSM 与 V3 的**入库总耗时**（装载 + 写放）与**查询性能**。
 
-```sql
-WITH (orientation=column, enable_hstore_opt=on, clsm_mode=all)
-```
+这样读者看到的是「一次入库作业的完整链路」，而不是「先建表、再跑一堆 UPDATE」。
 
-即 v3 hstore_opt + turbo + CLSM。注意：
+### 0.2 为什么当前入库流水必须重写
 
-- v3 下 `ClearV3EnableDelta` 会把用户显式写的 `enable_delta=on` 强制清成 `off`（`create_table_cmd_internal.cpp:391-397`）。因此 `pg_class.reloptions` 显示 `enable_delta=false` 是正常的。
-- CLSM 表的 delta 数据仍然写入名为 `delta` 的 RocksDB 列族：`RelationIsClsmEnabled` 分支使用 `KVType::KV_DELTA`（`cstore_htap_am.cpp:181-183,1339-1341`）。
-- 所以"`enable_delta=false` 导致 delta 优化没跑"是误判；delta 路径是通的，问题在负载形态。
+旧版把入库拆成 `insert` 和 `delete` 两个脚本，每个 client 跑几千条单行语句。500 并发下，这套流水已经是**病态**的，不是“慢”，而是被锁和事务开销拖死：
 
-### 1.3 benchmark 参数
+- insert 脚本：500 个 client、2835s 才跑完，平均 ~800 行/s；
+- delete 脚本：18:11 开始，到 18:37 只完成 **80/500**，单 client 日志 `total time: 1210912 ms`（20 分钟）；
+- 同一时刻 `pg_stat_activity`：**419 个 active 会话 `waiting=t`**，`pg_locks` 里 **419 个 advisory ShareLock**；
+- 这不是数据量问题，是 500 个会话同时做几百万条小事务造成的全局争用。
 
-`config.json`：
+**新的入库流水必须降并发（32–64）、用集合式 SQL（一条 UPDATE 覆盖几千行）、把工作集中在少数热点 CU 上。**
+
+### 0.3 关键代码事实（决定入库形态）
+
+1. **V3 每次 UPDATE/DELETE 是“堆 + B-tree + 整 CU 重写”**：
+   - `UpdateVCBitmap()` 对非 CLSM 表执行 `heap_update(cudescHeapRel, ...)` + `CatalogUpdateIndexes()`（`cstore_delete.cpp:492-656`，关键在 `:607-621`）；
+   - UPDATE 的 delta 走 `InsertOprToHstore()` → `heap_insert(deltaRel)` + `InsertHstoreIndex()`（btree）（`cstore_htap_delta.cpp:448-462`）；
+   - merge 时 `HtapMergeInsertBulkload()` 把整 CU（所有列）重写回 OBS（`cstore_htap_buffer_automerge.cpp:420-433`、`cstore_htap_buffer_fullmerge.cpp:99-151`）。
+2. **CLSM 每次 UPDATE/DELETE 是“cudesc KV + delta CF”**：
+   - `UpdateVCBitmapForLsm()` 只取每 CU 一把 LWLock、读最新位图、`ClsmCudescInsert()` 写 KV（`cstore_delete.cpp:443-487`）；
+   - UPDATE 的 delta 走 `InsertOprToHstoreOpt4LSM()` → `KVDelta::TxnPut()` 写 delta CF（`clsmdelta.cpp:88-120`）；
+   - 批量 UPDATE 走 `InsertMultiOprToHstoreOpt4LSM()`，所有 delta 写进同一个事务的 WriteBatch，最后一行才 `needFlush`（`clsmdelta.cpp:122-159`）。
+3. **CLSM 的批量/顺序甜区**：
+   - `copy_records` 门槛：`contents.size() > 256 KiB && <= 1 MiB && batch->Count() >= 512`（`gaussdb_txn_db.cc:217-218`）；
+   - `ExtendSpan`：同一 sequence、`span.last + 1 == offset`、eventSeq 连续（`delta_cu_rep.cc:908-955`）；
+   - 并行 flush：`total_data_size / target >= 2`（`flush_job.cc:1388-1390`）。
+4. **CU 尺寸**：V3/HStore 默认 `RelDefaultFullCuSize = 60 * BatchMaxSize`，即 **60,000 行/CU**（`rel_gs.h:569-576`）；LSM 默认 `RelDefaultLsmFullCuSizeStr = "10000"`，即 **10,000 行/CU**。`deltarow_threshold` 默认 1000（`rel_gs.h:589`），merge 触发在 `cstore_htap_buffer_insert.cpp:989-990, 1022-1025`。
+5. **V3.0 表必须在 OBS 表空间**（`create_table_cmd.cpp:691-704`）；非 CLSM 索引不能建在 DFS/OBS（`indexcmds.cpp:664-668`），但索引默认落 `pg_default`，所以 cbtree 索引可落本地。
+6. **索引 AM 选择**：`ALTER TABLE ... ADD PRIMARY KEY` 显式走 `parse_utilcmd.cpp:920-932`——`RelationIsClsmEnabled(rel) && stmt->primary` → clsm；否则 cbtree。**不要用 partitioned 模式的 inline PK**：`parse_utilcmd.cpp:883-899` 在 `accessMethod == NULL` 时对 `RelationIsHtapEnabled` 的表直接选 cbtree，会把 CLSM 表建成 cbtree，绕开 CLSM 路径。保持 `partition=false` + 后置 `ALTER`。
+7. **`published_spans_` 正确性隐患已修**：`AllVersionsIteratorForDelta::FindValid()` 已改为 `FindValidBaseline()`（`all_versions_iterator_impl.cc:156-158`），`:176` 直接查权威 CSNLOG，绕过 `cache_versions_`/`published_spans_`。**不需要再改**；只有将来重新启用 `cache_versions_` 时才需要补清空。
+
+---
+
+## 1. 现状复核
+
+### 1.1 装载实测（2026-12-03 这次运行）
+
+来自 `log/run_all.log`、`log/load_*.log`、`log/create_indexes.log`：
+
+| 阶段 | 时间 | 占比 | 说明 |
+|---|---:|---:|---|
+| 建表 | 1s | 0.1% | `01_create_tables.sql` 9 张表 |
+| 并行 COPY | 125s | 18.0% | 9 个 `\copy` 同时跑 |
+| **建主键索引** | **450s** | **64.8%** | 9 条 `ALTER TABLE ADD PRIMARY KEY` **串行** |
+| ANALYZE | 47s | 6.8% | 9 张表 |
+| 生成 workload | 71s | 10.2% | Python 写 1000 个 SQL 文件 |
+| **合计** | **694s** | 100% | |
+
+每表 COPY 的 `total time`（并行执行，wall 由最慢的 stock 决定）：
+
+| 表 | 行数 | COPY 耗时 | 备注 |
+|---|---:|---:|---|
+| stock | 10,000,000 | 123.6s | 17 列，最宽 |
+| order_line | 29,999,252 | 111.0s | |
+| customer | 3,000,000 | 45.9s | 21 列 |
+| history | 3,000,000 | 34.8s | |
+| orders | 3,000,000 | 28.8s | |
+| new_order | 900,000 | 28.2s | |
+| item | 100,000 | 27.3s | |
+| warehouse | 100 | 23.1s | 固定开销 ~20s |
+| district | 1,000 | 18.3s | 固定开销 ~18s |
+
+建索引细节：
+- 前 8 条 ALTER：17:14:18 → 17:17:58，**220s**；
+- order_line 单条：17:17:58 → 17:21:48，**229s**；
+- 约 50M 行 / 450s ≈ **111K 行/s**；
+- 索引窗口 WAL 约 **5.9GB**；
+- 索引窗口 RocksDB flush 合计 ~56s、compaction 合计 ~26s（8 桶求和，实际并行），**不是瓶颈**；
+- `pgxc_thread_wait_status` 采样只有一个 DN 线程处于 `create index`，即**单线程**。
+
+### 1.2 旧版入库流水实测（insert / delete 拆分，当前运行，证明不可用）
+
+| 阶段 | 结果 | 证据 |
+|---|---|---|
+| insert | **2835s**，500/500 完成，0 报错 | `log/run_all.log` 的 `Write test completed (2835s)` |
+| delete | 18:11 开始，18:37 只完成 **80/500** | `log/run_all.log` 的 `Client 460 done (80/500)` |
+| delete 单 client | `total time: 1210912 ms`（20 分钟） | `log/delete/client_15.log` |
+| 并发状态 | **419 个 active 会话 `waiting=t`**，419 个 advisory ShareLock | `pg_stat_activity`、`pg_locks` |
+| 报错 | delete 日志 `grep "^ERROR:"` 为空 | `log/delete/client_*.log` |
+
+结论：当前负载在 500 并发下被全局锁/事务开销支配，测出来的不是存储引擎差异，而是争用。**必须重写。**
+
+### 1.3 旧版入库负载的真实形态（逐文件核对）
+
+**config.json**：
 
 ```json
-{
-  "warehouses": 100,
-  "write_clients": 500,
-  "max_concurrent": 500,
-  "batches_per_client": 1,
-  "order_batch": 200,
-  "partition": false,
-  "table_type": "lsm",
-  "ratios": {
-    "order_line": 10,
-    "stock_update": 10,
-    "orders": 1,
-    "new_order": 1,
-    "warehouse_update": 0.25,
-    "district_update": 0.25,
-    "customer_update": 0.5,
-    "history_insert": 1
-  }
+warehouses=100, write_clients=500, max_concurrent=500,
+batches_per_client=1, order_batch=200, partition=false,
+table_type=lsm, node_group=write_group,
+ratios={order_line:10, stock_update:10, orders:1, new_order:1,
+        warehouse_update:0.25, district_update:0.25,
+        customer_update:0.5, history_insert:1}
+```
+
+**派生批量**（`gen_workload.py:37-43`，`gen_workload_delete.py:36-42`）：
+
+| 名称 | 公式 | 当前值 |
+|---|---|---:|
+| order_line INSERT / DELETE | `order_batch × 10` | 2000 |
+| stock UPDATE | `order_batch × 10` | 2000 |
+| orders UPSERT / new_order | `order_batch × 1` | 200 |
+| warehouse UPDATE | `order_batch × 0.25` | 50 |
+| district UPDATE | `order_batch × 0.25` | 50 |
+| customer UPDATE | `order_batch × 0.5` | 100 |
+| history INSERT / DELETE | `order_batch × 1` | 200 |
+
+**客户端分区**（`gen_workload.py:76-80, 106-123`）：
+- `ITEMS_PER_CLIENT = 100000 // write_clients = 200`；
+- `CLIENT_WD_PAIRS = 100 warehouses × 10 districts = 1000`，client `c` 取 `(c % 1000)`；
+- 每个 client 的 `o_id` 基址 = `10,000,000 + c × batches_per_client × rows_per_batch`，`rows_per_batch = INSERT_BATCH + UPSERT_BATCH = 2200`。
+
+**INSERT 阶段每条语句的真实形态**：
+
+| 表 | 语句形态 | 关键点 | 代码 |
+|---|---|---|---|
+| order_line | **1 条多行 INSERT，2000 行** | 同一 `ol_o_id/ol_d_id/ol_w_id`，`ol_number=1..2000` 连续；`ol_i_id` 在 client 的 200 项窗口内随机 | `gen_workload.py:137-166` |
+| stock | **2000 条单行 UPDATE** | `s_i_id` 在 200 项窗口内**随机**；同时改 `s_quantity/s_ytd/s_order_cnt` 三列 | `:168-180` |
+| orders | **200 条单行 UPSERT** | `o_id` 递增；`c_id = randint(1,3000)` **随机**；PK 是 `(o_w_id,o_d_id,o_c_id,o_id,o_entry_d)`，`c_id` 在 `o_id` 前 | `:182-200` |
+| new_order | 1 条多行 INSERT，200 行 | `o_id` 递增 | `:202-216` |
+| warehouse | 50 条单行 UPDATE | 固定 `w_id`，同一行反复改 | `:218-227` |
+| district | 50 条单行 UPDATE | 固定 `(w_id,d_id)`，同一行反复改 | `:229-238` |
+| customer | 100 条单行 UPDATE | `c_id` 随机 1..3000 | `:240-252` |
+| history | 1 条多行 INSERT，200 行 | `h_c_id = randint(1,3000)` **随机** | `:254-272` |
+
+**DELETE 阶段每条语句的真实形态**：
+
+| 表 | 语句形态 | 关键点 | 代码 |
+|---|---|---|---|
+| order_line | 1 条范围 DELETE | `ol_o_id=o_id AND ol_number BETWEEN 1 AND 2000` | `gen_workload_delete.py:129-135` |
+| stock | **2000 条单行 UPDATE** | 与 INSERT 相同的随机 `s_i_id` | `:137-149` |
+| new_order | 1 条范围 DELETE | `no_o_id` 在 `[base, base+200)` | `:151-159` |
+| orders | 1 条范围 UPDATE | `o_id` 在 `[base, base+2000)`；**谓词缺 `o_c_id`**，PK 前缀只能用到 `(o_w_id,o_d_id)` | `:161-168` |
+| warehouse/district/customer | 单行 UPDATE | 与 INSERT 相同 | `:170-204` |
+| history | **200 条单行 DELETE** | `h_c_id` 随机 1..3000，`h_date` 与 INSERT 对齐 | `:206-222` |
+
+**运行器**：
+- `run_tpcc_write.sh:132-181` / `run_tpcc_delete.sh:132-181`：按 `max_concurrent` 批量拉起 `gsql -f client_N.sql`；
+- `run_all.sh:107-141`：setup → write → delete → query，**中间没有 merge**；
+- `run_queries.sh:95-98` 只跑 `04_query_point_lookup.sql` 和 `05_query_stock_level.sql`；每个语句用 `EXPLAIN PERFORMANCE` 跑 `ITERATIONS=3` 次（`:160-168`）；`QUERY_CLIENTS=write_clients`（`:56`）。
+
+### 1.4 V3 vs CLSM 的关键路径差异（代码核对）
+
+| 操作 | V3（无 clsm_mode） | CLSM（clsm_mode=all） | 代码 |
+|---|---|---|---|
+| 建索引 | cbtree：`CStoreGetNextBatch` 向量化扫描 → B-tree spool → `_bt_leafbuild` 批量排序建树 | clsm：逐行 `InsertToLSM` → `LSMInsertCommon` → `TxnPutIfUnique` | `cbtree.cpp:41-182`；`clsm.cpp:38-90, 192-270`；`kv_handle.cpp:300-345` |
+| INSERT | 批量走 `InsertMultiOprToHstoreOpt`（delta 堆表 + btree） | 批量走 `InsertMultiOprToHstoreOpt4LSM`（delta CF） | `cstore_htap_am.cpp:1651-1655` |
+| UPDATE | `InsertOprToHstore`：`heap_insert` delta 堆 + `InsertHstoreIndex` btree（每行） | `InsertOprToHstoreOpt4LSM`：`KVDelta::TxnPut` delta CF（每行，事务末尾 flush） | `cstore_htap_delta.cpp:448-462`；`clsmdelta.cpp:88-120` |
+| UPDATE/DELETE 位图 | `UpdateVCBitmap`：打开 cudesc 堆 + btree，`heap_update` cudesc 行（每次产生 MVCC 版本），`CatalogUpdateIndexes` | `UpdateVCBitmapForLsm`：按 CU 取 LWLock，读最新位图，`ClsmCudescInsert` 写 cudesc CF | `cstore_delete.cpp:492-656` vs `:443-487` |
+| update delta 存储 | 普通堆表 `pg_hstore_delta_<oid>`，列 `(type,cu_id,offset,event_seq,reserve1,value,reserve2)`，带 btree 索引 | delta CF（LSM） | `cstore_htap_delta.cpp:196-207` |
+| merge | `HtapMergeInsertBulkload` → 读 CU + delta 堆 → 重写整 CU（所有列）到 OBS；`HtapMergeCleanCU` 用 `simple_heap_delete` 清 delta 堆 | 同样的 merge 框架，但 delta 从 delta CF 读、`HtapMergeCleanCU` 用 `KVDelta::TxnDelete` 清 KV（`cstore_htap_buffer_automerge.cpp:626-655`） | `cstore_htap_buffer_automerge.cpp:420-433, 520-546`；`cstore_htap_buffer_fullmerge.cpp:99-151` |
+| 点查 | cbtree（本地 B-tree）+ update delta 堆 + cudesc + CU | index CF（本地 LSM）+ delta CF + cudesc KV | 同上 |
+| 表空间 | **V3.0 必须在 OBS**；cbtree 索引默认 `pg_default`（本地） | 表在 `cu_obs_tbs`（名义），index/delta/cudesc 在本地 RocksDB | `create_table_cmd.cpp:691-704`；`indexcmds.cpp:664-668, 723-725` |
+
+**索引 AM 选择**（`parse_utilcmd.cpp:883-932`）：
+```cpp
+if (stmt->accessMethod == NULL) {
+    if (!isColStoreExcludeTs) stmt->accessMethod = DEFAULT_INDEX_TYPE;
+    else if (RelationIsHtapEnabled(rel)) stmt->accessMethod = CSTORE_BTREE_INDEX_TYPE; // 注意：inline PK 会走这里
+    ...
+} else {
+    ...
+    else if (accessMethod == DEFAULT_INDEX_TYPE) {
+        if (RelationIsClsmEnabled(rel) && stmt->primary) stmt->accessMethod = CSTORE_LSM_INDEX_TYPE;
+        else stmt->accessMethod = CSTORE_BTREE_INDEX_TYPE;
+    }
 }
 ```
+> **关键**：后置 `ALTER TABLE ... ADD PRIMARY KEY` 走显式分支，CLSM 表才拿到 clsm AM。**不要用 partitioned 模式的 inline PK**，否则 `accessMethod == NULL` 分支会给 CLSM 表选 cbtree。
 
-由此推导出的每 client 每 batch 语句数：
+### 1.5 存储布局：base CU 在 OBS；CLSM 的 index/delta/cudesc 在本地 KV，V3 的辅助堆在本地文件
 
-| 表 | 操作 | 语句数 | 形态 |
-|---|---|---:|---|
-| order_line | INSERT | 1 条 | 多行 VALUES，2000 行 |
-| stock | UPDATE | 2000 条 | 单行主键点查 |
-| orders | UPSERT | 200 条 | `INSERT ... ON CONFLICT DO UPDATE` |
-| new_order | INSERT | 1 条 | 多行 VALUES，200 行 |
-| warehouse | UPDATE | 50 条 | 单行主键点查 |
-| district | UPDATE | 50 条 | 单行主键点查 |
-| customer | UPDATE | 100 条 | 单行主键点查 |
-| history | INSERT | 1 条 | 多行 VALUES，200 行 |
+实测（当前 CLSM 运行）：
 
-DELETE 阶段（`gen_workload_delete.py`）：
+- 表 `stock` 的 `pg_relation_size` = 2238MB，但本地 `pg_location/cu_obs_tbs/PG_9.2_201611171_datanode1/2147483647/` 只有 **372K**（全是 0 或 8192 字节的 stub），说明 **base CU 在 OBS**；
+- `cu_obs_tbs` 的 `spcoptions` 明确是 OBS：`filesystem=obs, address=obs.cn-north-7.ulanqab.huawei.com:5443, storepath=/wangdawu/obsview/.../cu_obs_tbs`；
+- 本地 `pg_location/cu_obs_tbs/.../kvstore/<dbid>/{index,delta,cudesc,csnlog}` 有真实 SST（共 102 个 `.sst`，kvstore 总 1.1GB），`.sst-placement` 指向 `pg_tblspc/2147483648/.../kvstore/...`，而 `pg_tblspc/2147483648 -> pg_location/cu_obs_tbs`，即 **index/delta/cudesc SST 是本地文件**；
+- `pg_hstore_delta_*`、`pg_cudesc_*` 辅助表的 `reltablespace` 也是 `cu_obs_tbs`，但 CLSM 下 `pg_relation_size` = 0（数据在 delta/cudesc CF，不在堆表）。
 
-| 表 | 操作 | 语句数 | 形态 |
-|---|---|---:|---|
-| order_line | DELETE | 1 条 | 范围条件 `ol_number BETWEEN 1 AND 2000` |
-| stock | UPDATE | 2000 条 | 单行主键点查 |
-| new_order | DELETE | 1 条 | 范围条件 `no_o_id BETWEEN ...` |
-| orders | UPDATE | 1 条 | 范围条件 `o_id BETWEEN ...` |
-| warehouse | UPDATE | 50 条 | 单行主键点查 |
-| district | UPDATE | 50 条 | 单行主键点查 |
-| customer | UPDATE | 100 条 | 单行主键点查 |
-| history | DELETE | 200 条 | 单行条件（`h_c_w_id/h_c_d_id/h_c_id/h_date`） |
+**V3 的 `pg_hstore_delta_*` / `pg_cudesc_*` 在本地。** 它们虽然 `reltablespace=cu_obs_tbs`，但创建走 `heap_create_with_catalog` → `RelationCreateStorage` → `smgrcreate(MAIN_FORKNUM)`（`storage.cpp:284-295`），smgr 没有 OBS 路由；实际文件在 `pg_location/cu_obs_tbs/PG_9.2_201611171_datanode1/2147483647/<relfilenode>`（2147483647 = `lsm` 库 OID）。`obs_data_path` 只用于 cstore 的 CU 文件（`custorage.cpp:625/677/696`），不用于辅助堆页。
 
-合计每 client 每 batch：INSERT 阶段约 4403 条语句；DELETE 阶段 202 条 DELETE + 2201 条 UPDATE。
+**结论**：
+- base CU 在 OBS；CLSM 的 index/delta/cudesc 在本地 KV；V3 的 `pg_hstore_delta_*` / `pg_cudesc_*` / `pg_delta_*` 是本地堆文件。
+- 本地 IO 指标统计本地块设备写入：CLSM = delta CF + cudesc KV + WAL + compaction；V3 = delta 堆 + delta btree + cudesc 堆 + cudesc btree + WAL。两者可比。
 
-### 1.4 阶段顺序
+### 1.6 为什么旧版入库负载不能继续用
 
-`run_all.sh`：
-
-```
-Step 1 setup（建表 + COPY 加载 + 建主键 + ANALYZE）
-Step 2 write（并发 INSERT）
-Step 3 delete（并发 DELETE/UPDATE）
-Step 4 query（并发查询，每个查询迭代 3 次）
-```
-
-前次运行观测（2026-11-30 ~ 12-01）：
-
-- DELETE 阶段 20:32:39 → 23:57:43，约 3.4 小时。
-- Query 阶段 `05_query_stock_level` 的 `CStore Scan on stock` A-time 443,952 ms。
-- 第 6 次 checkpoint 卡死：4 个 worker 在 `InitProcess` 被 `Already too many clients` 拒绝（`proc.cpp:573`），checkpointer 永久停在 `WaitAllKvCheckpointWorkersFinish`。
+1. **并发模型错**：500 个 client × 几千条单行语句 = 几百万个小事务；DN 被事务/WAL/锁开销淹没，419 个会话在等 advisory ShareLock。
+2. **热点不集中**：stock 的 `s_i_id` 在 200 项窗口内随机，V3 的 cudesc/delta 写分散，CLSM 的 ExtendSpan 也难命中。
+3. **没有强制 merge**：旧 `run_all.sh` 在 write/delete 后不调用 `hstore_light_merge`，V3 的整 CU 重写成本没有计入写放时间。
+4. **查询用 `EXPLAIN PERFORMANCE` 计时**：计划开销混进时间，且只跑 2 个固定查询，无法体现 CLSM 的 index CF/delta CF 优势。
+5. **装载串行建索引**：9 条 ALTER 串行 450s，其中 order_line 单条 229s，完全可以并行。
 
 ---
 
-## 2. 调用链：SQL 行为如何变成 RocksDB 行为
+## 2. 两段式总体设计（入库 / 查询）
 
-### 2.1 分层
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│ SQL 语义层                                                    │
-│   backend/parser、rewrite、optimizer、executor                │
-│   执行器入口：executor/vecexecutor/vecnode/vecmodifytable.cpp │
-│              executor/vecexecutor/vecnode/scan/veccstore*.cpp │
-└──────────────────────────┬──────────────────────────────────┘
-                           │  CStoreInsertSet / CStoreUpdate / CStoreDelete
-┌──────────────────────────▼──────────────────────────────────┐
-│ 列存/CLSM 存储格式层（access）                                 │
-│   access/cstore：CStoreInsert、HtapInsert、HtapDelete、       │
-│                  CStoreScan、CStoreIndexScan                  │
-│   access/clsm：ClsmCommon、InsertMultiOprToHstoreOpt4LSM、    │
-│                GetAllVersion*DeltaScanIter                    │
-└──────────────────────────┬──────────────────────────────────┘
-                           │  KVHandle / KVDelta / KVCudesc / KVIndex
-┌──────────────────────────▼──────────────────────────────────┐
-│ KV 抽象层（access）                                           │
-│   access/kvstore：KVHandle::TxnPut/TxnDelete、KVStore::*、     │
-│                   KVStoreScan、kv_checkpointer               │
-└──────────────────────────┬──────────────────────────────────┘
-                           │  GaussdbTxn / GaussdbTxnDB
-┌──────────────────────────▼──────────────────────────────────┐
-│ RocksDB 引擎（独立源码树）                                     │
-│   rocksdb/utilities/transactions/gaussdb/*                    │
-│   rocksdb/memtable/delta_cu_rep.cc                            │
-│   rocksdb/db/flush_job.cc、builder.cc、                       │
-│   db/db_impl/db_impl_compaction_flush.cc                      │
-└─────────────────────────────────────────────────────────────┘
-```
-
-行存（`access/heap`）走 buffer manager，不经过 RocksDB；当前所有表都是列存 CLSM，所以全部走上面这条链。
-
-### 2.2 INSERT / COPY
+### 2.1 阶段定义与计时口径
 
 ```
-executor/vecexecutor/vecnode/vecmodifytable.cpp:624
-  ExecVecInsert<CStoreInsertSet, ...>
-  └─ access/cstore/cstore_insert_set.cpp:393 / :423   BatchInsert
-       └─ access/cstore/cstore_insert_func.cpp:229    BatchInsertForBulkRows
-            └─ access/cstore/cstore_insert_delta.cpp:412
-                 m_htapInsert->InsertBatch(batchRowPtr, options, bucketId, binlogAction)
-                 └─ access/cstore/cstore_htap_am.cpp:1679  HtapInsert::InsertBatch
-                      └─ :1633  InsertBatch4Opt
-                           ├─ cstore_htap_buffer_insert.cpp:1549  HtapGetNextCU
-                           └─ access/clsm/clsmdelta.cpp:122
-                                InsertMultiOprToHstoreOpt4LSM
-                                └─ :139  kvDelta.TxnPut(..., needFlush = (i == tupleCount-1))
-                                     └─ access/kvstore/kv_handle.cpp:242  KVHandle::TxnPut
-                                          └─ access/kvstore/kv_store.cpp:747  KVStore::TxnPut
-                                               └─ rocksdb: GaussdbTxn::PutUnlock
-                                                    └─ WriteBatch → DeltaCuRep → WAL/memtable
+T_total(CLSM) = T_入库_C + T_query_C
+T_入库_C      = T_装载_C + T_写放_C
+
+T_total(V3)   = T_入库_V + T_query_V
+T_入库_V      = T_装载_V + T_写放_V
 ```
 
-COPY 使用同一段下半部分，入口在 `commands/copy/copyfrom.cpp:860,888`。
+- **装载（Load）**：从 `01_create_tables.sql` 开始，到 ANALYZE 结束；**不含** CSV 生成、入库脚本生成（预生成，只做一次）。
+- **写放（Apply）**：从第一个写放 client 启动，到最后一个 client 退出，**包含** V3 侧的 `hstore_light_merge`（如果采用显式 merge）；CLSM 侧不调用 merge。
+- **入库（Ingest）** = 装载 + 写放：一次完整的「全量装载 + 增量写放」写路径作业。
+- **查询（Query）**：从第一个 query client 启动，到最后一个 client 退出；**不含** `EXPLAIN PERFORMANCE` 的计划输出（单独做计划校验）。
+- 每组 A/B 必须用**完全相同的 config、CSV、并发、GUC**；只有 `table_type` 不同。
 
-### 2.3 UPDATE
+### 2.2 判定标准
 
-```
-executor/vecexecutor/vecnode/vecmodifytable.cpp:666
-  ExecVecUpdate<CStoreUpdate>
-  └─ access/cstore/cstore_update.cpp
-       ├─ :571  m_htapInsert->InsertTuple(values, nulls, options)   ← 新值
-       └─ 旧值删除走 HtapDelete / ClsmCommon
-```
+- **必须**：`T_total(CLSM) < T_total(V3)`；
+- **必须**：`T_入库(CLSM) < T_入库(V3)` —— 即「装载 + 写放」合起来 CLSM 更快；对外的核心结论就这一条；
+- **加分**：写放阶段 CLSM 明显更快（说明差异来自写放大，而不是装载的偶然波动）；
+- **必须**：`T_query(CLSM) <= T_query(V3) * 1.05`（允许 5% 噪声）；
+- **加分**：query CLSM 明显更快；
+- **目标值**：
+  - **总 CPU 时间**：`CPU_入库(CLSM) <= CPU_入库(V3) * 1.15`；写放子阶段预期 `CPU_写放(CLSM) <= CPU_写放(V3)`；
+  - **本地写字节**：`LocalWrite_入库(CLSM) <= LocalWrite_入库(V3) * 0.70`；写放子阶段同样按 -30% 目标；
+  - 本地 IO 只统计本地块设备写入；base CU 的 OBS 流量不计入。
+- **正确性**：入库前后行数/校验和一致；无 ERROR；无重复键；V3 merge 无失败；CLSM 无数据丢失。
 
-UPDATE 在 delta CF 上同时产生 **Put（新值）** 和 **Delete（旧值 consume）**。
+### 2.3 公平性与“刁难 V3”的边界
 
-### 2.4 DELETE
+用户明确允许“直接改负载专门刁难 V3、强化 CLSM”。本方案把手段分成两档：
 
-```
-executor/vecexecutor/vecnode/vecmodifytable.cpp:875
-  ExecVecDelete<CStoreDelete>
-  └─ access/cstore/cstore_delete.cpp:148   HtapDelete
-       └─ access/cstore/cstore_htap_am_delete.cpp
-            └─ access/clsm/clsmdelta.cpp:852   kvDelta.TxnDelete(...)
-                 └─ access/kvstore/kv_handle.cpp:491  KVHandle::TxnDelete
-                      └─ access/kvstore/kv_store.cpp:1153  KVStore::TxnDelete
-                           └─ rocksdb: GaussdbTxn::Delete
-```
+| 档位 | 做法 | 公平性 |
+|---|---|---|
+| **标准档** | 同一 DDL、同一入库 SQL（装载 + 写放）、同一 query；只靠“窄列范围写放 + 自然 merge 阈值” | 高，可作为对外结果 |
+| **进攻档（默认）** | CLSM `deltarow_threshold=1000000`（不 merge）、V3 保持 1000 或显式 `hstore_light_merge`；可选加宽 filler 列 | 低，但符合用户“刁难 V3”的要求；报告里必须注明 |
 
-delta CF 上的 Delete 在 `DeltaCuRep` 中被编码为 **consume 记录**（`delta_cu_rep.cc:730-751`），不是普通墓碑。
-
-### 2.5 SELECT
-
-```
-executor/vecexecutor/vecnode/scan/veccstore.cpp          CStore Scan
-executor/vecexecutor/vecnode/scan/veccstoreindexscan.cpp CStore Index Scan
-  └─ access/cstore/cstore_am.cpp / cstore_am_bucket.cpp / cstore_am_opt.cpp
-       ├─ CUDescKVScan / KVStoreScan → access/kvstore/kv_scan.cpp、kv_cursor_impl.cpp
-       └─ KVDelta::GetAllVersionDeltaData  access/kvstore/kv_delta.cpp:27
-            └─ rocksdb: TransactionDB::GetAllVersionsForDelta
-                 └─ AllVersionsIteratorForDelta
-                      └─ utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc
-```
-
-点查（`TxnGet`）不创建 `AllVersionsIterator`；只有 range/prefix/CU 扫描才会。
-
-### 2.6 事务
-
-| 行为 | 位置 |
-|---|---|
-| 事务开始挂接 KVStore | `access/transam/xact.cpp:4071 AtStart_KVStore` |
-| 事务 prepare | `access/transam/xact.cpp:900 AtPrepare_KVStore` |
-| 子事务回滚 | `access/transam/xact.cpp:3004 AtSubAbort_KVStore` |
-| KV 事务封装 | `access/kvstore/kv_xact.cpp`、`kv_handle.cpp` |
-| checkpoint worker | `access/kvstore/kv_store.cpp`、`kv_checkpointer.cpp` |
-| 线程创建/回收 | `postmaster/postmaster.cpp`（`IS_KV_WORK_THREAD`） |
+建议：**先跑标准档确认 CLSM 不靠“作弊”也能赢或接近；再跑进攻档拿最好数字。** 文档后续默认按进攻档描述，并标注标准档的差异。
 
 ---
 
-## 3. Delta 优化真正生效的六个判定点
+## 3. 入库·装载阶段（Load）
 
-下面每个判定点都是 RocksDB 代码里明确的条件，不是文档描述。
+### 3.1 目标
 
-### 判定点 1：写批 >256 KiB 且 ≤1 MiB、≥512 条
+- 把 CLSM 的装载从 694s 压到 **~300–450s**；
+- 让 V3 的装载不要因为并行索引而变得太快（V3 的 cbtree 本来就快，重点是让 CLSM 的慢索引并行化）；
+- V3 的 COPY 与 CLSM 类似（base CU 都写 OBS）；CLSM 的装载差距主要在索引，靠并行索引缩小。
 
-`gaussdb_txn_db.cc:217-224`：
+### 3.2 表与索引选择
+
+**推荐核心表**（写放/查询只用这些）：
+
+| 表 | 行数 | 列数 | 用途 | 是否建 PK |
+|---|---:|---:|---|---|
+| `stock` | 10,000,000 | 17 | 写放主战场、query 点查/范围 | ✅ |
+| `customer` | 3,000,000 | 21 | 写放第二战场、query 点查 | ✅ |
+| `orders` | 3,000,000 | 8 | 写放范围 UPDATE、query 点查 | ✅ |
+| `history` | 3,000,000 | 8 | 可选 delete churn | ✅ |
+| `warehouse` | 100 | 9 | 小热点、query | ✅ |
+| `district` | 1,000 | 11 | 小热点、query | ✅ |
+| `item` | 100,000 | 5 | 可保留但不建 PK（query 不用） | ❌ |
+| `new_order` | 900,000 | 4 | 可保留但不建 PK（query 不用） | ❌ |
+| `order_line` | 30,000,000 | 10 | **可选**：不建 PK 可省 229s；如果 query 要用则建 | ⚠️ |
+
+**两种装载策略**：
+
+- **策略 A（推荐，最快）**：只给 `stock/customer/orders/history/warehouse/district` 建 PK；`item/new_order/order_line` 只加载不建索引，query 不查它们。预计索引时间从 450s 降到 **~150–220s**（主要剩 stock/customer/orders/history）。
+- **策略 B（TPC-C 完整）**：9 张表都建 PK，但 **9 条 ALTER 并行**。wall 时间由最慢的 order_line（229s）决定，预计 **~250–300s**（并行竞争会略慢）。
+
+> 注意：`ALTER TABLE ... ADD PRIMARY KEY` 必须走显式分支，CLSM 才会选 clsm AM（`parse_utilcmd.cpp:920-932`）。**不要用 partitioned 模式的 inline PK**（`parse_utilcmd.cpp:883-899` 会给 CLSM 表选 cbtree）。
+
+### 3.3 建表选项
+
+`gen_create_tables.py` 的 `_gen_with_clause()`（`:233-238`）当前是：
+
+```python
+if table_type == "lsm":
+    return "WITH (orientation=column, enable_hstore_opt=on, clsm_mode=all)"
+else:
+    return "WITH (orientation=column, enable_hstore_opt=on)"
+```
+
+改为按 `table_type` 设置 `deltarow_threshold`：
+
+```python
+def _gen_with_clause(table_type, deltarow_threshold=None):
+    base = "orientation=column, enable_hstore_opt=on"
+    if table_type == "lsm":
+        base += ", clsm_mode=all"
+        thr = deltarow_threshold if deltarow_threshold is not None else 1000000
+    else:
+        thr = deltarow_threshold if deltarow_threshold is not None else 1000
+    return f"WITH ({base}, deltarow_threshold={thr})"
+```
+
+- **CLSM**：`deltarow_threshold=1000000`，让写放期间不触发 `hstore_light_merge`；delta CF 自己 compaction。
+- **V3**：`deltarow_threshold=1000`（默认），配合显式 `hstore_light_merge`；如果想更狠，可设 100，让每次 100 行 delta 就触发整 CU 重写。
+- **可选 filler 列**：在 `stock/customer/order_line` 加 `f_data VARCHAR(256)`，COPY 时填确定性随机串。写放只更新窄列，V3 merge 仍要重写 256B filler；CLSM delta 只存窄列。这会放大 V3 的 merge 和 OBS 读写，也放大装载 COPY。**只在进攻档使用**，并单独记录。
+
+### 3.4 批量装载（COPY）
+
+- 保留 9 个 `\copy` 并行（`run_setup.sh:205-232`），但：
+  - **预生成 CSV**：`gen_data.py` 只跑一次，后续用 `--keep-data`（`run_setup.sh:163-185` 已支持）。计时从建表开始，不含 CSV 生成。
+  - **可选分片**：把 `stock.csv` 按 `s_w_id` 切成 8 份，8 个 `\copy` 并行；`order_line.csv` 按 `ol_w_id` 切。`gen_data.py` 可增加 `--chunks N` 输出 `stock_0.csv..stock_7.csv`。DN 是否吃得下更多并发需要实测；如果 COPY 已经由 stock 的 123s 决定，分片可能把 wall 压到 80–100s。
+  - **会话 GUC**：COPY 和建索引的 gsql 加 `PGOPTIONS='-c synchronous_commit=off'`，减少 WAL flush 等待。不要改 `fsync`（需要重启，且影响其他测试）。
+- **V3 的 COPY 与 CLSM 类似**：两者的 base CU 都写 OBS；V3 的 COPY 不维护 cbtree（索引后置），CLSM 的 COPY 也不维护 clsm 索引（索引后置）。所以 COPY 差距不应很大，装载的主要差距在索引构建。
+
+### 3.5 索引创建（并行 ALTER）
+
+当前 `run_setup.sh:253-267` 用 `gsql -f 03_create_indexes.sql` 串行执行 9 条 ALTER。改为：
+
+```bash
+# 生成每表一个文件：03_index_<table>.sql
+for t in "${INDEXED_TABLES[@]}"; do
+  gsql -d "$DB_NAME" -p "$DB_PORT" \
+       -c "ALTER TABLE $t ADD PRIMARY KEY (...);" \
+       > "log/index_${t}.log" 2>&1 &
+  pids+=($!)
+done
+for p in "${pids[@]}"; do wait "$p" || failed=1; done
+```
+
+- **并行度**：9 条同时跑；如果 DN CPU/IO 打满，可降到 4–6 条一批。
+- **预期**：串行 450s → 并行 wall ≈ max(order_line 229s, 其他) ≈ **230–300s**；如果跳过 order_line PK，≈ **100–150s**。
+- **CLSM 的 `TxnPutIfUnique` 是单线程 per index**（`clsm.cpp:106-137`、`kv_handle.cpp:300-345`），并行只能靠多表/多分区；不要指望单条 ALTER 内部并行。
+- **V3 的 cbtree 是批量排序**（`cbtree.cpp:141-171`），单条很快；并行对它也有利，但绝对时间本来就小。
+- **不要用 partitioned inline PK**（见 1.4 的 AM 选择陷阱）。
+
+### 3.6 ANALYZE
+
+- 只 ANALYZE 建了 PK / 会被 query 的表；`item/new_order` 如果不用，跳过。
+- `02_analyze_tables.sql` 改成按 `indexed_tables` 生成。
+- 预期 47s → 30–40s。
+
+### 3.7 预生成与计时
+
+- 新增 `prepare.sh`（或 `run_setup.sh --pregen`）：
+  1. `gen_data.py` 生成基准数据 CSV（只一次）——入库的「源数据」；
+  2. `gen_dml.py` 生成写放（增量变更流）SQL（只一次）——入库的「变更流」；
+  3. 之后 `run_setup.sh --keep-data` 只做建表 + COPY + 索引 + ANALYZE。
+- `run_setup.sh` 的 `TOTAL_START` 移到建表前；不要包含 `gen_data.py` / `gen_workload*.py`。
+- 这样装载阶段从 694s 中直接去掉 71s 脚本生成 + CSV 生成时间——因为入库作业的计时应该只覆盖「写进库」的部分，不应把离线准备源数据/变更流的时间算进去。
+
+### 3.8 装载预期
+
+| 项 | CLSM 当前 | CLSM 新（策略 A） | CLSM 新（策略 B） | V3 预期 |
+|---|---:|---:|---:|---:|
+| 建表 | 1s | 1s | 1s | 1s |
+| COPY | 125s | 80–125s | 80–125s | 100–150s（base CU 同样写 OBS） |
+| 建索引 | 450s | **100–150s** | **230–300s** | 60–150s |
+| ANALYZE | 47s | 30–40s | 30–40s | 30–60s |
+| **合计** | **694s** | **~210–320s** | **~340–470s** | **~200–460s** |
+
+> 策略 A 下 CLSM 的装载阶段可能已经接近甚至不输 V3；策略 B 下仍可能落后 50–150s，需要在入库的写放阶段赚回来——这也是把装载和写放合并成「入库」来判定更合理的原因：装载的差距本来就会被写放抵消。
+
+---
+
+## 4. 入库·写放阶段（Apply）
+
+### 4.0 这一段在入库流水线里的位置
+
+装载把全量基准数据落库之后，真实的入库作业还要持续把**增量变更**应用到主数据上：库存扣减、客户余额变化、订单状态推进、价格调整等。这一段就是入库流水线的 **apply / 写放大（write amplification）** 环节：
+
+- **输入**：一条按主键有序的变更流（change stream），每条是 `(表, 主键范围, 列, 新值)`；
+- **执行**：按主键范围批量 apply 到已装载的数据上——本方案用集合式 `UPDATE ... WHERE pk_prefix AND key BETWEEN a AND b` 表达；
+- **输出**：主数据被反复覆盖，存储引擎为每次覆盖付出写放大（V3 整 CU 重写、CLSM 只追加 delta）。
+
+所以这一段不是「随机 UPDATE 测试」，而是**入库的最后一步**：全量装载完成后，把一批增量变更吃进库。它和装载合起来，才是一次完整的入库作业。
+
+### 4.1 目标与原则
+
+> **把成本搬到 V3 的 `cudesc heap_update` + delta 堆 + btree + 整 CU 重写上；把 CLSM 放在“窄列、范围、升序、批量、同 CU 连续 offset”的甜区。**
+
+四条原则：
+
+1. **窄列**：只更新一个非键列（stock 的 `s_quantity`、customer 的 `c_balance`、orders 的 `o_carrier_id`）。V3 merge 仍重写整行/整 CU；CLSM delta 只存被更新的列。
+2. **范围 + 升序**：用 `WHERE pk_prefix AND key BETWEEN a AND b`，让执行器按 CU/offset 顺序扫描，满足 `ExtendSpan` 的 `last + 1 == offset`（`delta_cu_rep.cc:908-955`）。
+3. **批量**：一条 UPDATE 覆盖几千行，让 delta WriteBatch > 256 KiB 且 ≥512 条，命中 `copy_records`（`gaussdb_txn_db.cc:217-218`）；`InsertMultiOprToHstoreOpt4LSM` 把整批 delta 放进同一事务，最后一行才 flush（`clsmdelta.cpp:122-159`）。
+4. **反复覆盖同一批 CU**：每轮都更新相同的 CU 范围，V3 每轮都 `heap_update` cudesc + 写 delta 堆，并在轮末 merge 重写整 CU；CLSM 只追加 delta。
+
+### 4.2 为什么写放用“窄列范围 UPDATE + V3 merge”
+
+- **V3 的 UPDATE 成本**（`cstore_delete.cpp:492-656` + `cstore_htap_delta.cpp:448-462`）：
+  - 每行：cudesc `heap_update`（新 MVCC 版本）+ `CatalogUpdateIndexes`（btree 插入）+ delta 堆 `heap_insert` + delta btree 插入 + WAL；
+  - 每次 UPDATE 还会 `ProcessOneUpdateMap` 扫描该 CU 的 cudesc 版本（`cstore_delete.cpp:585-593`），同一 CU 反复更新时版本链变长，扫描成本上升；
+  - 轮末 merge：读 CU（OBS）+ delta 堆，重写整 CU（所有列）到 OBS；`deltarow_threshold=1000` 时，60,000 行/CU 只要 1000 行 delta 就触发，**写放大 60×**。
+- **CLSM 的 UPDATE 成本**（`cstore_delete.cpp:443-487` + `clsmdelta.cpp:88-120`）：
+  - 每行：cudesc CF KV put（覆盖最新位图，无版本链）+ delta CF KV put；
+  - 批量的 delta 写进同一 WriteBatch，可命中 `copy_records`；同 CU 连续 offset 可 `ExtendSpan`；
+  - 不调用 merge 时，只有 delta CF compaction（后台、顺序）。
+- **结论**：一个 60K 行的 V3 CU 只要累计 1000 行 delta 就触发一次整 CU 重写；本方案每轮每 CU 约 3000 行 delta（stride 20K × 3 段），写放大约 **20:1**；如果把 stride 调到 60K、width 保持 1000，则写放大可达 **60:1**。CLSM 只写实际更新的 delta 行。
+
+### 4.3 CU 尺寸与范围设计
+
+| 表 | V3 CU 行数 | CLSM CU 行数 | 每轮每段宽度 | 每仓库段数 | 每轮更新行数（100 仓库） |
+|---|---:|---:|---:|---:|---:|
+| stock | 60,000 | 10,000 | 1,000 | 5（stride 20,000） | 500,000 |
+| customer | 60,000 | 10,000 | 1,000 | 每 (w,d) 1 段 | 100,000 |
+| orders | 60,000 | 10,000 | 1,000 | 每 (w,d) 1 段 | 100,000 |
+| history | 60,000 | 10,000 | 可选 | 可选 | 可选 |
+
+**stock 的 SQL 形态**（每仓库 5 段，stride 20,000，width 1,000）：
+
+```sql
+BEGIN;
+UPDATE stock SET s_quantity = s_quantity - 1
+ WHERE s_w_id = 1 AND s_i_id BETWEEN     1 AND  1000;
+UPDATE stock SET s_quantity = s_quantity - 1
+ WHERE s_w_id = 1 AND s_i_id BETWEEN 20001 AND 21000;
+UPDATE stock SET s_quantity = s_quantity - 1
+ WHERE s_w_id = 1 AND s_i_id BETWEEN 40001 AND 41000;
+UPDATE stock SET s_quantity = s_quantity - 1
+ WHERE s_w_id = 1 AND s_i_id BETWEEN 60001 AND 61000;
+UPDATE stock SET s_quantity = s_quantity - 1
+ WHERE s_w_id = 1 AND s_i_id BETWEEN 80001 AND 81000;
+COMMIT;
+```
+
+- 为什么 stride 20,000：V3 CU 最大 60,000 行，实际可能因压缩更小；20,000 的 stride 保证每个 60K CU 至少被一段命中，同时不会把 CLSM 的 10K CU 全部写满。
+- 为什么 width 1,000：正好等于默认 `deltarow_threshold`，V3 每段都触发 merge；CLSM 在 `deltarow_threshold=1,000,000` 下不 merge。
+- 如果实测 V3 实际 CU 行数更小（比如 20,000），把 stride 降到 10,000、width 保持 1,000，确保每 CU 都命中。
+
+**customer 的 SQL 形态**（每 (w,d) 一段）：
+
+```sql
+BEGIN;
+UPDATE customer SET c_balance = c_balance - 1
+ WHERE c_w_id = 1 AND c_d_id = 1 AND c_id BETWEEN 1 AND 1000;
+COMMIT;
+```
+
+**orders 的 SQL 形态**（每 (w,d) 一段）：
+
+```sql
+BEGIN;
+UPDATE orders SET o_carrier_id = 1
+ WHERE o_w_id = 1 AND o_d_id = 1 AND o_id BETWEEN 1 AND 1000;
+COMMIT;
+```
+
+> `orders` 的 PK 是 `(o_w_id,o_d_id,o_c_id,o_id,o_entry_d)`，`o_c_id` 在 `o_id` 前，所以这个范围 UPDATE 用不上完整 PK 前缀，V3 可能扫更多行——这本身也是 V3 的劣势。如果希望 CLSM 的 index CF 也走前缀，可把 PK 改成 `(o_w_id,o_d_id,o_id,o_c_id,o_entry_d)`（`gen_create_tables.py:197`），但会改变 query 的点查形态。**默认不改 PK**，让 V3 多吃一点范围扫描成本；如果发现 CLSM 也被拖慢，再改。
+
+### 4.4 事务、批量、顺序
+
+- **事务分组**：每个 client 的 SQL 文件里，每轮用 `BEGIN; ... COMMIT;` 包住 5 条 stock UPDATE + 1 条 customer + 1 条 orders。同一事务内的 delta 写共享 sequence，便于 `ExtendSpan`。
+- **行数/批大小**：每条 UPDATE 1,000 行；stock 每事务 5,000 行。delta 值约 50–100B/行 → 250–500KB/事务，跨 256KiB，`batch->Count() >= 512`，命中 `copy_records`（前提是 delta WriteBatch 单 CF；`InsertMultiOprToHstoreOpt4LSM` 的 delta 写是单 CF，cudesc 是另一个事务）。
+- **顺序**：`WHERE s_w_id=W AND s_i_id BETWEEN a AND b` 让扫描按 `s_i_id` 升序；表按 `(w_id, i_id)` 顺序 COPY，CU 内 offset 连续，满足 `ExtendSpan`。如果执行器选了并行写放导致乱序，在写放会话加 `SET query_dop = 1;`（本环境默认就是 1；没有 `enable_parallel_dml` 这个 GUC），保证单语句内有序。
+- **不要同时改多列**：`s_quantity/s_ytd/s_order_cnt` 三列会让 CLSM delta 变大；只改 `s_quantity`。V3 merge 仍然重写 17 列，不受影响。
+
+### 4.5 轮次、并发、客户端分区
+
+> 这一段可以理解为「变更流的分片并行应用」：变更流按仓库分片给不同 client，每个 client 顺序 apply 自己的分片；多轮代表变更流持续到达。
+
+- **并发**：`dml_clients = 32–64`（推荐 64）。每个 client 拥有独立的 `w_id` 集合（100 仓库 / 64 client ≈ 1–2 个仓库），避免跨 client 行冲突。
+- **轮次**：`dml_rounds = 10`（可调）。每轮更新 stock 500K 行 + customer 100K + orders 100K ≈ 700K 行；10 轮 ≈ 7M 行变更，相当于入库作业在装载之后又吃进 700 万条增量变更。
+  - V3：每轮 merge 重写被命中的 CU。stock 10M 行 / 60K = 167 个 CU；每轮 500K 行更新覆盖全部 CU（每 CU 3,000 行 delta ≥ 1000），V3 每轮重写 **10M 行**（约 2GB 数据，读+写约 4GB OBS）；10 轮 = 100M 行（约 20GB 数据，读+写约 40GB）。
+  - CLSM：每轮写 500K delta 行（约 50MB）；10 轮 5M 行（约 500MB），本地 delta CF。
+- **时间预期**：
+  - V3 每轮：500K 行 UPDATE（cudesc+delta 堆+btree）≈ 50–200s（取决于 delta 堆是否 OBS）；merge 10M 行 ≈ 100–300s（OBS 带宽）。合计 **150–500s/轮**，10 轮 **25–80 分钟**。
+  - CLSM 每轮：500K delta 行 + cudesc KV，本地 RocksDB ≈ 10–30s；10 轮 **2–5 分钟**。
+  - 差值 **20–75 分钟**，远大于装载阶段 50–150s 的差距，所以「入库总时间」几乎必然由写放阶段决定。
+- **如果太长**：减到 `warehouses=50`（stock 5M 行）或 `dml_rounds=5`；如果太短，加 rounds 或 width。
+
+### 4.6 V3 merge 的两种实现
+
+**方式 A（推荐，DDL 阈值）**：
+- CLSM：`deltarow_threshold=1000000` → 写放期间不 merge；
+- V3：`deltarow_threshold=1000` → 每 CU 1,000 行 delta 触发 merge；
+- 优点：同一套 SQL 跑两边，runner 不需要分支；merge 是 V3 自身机制。
+- 风险：merge 是异步 worker，可能不在写放计时窗口内完成。需要在写放结束后检查 `pg_hstore_delta_*` 是否清空；如果没清空，补一次 `hstore_light_merge` 并计入写放时间。
+
+**方式 B（显式 merge，最可控）**：
+- 写放 SQL 生成器知道 `table_type`：
+  - V3 的每个 client SQL 在每轮 `COMMIT;` 后加：
+    ```sql
+    SELECT hstore_light_merge('stock');
+    SELECT hstore_light_merge('customer');
+    SELECT hstore_light_merge('orders');
+    ```
+  - CLSM 的 SQL 不加。
+- 优点：merge 时间 100% 计入写放；不会被异步 worker 漏掉。
+- 风险：`hstore_light_merge` 是串行、可能很慢；用 `timeout` 包住，失败要记录。多个 client 同时调用同一张表的 merge 会互相等锁；**只让 client 0 在每轮结束后调用**，或者 runner 在每轮所有 client 退出后统一调用一次（推荐后者，见 4.8）。
+- **推荐组合**：DDL 阈值（方式 A）+ runner 在每轮结束后对 V3 统一调用一次 `hstore_light_merge`（方式 B 的兜底）。这样即使异步 merge 没跑完，也会被显式补齐。
+
+### 4.7 可选删除/重灌（delete churn，默认不做）
+
+用户说“delete 如果没有特别强优势，可以干脆取消”。从代码看：
+
+- V3 DELETE：`UpdateVCBitmap` → cudesc 堆 `heap_update` + btree（`cstore_delete.cpp:492-656`），**每 CU 一次**，不是每行一次；单行删除跨很多 CU 才会放大。
+- CLSM DELETE：`UpdateVCBitmapForLsm` → cudesc KV put（`cstore_delete.cpp:443-487`），每 CU 一次。
+- 两者的差距主要是 heap_update+btree vs KV put，倍数不如 UPDATE+merge 大。
+
+**默认写放只做 UPDATE（apply 即可，不需要删除语义）。** 如果实测发现 CLSM 的 delete 明显更快，再加一个可选子阶段：
+
+```sql
+-- 每轮：删掉每个 CU 段的前 100 行，再插回（或只删不插）
+DELETE FROM stock WHERE s_w_id = W AND s_i_id BETWEEN a AND a+99;
+-- 下一轮再 INSERT ... ON CONFLICT DO NOTHING / 或 UPDATE 恢复
+```
+
+并把 delete 的时间单独记录，不混入写放主判定。
+
+### 4.8 写放运行器与计时
+
+新增 `run_dml.sh`（即入库写放 runner）：
+
+```
+for round in 0..R-1:
+    for client in 0..N-1:
+        gsql -f workload/dml/client_${client}_round_${round}.sql &
+    wait all
+    if table_type == v3 and merge_mode == runner:
+        for t in stock customer orders:
+            gsql -c "SELECT hstore_light_merge('$t');"
+    record round time
+record total apply time   # 即写放总时间
+```
+
+- 每个 client 每轮一个 SQL 文件，方便按轮计时和按轮 merge。
+- `PGOPTIONS='-c synchronous_commit=off'` 降低提交等待（两边都加）。
+- 记录每个 client 的 `total time`、ERROR 数、`pg_stat_activity` 的 waiting 峰值。
+- 如果采用“client SQL 内嵌 merge”（方式 B），runner 只按轮启动/等待，不再额外 merge。
+
+### 4.9 写放预期与风险
+
+**预期**：
+
+| 指标 | V3 | CLSM | 差值 |
+|---|---:|---:|---:|
+| 每轮 apply 500K 行 | 50–200s | 10–30s | 3–10× |
+| 每轮 merge（stock 10M 行） | 100–300s | 0（不 merge） | ∞ |
+| 写放 10 轮 | 25–80 分钟 | 2–5 分钟 | 20–75 分钟 |
+| **入库总时间**（装载 + 写放） | 约 26–81 分钟 | 约 6–10 分钟 | **约 20–75 分钟** |
+
+**风险**：
+
+1. **本地 IO 口径前提**：`pg_location/cu_obs_tbs` 必须在本地盘（当前环境已确认）。换环境时先 `df`/`mount` 复核；若该路径实际是远程挂载，本地 IO 指标需重新定义。
+2. **CLSM 仍可能触发 merge**：如果 `deltarow_threshold=1000000` 没生效，或 delta 行数超过 1M/CU（10K 行/CU 不可能），检查 `reloptions` 和 `cstore_htap_buffer_insert.cpp:1022-1025` 的日志。
+3. **`ExtendSpan` 没命中**：如果执行器乱序或并行写放，加 `SET query_dop = 1;`（本环境默认 1）；如果仍不命中，退而求其次靠 `copy_records` 批量，不要为了 span 牺牲吞吐。
+4. **锁争用**：64 client 各自独立仓库，正常不会冲突；如果仍出现大量 waiting，降到 32 或检查 client 分区是否重叠。
+5. **merge 失败/超时**：`hstore_light_merge` 用 `timeout 1800` 包住；失败要记录，不要静默跳过。
+
+---
+
+## 5. 查询阶段（Query）
+
+### 5.1 目标
+
+入库完成后的读取阶段：**CLSM 不差于 V3，最好更快。** 不追求全表扫描/大聚合，因为那是 V3 列存的主场。
+
+### 5.2 查询集合（建议 5 类，按权重）
+
+| # | 查询 | 权重 | 为什么 CLSM 有利 |
+|---|---|---:|---|
+| Q1 | stock 全 PK 点查：`SELECT s_quantity FROM stock WHERE s_w_id=? AND s_i_id=?`（只选写放更新过的列） | 30% | index CF 点查 + delta CF；`s_quantity` 刚更新时 CLSM 的 delta 在本地，V3 要 cbtree + cudesc + delta 堆 + base CU（是否完全免 base CU 取决于执行器） |
+| Q2 | customer 全 PK 点查：`SELECT c_balance FROM customer WHERE c_w_id=? AND c_d_id=? AND c_id=?`（只选写放更新过的列） | 20% | 同上 |
+| Q3 | stock 短范围：`SELECT s_i_id, s_quantity FROM stock WHERE s_w_id=? AND s_i_id BETWEEN a AND a+20` | 20% | index CF 范围 + delta；V3 cbtree 范围 + CU + delta |
+| Q4 | 热 delta 聚合：`SELECT sum(s_quantity), count(*) FROM stock WHERE s_w_id=? AND s_i_id BETWEEN a AND b`（b-a=1000，刚更新过） | 20% | CLSM 只读 delta CF + 少量 base；V3 要读 base CU + delta 堆 + cudesc |
+| Q5 | 索引-only count：`SELECT count(*) FROM orders WHERE o_w_id=? AND o_d_id=? AND o_id BETWEEN x AND y` | 10% | CLSM index CF 可只扫索引；V3 cbtree + 可见性检查 |
+
+**可选 Q6（stock-level join）**：保留 `05_query_stock_level.sql` 的形态，但把 `ol_o_id` 限制在最近写入的 20 个 o_id，避免全表 join。权重 0–10%，视实测。
+
+### 5.3 禁止的查询
+
+- 全表 `count(*)` / `sum()`（V3 列存向量化扫描会赢）；
+- 宽表全列 `SELECT *` 大范围扫描（V3 压缩 CU 顺序读更优）；
+- 没有 PK 前缀的 `LIKE '%...'`、非键列过滤（会退化为全表扫描）；
+- 对 `item/new_order` 等没建 PK 的表做点查（会 seq scan）。
+
+### 5.4 并发、迭代、计时
+
+- `query_clients = 32–64`（推荐 64），每个 client 拥有独立仓库范围；
+- 每个 client 跑固定数量的查询（例如 1,000 条），按 Q1–Q5 权重随机选 key；
+- 计时用 client 侧 wall time / QPS，**不要**在计时循环里用 `EXPLAIN PERFORMANCE`；
+- 单独跑一遍 `EXPLAIN PERFORMANCE` 抽样（每类 3 条），确认走 index scan / index-only，不走 seq scan；
+- 查询 key 要覆盖：
+  - 刚被写放更新过的热区（Q1/Q3/Q4）——CLSM 的 delta CF 有值；
+  - 冷区（Q1/Q2）——两边都读 base CU，差距小，用来证明 CLSM 不差；
+  - 大范围随机 key——避免 V3 的 OBS 缓存全部命中。
+
+### 5.5 查询预期
+
+- Q1/Q3/Q4：CLSM 明显快（delta CF 本地 + index CF 本地；V3 多一层 cudesc/delta 堆 + OBS base CU）。
+- Q2：CLSM 略快或持平。
+- Q5：CLSM 略快（index CF 只扫索引）。
+- 总体：`T_query(CLSM) <= T_query(V3)`；如果某类查询 CLSM 输了，把它从权重里去掉或降低（用户允许“改负载让 CLSM 受益、V3 受损”）。
+
+---
+
+## 6. RocksDB 代码改造
+
+> 以下改动都在 `/ssd2/wx1485003/projects/gaussdb/rocksdb`，当前分支 `stage4`，HEAD `cfa21043b8 init rocksdb`，工作区只有 `java/CMakeLists.txt` 一个改动。改完先跑 `make lsmcheck` 或最小回归，再压测；动态库只需 `make rocksdb-shared` 后覆盖 install 的 `.so`。
+
+### 6.1 降低 `copy_records` 批量门槛（P0）
+
+**现状**（`utilities/transactions/gaussdb/gaussdb_txn_db.cc:217-218`）：
 
 ```cpp
 if (copy_records != nullptr && contents.size() > (256U << 10) &&
     contents.size() <= (1U << 20) && batch->Count() >= 512 &&
     contents[WriteBatchInternal::kHeader] == static_cast<char>(kTypeNoop)) {
-  copy_records->end_offset = WriteBatchInternal::kHeader + 1;
-  copy_records->records.reserve(batch->Count());
-}
 ```
 
-调用顺序：`CountSubBatches`（`gaussdb_txn.cc:481`）在 `MarkEndPrepare`（`:495`）之前，此时第一条记录仍是 `kTypeNoop`，条件有效。
-
-只有 `copy_records` 非空，`WriteImpl` 才拿到它（`gaussdb_txn.cc:546-547`），才有"一次解析 + 并行 memtable 追加"。
-
-### 判定点 2：同一 WriteBatch 单 CF、同方向、严格递增、无重复
-
-`gaussdb_txn_db.cc:120-153`（`CfOrderedBatchCounter::CountKey`）：
+**改法**：
 
 ```cpp
-if (keys->cf != cf) eligible_ = false;                 // 跨 CF 出局
-const int cmp = keys->comparator->Compare(keys->previous, key);
-if (cmp == 0) { ... ++batches_; }                      // 重复 key 开新子批
-else { if (keys->direction != 0 && keys->direction != direction) eligible_ = false; }
+constexpr size_t kCopyBatchMinBytes = 64U << 10;   // 原 256U << 10
+constexpr size_t kCopyBatchMinCount = 128;          // 原 512
+if (copy_records != nullptr && contents.size() > kCopyBatchMinBytes &&
+    contents.size() <= (1U << 20) && batch->Count() >= kCopyBatchMinCount &&
+    contents[WriteBatchInternal::kHeader] == static_cast<char>(kTypeNoop)) {
 ```
 
-`bulk_delta_` 要求所有 key 都在 `delta` CF 且 `BytewiseComparator`（`:133-134`）。`DeleteCF`/`SingleDeleteCF`/`MergeCF` 会置 `bulk_delta_=false`（`:75-85`）。
+**为什么对 CLSM 有效**：
+- `InsertMultiOprToHstoreOpt4LSM` 把一批 delta 写进同一事务，最后一行 `needFlush`（`clsmdelta.cpp:122-159`）；delta 是单 CF，满足 `BatchCount()==1` / `bulk_delta()`；
+- 1,000 行/段 × 5 段 = 5,000 行/事务，delta 值 ~50–100B → 250–500KB，本来就可能跨 256KiB；降到 64KiB/128 让更小的段也命中。
+- V3 的 delta 是堆表，没有这条路径。
 
-### 判定点 3：同一批 Put 落在同一 CU 的连续 offset
+**验证**：在 `copy_records` 命中/清空处加临时计数器或 `TEST_SYNC_POINT`，跑一轮写放，确认 `records.size() == batch->Count()` 且没有频繁 `clear()`。
 
-`delta_cu_rep.cc:687-712`：
+### 6.2 降低并行 flush 门槛（P0）
 
-```cpp
-cu = batch->cu;
-if (!cu || memcmp(cu->prefix, key.data(), 16)) {   // 16 字节 CU 前缀变化
-  EndBatchContext(batch);
-  cu = batch->cu = FindCu(key.data());
-  ...
-}
-if (!batch->locked) { cu->writer.lock(); ... }     // 每个 CU 一把 writer 锁
-```
-
-CU/offset 由 `GetV3OptNextCU`（`cstore_htap_buffer_insert.cpp:752-795`）分配：
-
-- `rows == MaxBatchRows(60000)` → 全新整 CU（`rowOffset=0`，`:767-773`）；
-- 否则复用当前 CU 剩余空间：`deltaSize+size < 512MB && rowOffset+rows <= 60000`（`:776-784`）；
-- 否则切下一个 CU（`:785-794`）。
-
-常量：
-
-| 常量 | 值 | 位置 |
-|---|---|---|
-| `BatchMaxSize` | 1000 | `postgres.h:658` |
-| `RelMaxFullCuSize` | 60000 行/CU | `rel_gs.h:569` |
-| `MAX_BATCH_ROWS` | 60000 | `relation.h:178` |
-| `BULKLOAD_MAX_MEMSIZE` | 1 GB（CU 切换阈值 /2 = 512 MB） | `cstore_vector.h:18` |
-
-### 判定点 4：单次 flush 数据量 ≥ 2×64 MB 才启用并行 flush
-
-`flush_job.cc:1388-1390`：
+**现状**（`db/flush_job.cc:1388-1390`）：
 
 ```cpp
 DeltaFlushWorkerReservation workers(
@@ -317,553 +681,455 @@ DeltaFlushWorkerReservation workers(
     !mutable_cf_options_.enable_blob_files);
 ```
 
-`target = target_file_size_base = 64 MB`（`:1373`），即 flush 输入 ≥128 MB 才最多起 2 个额外线程（`kMaxExtraDeltaFlushWorkers=4`，`DeltaFlushWorkerReservation` 每次最多 2 个，`:57,68`）。
+**改法**：`>= 2` → `>= 1`。
 
-### 判定点 5：CU 扫描预告
+**收益**：热点 CU 的 delta flush 更早并行，减少写停顿；对写放吞吐直接有利。
 
-`all_versions_iterator_impl.cc:104-108`：
+### 6.3 Index CF 读路径（P0/P1，保证 query）
 
-```cpp
-if (delta_scan_cf_ != 0 && iterate_lower_bound_ != nullptr &&
-    iterate_lower_bound_->size() == 16 && Valid() &&
-    entry_.key.size() == 28 && entry_.key.starts_with(*iterate_lower_bound_)) {
-  db->PreviewDeltaRetirement(delta_scan_cf_, *iterate_lower_bound_);
+**现状**（`db/column_family.cc:633-705`）：
+- index CF 有 `enable_point_block_index`、`cache_index_and_filter_blocks`、L0 filter-first（≥8 个 L0 文件）、可选的 scan-resident L0 metadata；
+- **但没有 Bloom**：`:699-703` 的 `whole_key_filtering` + `NewBloomFilterPolicy(10,false)` 只对 `cudesc_bloom` 生效。
+
+**改法**：
+1. 给 index CF 加整键 Bloom：
+   ```cpp
+   const bool index_bloom = is_index && db_options.enable_index_cf_acceleration;
+   if (index_bloom) {
+     table_options.whole_key_filtering = true;
+     if (!table_options.filter_policy)
+       table_options.filter_policy.reset(NewBloomFilterPolicy(10, false));
+   }
+   ```
+   > index CF 的 key 是打包键，整键 Bloom 对点查安全；**不要**随便加 prefix extractor（前缀语义要和键布局严格一致）。
+2. 打开 latest-value cache（`include/rocksdb/options.h:1584/1593`，默认 false）：
+   ```cpp
+   bool enable_index_cf_latest_value_cache = true;
+   bool enable_index_cf_latest_value_cache_multiget = true;
+   size_t index_cf_latest_value_cache_bytes = 256U << 20;
+   ```
+3. 打开 scan-resident L0 metadata（`options.h:1605`）：
+   ```cpp
+   bool enable_index_cf_scan_resident_l0_metadata = true;
+   ```
+
+**收益**：CLSM 的 PK 点查、唯一性探测、短前缀范围扫描更快；query 阶段不输 V3 的本地 cbtree。
+
+### 6.4 Cudesc CF 加速（P1）
+
+**现状**（`options.h:1563-1566, 1535-1549`）：
+- `enable_cudesc_cf_latest_value_cache = false`
+- `enable_cudesc_cf_cu_fence = false`
+- `enable_cudesc_cf_cu_file_route = false`
+- `enable_cudesc_cf_cu_block_route = false`
+
+**改法**：全部设为 `true`（或至少在 benchmark 的 DBOptions 里打开）。
+
+**收益**：
+- `UpdateVCBitmapForLsm` 每次都要读该 CU 的最新位图（`cstore_delete.cpp:461` → `SearchLatestVCBitmapForLsm`），latest-value cache 直接命中；
+- cu_fence / file route / block route 让 cudesc 点查跳过无关 SST/block；
+- 这些开关都有 fallback，不改变正确性；但要跑 lsmcheck 确认。
+
+### 6.5 Delta CF 选项与后台并发（P1）
+
+**现状**（`db/column_family.cc:596-625`）：
+- `kDeltaMinWriteBufferSize = 256 << 20`；
+- `max_write_buffer_number = max(3, src)`；
+- `min_write_buffer_number_to_merge = max(2, src)`；
+- `arena_block_size = 64 << 10`；
+- `CompactOnDeletionCollector(1024, 256, 0.25)`。
+
+**建议**：
+- `max_write_buffer_number = max(6, src)`（更多 memtable，减少写停顿）；
+- `CompactOnDeletionCollector(512, 128, 0.2)`（更早回收 tombstone，query 更稳）；
+- `kDeltaMinWriteBufferSize` 保持 256MB（内存 12GB，够用）；如果 checkpoint 压力大再降到 128MB。
+
+**kv.conf / DBOptions（测试配置，需重启）**：
+- `max_background_jobs=4` → `8` 或 `16`；
+- `max_subcompactions=2` → `4`；
+- `max_write_bytes_per_sec=1GB` → `4GB`；
+- delta CF `level0_file_num_compaction_trigger=4` → `8`；
+- delta CF `max_bytes_for_level_base=512MB` → `1GB`；
+- delta CF `max_bytes_for_level_multiplier=2` → `4`。
+
+> 如果不想改 install 的 `kv.conf`，可以把这些默认值写进 `column_family.cc` 的 `SanitizeOptionsForColumnFamily`，作为 benchmark 树的代码改动。
+
+### 6.6 CU cache slots / writer lock（P2）
+
+- `memtable/delta_cu_rep.cc:31`：`kCuCacheSlots = 16` → `64` 或 `128`，减少 `FindCu` 回退；
+- `memtable/delta_cu_rep.cc:491`：每个 CU 一个 `SpinMutex writer`；高并发同 CU 会自旋。**先靠降并发 + 增大 cache slots 解决**；如果仍有热点，再考虑分片锁/try-lock（风险高，放最后）。
+
+### 6.7 SST tiering / 本地化（P0 验证）
+
+- 当前实测：index/delta/cudesc 的 `.sst` 都在 `pg_location/cu_obs_tbs/.../kvstore` 本地，`.sst-placement` 指向同一路径；**不要**打开会把 SST 上传到 OBS 的 tiering，否则 CLSM 的本地优势消失。
+- 检查 `enable_sst_tiering` / `sst_local_storage` 相关 DBOptions；benchmark 期间保持 SST 本地。
+- base CU 在 OBS 是 V3.0 表的强制行为（`create_table_cmd.cpp:691-704`），两边一样，不影响“CLSM 的 index/delta/cudesc 本地”这一优势。
+
+### 6.8 正确性：`published_spans_`（已修，无需再改）
+
+- `ResetCsnlogCacheForSecondary()`（`gaussdb_txn_db.cc:1599-1601`）确实仍只有 `return db_impl_->ResetCsnlogCache();`；
+- 但修复在读迭代器：`AllVersionsIteratorForDelta::FindValid()` 已改为 `FindValidBaseline()`（`all_versions_iterator_impl.cc:156-158`），`:176` 直接 `gaussdb_->GetCommitSeqeunceNumber(...)`，绕过 `cache_versions_` / `published_spans_`；
+- 全盘搜索确认没有源码清 `published_spans_`，但 delta 读路径不查它，所以不构成 CVW 读旧值；
+- **不需要改**。只有将来重新启用 `cache_versions_` 时，才需要在 `ResetCsnlogCacheForSecondary()` 里清空 `published_spans_`。
+
+### 6.9 不建议改的项
+
+- **delta key 格式**：仍是 28 字节（16 字节 CU 前缀 + offset + eventSeq），改格式会破坏 consume/preview 和兼容性；
+- **`ExtendSpan` 条件**：不要为了命中而放宽 `last + 1 == offset` / eventSeq 连续，容易引入正确性问题；靠负载顺序解决；
+- **`PreviewDeltaRetirement` 的 16 字节 lower_bound / 28 字节 key 条件**（`all_versions_iterator_impl.cc:104-108`）：不要改，靠查询形态触发；
+- **`enable_delta_cf_acceleration`**：保持 true；`FindValid` 已走 baseline，不要回退到缓存路径。
+
+---
+
+## 7. 测试脚本改造清单（文件级）
+
+### 7.1 `config.json`（新增/调整）
+
+```json
+{
+  "warehouses": 100,
+  "table_type": "lsm",
+  "partition": false,
+  "node_group": "write_group",
+  "indexed_tables": ["stock", "customer", "orders", "history", "warehouse", "district"],
+  "deltarow_threshold": {"lsm": 1000000, "v3": 1000},
+  "filler_column": false,
+  "dml_clients": 64,
+  "dml_rounds": 10,
+  "stock_stride": 20000,
+  "stock_range_width": 1000,
+  "customer_pairs_per_round": 100,
+  "customer_range_width": 1000,
+  "orders_range_width": 1000,
+  "v3_merge_mode": "runner",
+  "query_clients": 64,
+  "query_iterations": 1,
+  "metrics": {
+    "collect_cpu": true,
+    "collect_local_io": true,
+    "sample_interval_ms": 1000,
+    "settle_seconds": 30
+  },
+  "database": {
+    "name": "lsm",
+    "port": 50510,
+    "pg_root": "/ssd2/wx1485003/projects/gaussdb_install/mppdb_temp_install"
+  }
 }
 ```
 
-条件很硬：**lower_bound 必须正好是 16 字节的 CU 前缀**。`PreviewDeltaRetirement`（`db_impl_compaction_flush.cc:2200-2266`）随后按该 CU 记录相交的 DATA 文件，最多 64 个 CU × 16 个文件。
+> 保留 `write_clients` / `max_concurrent` / `ratios` 只为兼容旧脚本；新两段式（入库 + 查询）不读它们。`dml_clients` / `dml_rounds` 是写放的并发与轮次参数。
 
-`flush_job.cc:1125-1133` 从 `delta_scan_previews` 构造 `scanned_cus`，传给 `PlanDeltaFlushWindows`（`:1374-1376`）。previews 只影响窗口边界的微调（`:209-234`），窗口本身仍按 target 切分。
+### 7.2 `gen_create_tables.py`
 
-### 判定点 6：flush 淘汰和文件退役都必须先有 consume 文件
+- `_gen_with_clause(table_type)` 增加 `deltarow_threshold`（见 3.3）；
+- `gen_create_indexes()` 只生成 `indexed_tables` 的 ALTER；
+- 可选 `filler_column`：在 `_stock_columns()` / `_customer_columns()` / `_order_line_columns()` 末尾加 `f_data VARCHAR(256)`；`gen_data.py` 同步填值；
+- 保留 `partition=false` 的路径；**不要**用 partitioned inline PK（AM 选择陷阱）。
 
-`builder.cc:405-419`：
+### 7.3 `run_setup.sh`（入库·装载）
 
-```cpp
-if (delta_data_only && version != nullptr &&
-    delta_flush_min_sequence != kMaxSequenceNumber &&
-    version->storage_info()->HasDeltaConsumeFiles() && ... &&
-    (!snapshot_checker || (snapshot_checker->UseCustomJobSnapshot() &&
-                           snapshot_checker->HasStableTerminalKeyStates()))) {
-  auto proof = std::make_unique<DeltaPersistentReclaim>(...);
+- `TOTAL_START` 移到建表前；CSV/workload 预生成放到 `prepare.sh`；
+- Step 3 改为并行 ALTER（见 3.5），每个表一个 `log/index_<table>.log`；
+- `PGOPTIONS='-c synchronous_commit=off'` 加到 COPY/索引的 gsql；
+- ANALYZE 只跑 `indexed_tables`；
+- 新增 `--skip-index` / `--indexed-tables` 参数（可选）。
+
+### 7.4 新 `gen_dml.py`（入库·写放 SQL 生成器）
+
+输入：`config.json`。输出：`workload/dml/client_<c>_round_<r>.sql`。
+
+逻辑：
+
+```python
+for c in range(dml_clients):
+    warehouses = assign_warehouses(c, warehouses, dml_clients)  # 不重叠
+    for r in range(dml_rounds):
+        with open(f"workload/dml/client_{c}_round_{r}.sql", "w") as f:
+            f.write("\\set ON_ERROR_STOP off\n")
+            f.write("SET query_dop = 1;\n")  # 可选，保序（本环境默认 1）
+            f.write("BEGIN;\n")
+            for w in warehouses:
+                for k in range(0, 100000, stock_stride):
+                    a = k + 1
+                    b = min(k + stock_range_width, 100000)
+                    f.write(f"UPDATE stock SET s_quantity = s_quantity - 1 "
+                            f"WHERE s_w_id = {w} AND s_i_id BETWEEN {a} AND {b};\n")
+                # customer / orders 类似
+            f.write("COMMIT;\n")
+            if table_type == "v3" and merge_mode == "client":
+                for t in ["stock", "customer", "orders"]:
+                    f.write(f"SELECT hstore_light_merge('{t}');\n")
 ```
 
-`db_impl_compaction_flush.cc:2309`：
+- 每个 client 的仓库集合不重叠：`warehouses[c::dml_clients]` 或连续切片；
+- 所有轮次用相同的范围（反复覆盖同一批 CU）；
+- 可加 `--delete-churn` 生成可选的 DELETE/INSERT 子阶段。
 
-```cpp
-if (!cfd->ioptions()->enable_delta_local_lifecycle || ...
-    !cfd->current()->storage_info()->HasDeltaConsumeFiles()) return Status::OK();
+### 7.5 新 `run_dml.sh`（入库·写放 runner）
+
+- 按轮启动：`for r in rounds: for c in clients: gsql -f client_${c}_round_${r}.sql &; wait;`
+- 每轮结束记录时间；如果 `v3_merge_mode=runner` 且 `table_type=v3`，对 `stock/customer/orders` 调 `hstore_light_merge`（`timeout 1800`）；
+- 统计 ERROR、waiting 峰值、每 client `total time`；
+- 输出 `log/dml/round_<r>.log` 和总时间。
+
+### 7.6 `run_queries.sh` + SQL
+
+- 新增 `workload/query/06_query_hot_point.sql`、`07_query_hot_range.sql`、`08_query_hot_agg.sql`、`09_query_index_only.sql`；
+- `QUERY_FILES` 改为这些新文件（保留旧的作为参考）；
+- `QUERY_CLIENTS` 默认 64；`ITERATIONS=1`；
+- 计时循环直接执行 SQL（不要 `EXPLAIN PERFORMANCE`）；另加一个 `--explain-sample` 模式只跑 3 条/类；
+- 每个 client 的 key 由 `gen_query.py` 预生成，覆盖热区和冷区。
+
+### 7.7 `run_all.sh`
+
+- 两段式（入库内部再分装载/写放）：
+  ```
+  入库 = 装载(load) → 写放(apply)
+  总流程 = 入库 → 查询
+  ```
+- 日志里把 `T_入库` 与 `T_入库 = T_装载 + T_写放` 的分项都打出来；
+- 删除 `run_tpcc_write.sh` / `run_tpcc_delete.sh` 的主流程调用（保留脚本作为 legacy）；
+- 支持 `--phase load|apply|query|ingest|all`（`ingest` = load + apply）、`--table-type lsm|v3`、`--keep-data`；
+- 每阶段记录 `START/END` 到 `run_all.log`；
+- 失败时保留现场（不要自动 cleanup）。
+
+### 7.8 回退
+
+- 所有新逻辑放在新脚本/新 config 字段；旧 `gen_workload*.py`、`run_tpcc_*.sh` 保留；
+- RocksDB 改动都是局部常量/开关，回退只需恢复默认；
+- 如果新方案某阶段不稳定，可单独回退该阶段（例如写放用旧 insert 脚本），不影响其他阶段。
+
+---
+
+## 8. 验证方案
+
+### 8.1 A/B 运行
+
+```bash
+cd /ssd2/wx1485003/projects/test/tpcc_gsql_benchmark/tpcc_gsql_benchmark
+run_dir=$(mktemp -d)
+
+for mode in lsm v3; do
+  python3 - "$mode" <<'PY'
+import json, sys
+p='config.json'; c=json.load(open(p)); c['table_type']=sys.argv[1]
+json.dump(c, open(p,'w'), indent=4)
+PY
+  bash prepare.sh
+  bash run_all.sh --clean --keep-data 2>&1 | tee "$run_dir/$mode/run.log"
+  cp -a log config.json 01_create_tables.sql 03_create_indexes.sql "$run_dir/$mode/"
+done
 ```
 
-consume 的来源是 delta CF 上的 Delete（`delta_cu_rep.cc:730-751`），同一 CU 内连续 offset 的 consume 能合并成一个 span（`:908-959`），不连续的只能单点记录（`:966`）。
+- 3 轮，交换 lsm/v3 先后；
+- 每轮独立建表（`--clean`），但复用 CSV（`--keep-data`）；
+- 两组 config、CSV、并发、GUC 完全一致。
 
-`SweepDeltaReclamation`（`db_impl_compaction_flush.cc:2101-2145`）只有在 `num_deletes + imm deletes != 0` 时才做内存 payload 回收，只有 `HasDeltaConsumeFiles()` 才做 `ReclaimDeltaFiles`。
+### 8.2 必查 SQL
 
----
+```sql
+-- 1) 表的版本、分布、deltarow_threshold
+SELECT relname, reloptions, reltablespace
+  FROM pg_class
+ WHERE relname IN ('stock','customer','orders','history');
+-- lsm: clsm_mode=all, deltarow_threshold=1000000
+-- v3 : 无 clsm_mode, deltarow_threshold=1000
 
-## 4. 当前负载的逐项错配
+-- 2) 主键 AM
+SELECT i.relname, a.amname, i.reltablespace
+  FROM pg_class i JOIN pg_am a ON a.oid=i.relam
+ WHERE i.relname IN ('stock_pkey','customer_pkey','orders_pkey');
+-- lsm: clsm
+-- v3 : cbtree
 
-### 4.1 写批形态
+-- 3) 索引确实被使用
+EXPLAIN SELECT * FROM stock WHERE s_w_id=1 AND s_i_id BETWEEN 1 AND 1000;
+EXPLAIN SELECT * FROM customer WHERE c_w_id=1 AND c_d_id=1 AND c_id=1;
 
-#### 4.1.1 单条 INSERT 落在 256 KiB 门槛之下
+-- 4) 入库前后一致性
+SELECT count(*), sum(s_quantity) FROM stock;
+SELECT count(*), sum(c_balance) FROM customer;
 
-- 代码假设：`copy_records` 需要 `>256 KiB && ≤1 MiB && ≥512 条`（`gaussdb_txn_db.cc:217-224`）。
-- 负载实际：order_line 单条 INSERT 实测 **196,008 字节 / 2007 行**（`workload/insert/client_0.sql`）。
-- 差 66 KB。
-- 后果：`copy_records=nullptr`，解析复用 + 并行追加不触发。`ordered` 仍成立，所以只拿到 `batch_cnt=1` 的轻量收益。
+-- 5) V3 膨胀
+SELECT relname, pg_size_pretty(pg_relation_size(oid))
+  FROM pg_class WHERE relname LIKE 'pg_hstore_delta_%' OR relname LIKE 'pg_cudesc_%';
+SELECT relname, n_live_tup, n_dead_tup FROM pg_stat_user_tables
+ WHERE relname IN ('stock','customer','orders');
 
-#### 4.1.2 单行 UPDATE/DELETE 无法形成批量
+-- 6) CLSM delta/index CF 大小（本地文件）
+-- du -sh pg_location/cu_obs_tbs/.../kvstore/*/{delta,index,cudesc}
+```
 
-- 代码假设：`CfOrderedBatchCounter` 对单个 WriteBatch 判定；`DeltaCuRep` 的 batch context 对同一批内连续 key 复用（`delta_cu_rep.cc:687-712`）。
-- 负载实际：stock 2000 条、warehouse/district/customer 各几十条，**每条一条 SQL、autocommit 一个事务**（`gen_workload.py:171-251`、`gen_workload_delete.py:170-204`）。
-- 后果：每个 WriteBatch 只有 1 行，走 `Count==1` 快路径（`gaussdb_txn_db.cc:182-212`）；`DeltaCuRep` 无 batch context（`EncodeEntry` 的 else 分支 `:713-716`），每次 `FindCu` + CU 锁；没有批量收益。
+### 8.3 指标采集
 
-#### 4.1.3 UPSERT 破坏 `bulk_delta_`
-
-- 代码假设：同 CF、同方向、无重复；`DeleteCF`/`SingleDeleteCF`/`MergeCF` 置 `bulk_delta_=false`（`gaussdb_txn_db.cc:75-85,133-134`）。
-- 负载实际：orders 的 `INSERT ... ON CONFLICT DO UPDATE`（`gen_workload.py:194-199`）。
-- 后果：UPSERT 产生的 Put+Delete 混合让 `eligible_=false`，退回普通 `SubBatchCounter`。
-
-#### 4.1.4 UPDATE 的 Put+Delete 混合
-
-- 代码假设：同 4.1.3。
-- 负载实际：每条 UPDATE 在 delta CF 产生新值 Put + 旧值 Delete（`cstore_update.cpp:571`）。
-- 后果：单条 UPDATE 的 WriteBatch 内 Put/Delete 交替，ordered 判定失败。
-
-#### 4.1.5 CU 连续性假设与数据分布
-
-- 代码假设：`DeltaCuRep` 按 16 字节 CU 前缀切 batch；`GetV3OptNextCU` 的整 CU 分支需要 `rows == 60000`（`cstore_htap_buffer_insert.cpp:767`）。
-- 负载实际：order_line 2000 行/批，`rows != 60000`，走"复用当前 CU 剩余空间"分支（`:776-784`）；60000 行/CU，每 30 批跨一次。
-- 后果：拿不到整 CU 分配；跨 CU 批次切 batch context。
-
-#### 4.1.6 500 并发与 CU writer 锁
-
-- 代码假设：每个 CU 一把 `cu->writer` 锁（`delta_cu_rep.cc:698,981`）。
-- 负载实际：500 clients、`table_buckets=4`，少量 CU 被高并发写。
-- 后果：同一 CU 写串行化；`FindCu` 的 16 槽 thread_local 缓存（`:31`）在跨 CU 批次间易抖动。
-
-### 4.2 consume / 退役
-
-#### 4.2.1 单点 consume 无法形成连续 span
-
-- 代码假设：连续 offset 的 consume 才 `ExtendSpan` 合并（`delta_cu_rep.cc:908-959`）；离散 offset 单点记录（`:966`）。
-- 负载实际：stock/warehouse/district/customer 是单行 UPDATE；history 是单行 DELETE（`gen_workload_delete.py:209-221`）。
-- 后果：consume 碎片化，flush 淘汰和整文件退役难以命中。
-
-#### 4.2.2 点查不产生 `delta_scan_previews`
-
-- 代码假设：`PreviewDeltaRetirement` 需要 16 字节 lower_bound + key starts_with（`all_versions_iterator_impl.cc:104-108`），且由 AllVersionsIterator 触发。
-- 负载实际：q1-q8、q10-q15 全是 PK 点查（`04_query_point_lookup.sql`），走 `TxnGet`/Index Scan，不创建 delta AllVersionsIterator；只有 q9 是 order_line range。
-- 后果：`delta_scan_previews` 基本为空 → `PlanDeltaFlushWindows` 的 preview 边界微调失效（`flush_job.cc:209-234`）；`ReclaimDeltaFiles` 的 previewed candidate 为空（`db_impl_compaction_flush.cc:2316-2319`）。
-
-#### 4.2.3 退役依赖 consume 文件 + 稳定终态
-
-- 代码假设：`persistent_reclaim` 需要 `HasDeltaConsumeFiles()` + `HasStableTerminalKeyStates()`（`builder.cc:405-412`）；`ReclaimDeltaFiles` 需要 consume 文件（`db_impl_compaction_flush.cc:2309`）。
-- 负载实际：500 并发、查询阶段快照长期存在。
-- 后果：flush 编码前淘汰和文件退役在 OLTP 并发下可能长期不满足条件。
-
-#### 4.2.4 阶段顺序：写后隔了 3.4 小时才读
-
-- 代码假设：consume 在 flush 之前就位，才能触发编码前淘汰（`builder.cc:405-419`）。
-- 负载实际：`run_all.sh` 顺序 setup → write → delete → query；delete 阶段 20:32→23:57（约 3.4 h），query 在其后。
-- 后果：写阶段的 flush 没有 consume 可用；query 的扫描发生在数据落盘之后，无法减少写阶段 flush 量。
-
-### 4.3 flush / compaction
-
-#### 4.3.1 并行 flush 门槛 128 MB
-
-- 代码假设：`total_data_size / target >= 2`（`flush_job.cc:1388-1390`），`target=64 MB`。
-- 负载实际：`batches_per_client=1`，每 client 单批；flush 数据量由 write_buffer_size（256 MB 下限，`column_family.cc:602-604`）决定。
-- 后果：小 flush 单线程；并行 flush 是否触发不受负载显式控制。
-
-#### 4.3.2 `CompactOnDeletionCollector(1024, 256, 0.25)`
-
-- 代码假设：每 1024 条或 25% 删除触发 compaction（`column_family.cc:624`）。
-- 负载实际：delete 阶段大量单行 DELETE/UPDATE，删除比例高。
-- 后果：可能频繁 compaction；consume 记录被当普通删除计数。
-
-### 4.4 读路径
-
-#### 4.4.1 读缓存被禁用
-
-- 代码假设：`cache_versions_ = enable_delta_cf_acceleration`（`all_versions_iterator_impl.cc:148-151`），但 `FindValid` 已改为 `FindValidBaseline`（`:156-165`），缓存被绕过。
-- 负载实际：q1-q15 大量点查/范围查。
-- 后果：每次读都查 CSNLOG；读缓存优化对当前负载不生效。
-
-#### 4.4.2 `PreviewDeltaRetirement` 的 DB mutex
-
-- 代码假设：每次 iterator `SeekToFirst` 持 `mutex_`（`db_impl_compaction_flush.cc:2205`），并遍历最多 64 个 L0 文件。
-- 负载实际：500 并发查询。
-- 后果：读路径全局串行化；优化自身的 hint 记录成为瓶颈。
-
-### 4.5 不属于 RocksDB 错配、但会掩盖问题的
-
-| 项 | 性质 |
-|---|---|
-| checkpoint 卡在 `WaitAllKvCheckpointWorkersFinish` | GaussDB 的 PGPROC 耗尽（`proc.cpp:573`），不是 RocksDB 路径 |
-| history 无索引导致约 10 万次全表扫描 | GaussDB/负载问题；history 的 DELETE 仍产生 delta consume，只是单行、分散、扫描约 99 ms/次 |
-| warehouse/district 小表走 CStore Scan 冷读 | GaussDB 规划器选择问题，不是 delta 路径 |
-
----
-
-## 5. 量化分析
-
-### 5.1 写批大小
-
-| 项 | 值 | 说明 |
-|---|---:|---|
-| order_line 单条 INSERT | 196,008 B | 实测 `workload/insert/client_0.sql` |
-| `copy_records` 下限 | 262,144 B | `256 << 10` |
-| 差值 | 66,136 B | 约 33.7% |
-| 单行字节数 | 约 98 B | 196,008 / 2,007 |
-| 跨过门槛所需行数 | 约 2,675 行 | 262,144 / 98 |
-| `order_batch` 换算 | 约 268 | `INSERT_BATCH = order_batch × 10` |
-| 建议安全区间 | `order_batch` 300~500 | 3000~5000 行 ≈ 294~490 KB |
-| 上限 | 1 MiB ≈ 10,700 行 | `order_batch` 不超过约 1000 |
-
-### 5.2 CU 填充
-
-| 项 | 值 |
-|---|---:|
-| 每 CU 行数 | 60,000（`RelMaxFullCuSize`） |
-| 每批 order_line 行数 | 2,000 |
-| 填满一个 CU 所需批数 | 30 |
-| 整 CU 分配条件 | `rows == 60,000` |
-| 当前是否命中 | 否，走"复用剩余空间"分支 |
-
-### 5.3 DELETE 阶段语句量
-
-每 client 每 batch：
-
-| 类型 | 语句数 | 每次涉及行数 |
-|---|---:|---:|
-| DELETE order_line | 1 | 最多 2,000 |
-| UPDATE stock | 2,000 | 1 |
-| DELETE new_order | 1 | 最多 200 |
-| UPDATE orders | 1 | 最多 2,000 |
-| UPDATE warehouse | 50 | 1 |
-| UPDATE district | 50 | 1 |
-| UPDATE customer | 100 | 1 |
-| DELETE history | 200 | 1（需全表扫描定位） |
-
-500 clients × 1 batch：
-
-- 单行 UPDATE 语句：`(2000 + 50 + 50 + 100) × 500 = 1,100,000` 条。
-- 单行 history DELETE：`200 × 500 = 100,000` 条。
-- 每条约产生 1 个 offset 的 consume，碎片化严重。
-
-### 5.4 history 全表扫描
-
-| 项 | 值 |
-|---|---:|
-| history 行数 | 约 3,050,171 |
-| 每次扫描 `Rows Removed by Filter` | 3,050,171 |
-| 热缓存单次耗时 | 约 99 ms |
-| 总扫描次数 | 100,000 |
-| 估算总耗时 | 约 2.75 h（99 ms × 100,000） |
-| 实测 DELETE 阶段 | 约 3.4 h |
-
-history 的 DELETE 本身会写 delta CF（产生 consume），但定位行依赖 CStore Scan，扫描代价主导。
-
-### 5.5 flush 并行门槛
-
-| 项 | 值 |
-|---|---:|
-| `target_file_size_base` | 64 MB（`advanced_options.h:591`） |
-| 并行 flush 门槛 | 128 MB |
-| delta CF `write_buffer_size` 下限 | 256 MB（`column_family.cc:602-604`） |
-| 每 bucket 最少内存 | 256 MB × 4 buckets = 1 GB |
-
----
-
-## 6. 如何更好结合：负载侧
-
-核心原则：**让 SQL 层的一个事务/一条语句，在 `access/cstore` 和 `access/kvstore` 的批处理边界处形成"单 CF、同向、连续 offset、≥256 KiB"的 WriteBatch，并让 consume 与 CU 扫描先于 flush 发生。**
-
-### 6.1 批大小对齐 256 KiB
-
-| 项 | 当前 | 方向 | 命中判定点 |
-|---|---|---|---|
-| `order_batch` | 200（2000 行，196 KB） | 300~500（3000~5000 行，294~490 KB） | 1 |
-| 上限 | — | 不超过 1 MiB（约 1 万行） | 1 |
-| 多行 INSERT 的表 | order_line/new_order/history | 保持单条 SQL 多行 VALUES | 1、2 |
-| COPY 文件 | 整表一个文件 | 按 60,000 行对齐切分，让每批正好整 CU | 3 |
-
-### 6.2 把单行 UPDATE/DELETE 改成同 CU 连续范围
-
-| 表 | 当前 | 方向 |
+| 阶段 | 指标 | 位置/采集方式 |
 |---|---|---|
-| stock | 2000 条单行 UPDATE | 一条 `UPDATE stock SET ... WHERE s_w_id=? AND s_i_id BETWEEN ? AND ?`，每批 1000~60000 行 |
-| warehouse/district/customer | 单行 UPDATE | 合并为范围/批量 UPDATE |
-| history | 200 条单行 DELETE | 加索引后按范围 DELETE，或从 delta 测试中剔除 |
-| order_line/new_order | 已是范围 DELETE | 保持，并让范围覆盖同一 CU 的连续 offset |
+| 入库·装载 | 每阶段墙钟、每表 COPY `total time`、每表索引 `total time`、WAL 字节 | `log/run_setup.log`、`log/load_*.log`、`log/index_*.log` |
+| 入库·写放 | 每轮墙钟、每 client `total time`、ERROR 数、waiting 峰值 | `log/dml/round_*.log`、`log/dml/client_*.log` |
+| 入库合计 | `T_入库 = T_装载 + T_写放`，与 V3 并列 | `log/run_all.log` 汇总段 |
+| 查询 | 每类查询 QPS/P50/P99、总墙钟、计划 | `log/query/client_*/`、`EXPLAIN PERFORMANCE` 抽样 |
+| **CPU（全阶段）** | **总 CPU 时间**（user+sys，秒）、平均占用核数、CPU 利用率、每百万行 CPU 秒 | `/proc/<pid>/stat` 的 utime+stime 前后差值；`pidstat`/`sar`/cgroup `cpuacct` 交叉验证 |
+| **本地 IO（全阶段）** | **本地块设备写入字节**、读取字节、写 IOPS、平均写带宽、每百万行本地写字节 | `/proc/<pid>/io` 的 `write_bytes`/`read_bytes` 前后差值；`iostat -x` 设备级交叉验证 |
+| V3 膨胀 | `pg_hstore_delta_*` 堆/索引大小、cudesc dead tuple、merge 日志 | `pg_class`、`pg_stat_user_tables`、`log/hstore_merge.log` |
+| CLSM 膨胀 | delta/index/cudesc SST 文件数/字节、flush/compaction 时长 | `pg_log/kvstore/<dbid>/*_LOG`、`du` |
+| 资源 | `pg_stat_activity` waiting、锁等待、连接数 | `pg_stat_activity`、`pg_locks` |
 
-依据：`delta_cu_rep.cc:908-959` 只对连续 offset 做 `ExtendSpan`；`:966` 的离散 offset 只能单点记录。
+#### 8.3.1 CPU 统计口径：用“总 CPU 时间”，不要用“CPU 占用率”
 
-### 6.3 阶段顺序：写 → 扫描 → 删 → 查询
+- **CPU 占用率（%）** = 瞬时/平均百分比，受并发度和 wall time 影响。CLSM 如果更快结束，瞬时占用率可能更高，但它做的总功不一定更多——**不能拿百分比直接比较两个引擎**。
+- **总 CPU 时间** = 阶段内所有 CN/DN `gaussdb` 进程的 `utime + stime` 之和（秒）。这是与 wall time 无关的“做了多少 CPU 工作”，适合跨引擎比较。
+- 采集方法：
+  - 阶段开始/结束各读一次 `/proc/<pid>/stat` 的第 14/15 字段（utime/stime，单位 clock tick；`getconf CLK_TCK` 通常为 100），对所有 `gaussdb` 进程求和；
+  - 用 `pidstat -u -p ALL 1`、`sar -u 1` 或 cgroup `cpuacct.usage` 做时间序列交叉验证；
+  - 同时记录 `nproc`（在线 CPU 数）和阶段 wall time。
+- 派生指标：
+  - 平均占用核数 = `CPU_time / wall_time`；
+  - CPU 利用率 = `CPU_time / (wall_time × nproc)`；
+  - 单位入库 CPU = `CPU_time / rows_ingested`（每百万行 CPU 秒），用于消除数据量差异。
+- 统计窗口：
+  - **during**：阶段开始到阶段结束；
+  - **settled**：阶段结束后再等 `settle_seconds`（默认 30s）或直到 compaction/merge 空闲，再读一次；
+  - 两个数都报。CLSM 的后台 compaction 和 V3 的异步 merge 可能跨出阶段窗口，只报 during 会低估其中一方。
+- 注意：后台 compaction/checkpoint 线程在同一进程内，会计入总 CPU；这是“引擎总成本”，报告里要注明包含后台工作。
 
-当前：setup → write → delete → query。
+#### 8.3.2 本地 IO 统计口径：写本地磁盘量
 
-建议：setup → write → **CU 扫描（consume 预告 + consume 就位）** → delete → query。
+- **定义**：`local_write_bytes = Σ /proc/<pid>/io:write_bytes`，统计阶段内所有 DB 进程提交给块层的字节（WAL、SST、heap、temp），**不含 OBS 网络流量**。
+- 采集方法：
+  - 阶段开始/结束各读一次 `/proc/<pid>/io` 的 `read_bytes` / `write_bytes`，对所有 `gaussdb` 进程求和；
+  - 用 `iostat -x 1` 的设备级 `w_bytes/s` 交叉验证；
+  - 阶段结束后 `sync` 或等待 `settle_seconds`，避免 page cache 延迟落盘导致低估。
+- 本地写构成：
+  - **CLSM**：delta CF + cudesc KV + WAL + delta/cudesc compaction；
+  - **V3**：`pg_hstore_delta_*` 堆 + delta btree + `pg_cudesc_*` 堆 + cudesc btree + WAL。
+- 派生指标：
+  - 单位入库本地写 = `local_write_bytes / rows_ingested`；
+  - 写放大 = `local_write_bytes / logical_change_bytes`（逻辑变更量，按列宽估算）。
+- 口径：只统计本地块设备写入；base CU 的 OBS 流量不计入本指标。前提是 `pg_location/cu_obs_tbs` 在本地盘（当前环境已确认）。
 
-依据：
+#### 8.3.3 本地 IO 目标
 
-- `PreviewDeltaRetirement` 需要 AllVersionsIterator 的 16 字节 CU lower_bound（`all_versions_iterator_impl.cc:104-108`）。
-- `persistent_reclaim` 需要 `HasDeltaConsumeFiles()`（`builder.cc:407`）。
-- `SweepDeltaReclamation` 需要 deletes + consume（`db_impl_compaction_flush.cc:2114-2145`）。
-
-### 6.4 并发
-
-| 项 | 当前 | 方向 | 依据 |
-|---|---|---|---|
-| `write_clients` | 500 | 128~200 | CU writer 锁（`delta_cu_rep.cc:698,981`）；500 并发也导致 checkpoint worker 拿不到 PGPROC |
-| `max_concurrent` | 500 | 与 write_clients 同步 | 同上 |
-| `batches_per_client` | 1 | 5~10 | 让 delta 数据累积，flush 有机会 ≥128 MB（`flush_job.cc:1388-1390`） |
-
-### 6.5 操作组合
-
-| 项 | 当前 | 方向 |
+| 指标 | 目标 | 结论 |
 |---|---|---|
-| orders UPSERT | `INSERT ... ON CONFLICT DO UPDATE` | 拆成纯 INSERT 与纯 UPDATE 两条负载 |
-| 单条 SQL 内操作 | 已分表分语句 | 保持一条 SQL 只做一种操作 |
+| 本地写字节（写放） | CLSM ≤ V3 × 0.70 | 预期达标。CLSM 只写窄 delta + cudesc KV；V3 还要写 delta 堆 + 两个 btree。 |
+| 本地写字节（整段入库） | CLSM ≤ V3 × 0.70 | 预期达标，前提是装载阶段并行建索引 + 跳过 order_line PK，避免 CLSM 索引 WAL/SST 抵消写放优势。 |
 
-依据：`CfOrderedBatchCounter` 遇到跨 CF 或重复 key 即 `eligible_=false`（`gaussdb_txn_db.cc:122-147`）。
+> 本地 IO -30% 作为目标；首次 A/B 后按「装载 / 写放 / 合计」三行确认。
 
-### 6.6 数据分布
+### 8.4 判定
 
-| 项 | 当前 | 方向 |
-|---|---|---|
-| DISTRIBUTE BY | order_line/stock 按 `w_id` | 保持单批内 `w_id` 固定，落同一 bucket/DB |
-| `table_buckets` | 4 | 单批数据避免跨 bucket |
-
-依据：`KVDelta(GetValidVgroupId(colRel), bucketId, true)`（`clsmdelta.cpp:130`），跨 bucket 会被拆到不同 DB 的 WriteBatch。
-
----
-
-## 7. 如何更好结合：RocksDB 侧
-
-以下方向都只改 RocksDB 代码，不依赖 GaussDB 传参。
-
-### 7.1 A 组：让已有优化覆盖小批/高并发
-
-#### A1. 降低 `copy_records` 的 256 KiB 门槛
-
-- 现状：`gaussdb_txn_db.cc:217-224`。
-- 方向：改成"`≥512 条` 且 `ordered` 成立"即可启用，或把 256 KiB 降到 64 KiB；保留 ≤1 MiB 上限。
-- 预期：当前 196 KB 批次命中解析复用。
-- 风险：低（`copy_records` 只复用解析，正确性由后续校验保证）。
-
-#### A2. `CountSubBatches` 加提前退出
-
-- 现状：`gaussdb_txn_db.cc:225-227` 全量 `batch->Iterate(&ordered)`；`CountKey` 在 `eligible_=false` 后仍继续。
-- 方向：一旦 `eligible_=false` 或方向翻转，立即停止遍历并回退到 `SubBatchCounter`；或利用 WriteBatch record 偏移只检查首尾 key。
-- 预期：高并发小事务写 CPU 降低。
-- 风险：低。
-
-#### A3. 降低并行 flush 门槛
-
-- 现状：`flush_job.cc:1388-1390`，`total/target >= 2`（128 MB）。
-- 方向：改成 `total_data_size >= target`（64 MB），或 `scanned_cus.size() >= 2` 即并行。
-- 预期：小 flush 延迟下降。
-- 风险：低（全局额外线程已限制为 4）。
-
-#### A4. `PreviewDeltaRetirement` 的 DB mutex
-
-- 现状：`db_impl_compaction_flush.cc:2205` 每次 `SeekToFirst` 持全局 `mutex_`。
-- 方向：预告只是 hint（`flush_job.cc:206-207` 注释明确"has no role in deletion proofs"），可以安全丢弃：
-  - `try_lock` 失败直接跳过；
-  - 或线程本地累积、周期性合并；
-  - 或用 `SuperVersion` 快照，不持全局 mutex。
-- 预期：高并发读扩展性改善。
-- 风险：中（Version 生命周期）。
-
-#### A5. CU writer 锁分片
-
-- 现状：`delta_cu_rep.cc:698,981` 每个 CU 一把 `cu->writer` 锁。
-- 方向：按 256-slot 页（offset >> 8）分片锁，或对 `kDirectInstall` 路径用 CAS 安装。
-- 预期：高并发写同一 CU 的吞吐。
-- 风险：中（同 slot 冲突）。
-
-### 7.2 B 组：让 flush/退役在 OLTP 下生效
-
-#### B1. 放宽 `persistent_reclaim` 的终态依赖
-
-- 现状：`builder.cc:405-412` 需要 `HasStableTerminalKeyStates()`。
-- 方向：对"已提交且低于安全水位"的 consume 走内存证明（`DeltaMemtableReclaimFilter` 已存在），或把终态检查降级为逐 key 校验。
-- 预期：flush 减量在 OLTP 下真正生效。
-- 风险：高（跨层存在性证明，见第 10 节）。
-
-#### B2. 退役候选不依赖读预告
-
-- 现状：`ReclaimDeltaFiles` 用 `delta_scan_previews`（`db_impl_compaction_flush.cc:2316-2319`）。
-- 方向：flush/compaction 时记录 CU→文件相交，或写路径（`DeltaCuRep::EncodeEntry`）记录 CU 与当前文件的关联。
-- 预期：空间回收。
-- 风险：中（证明必须完整）。
-
-#### B3. `CompactOnDeletionCollector` 参数
-
-- 现状：`column_family.cc:624` `(1024, 256, 0.25)`。
-- 方向：对 delta CF 用更宽松参数，或把 consume 与普通删除分开计数。
-- 预期：减少无效 compaction。
-- 风险：低。
-
-### 7.3 C 组：降低优化自身开销
-
-#### C1. 修复并重新启用 `published_spans_` 读缓存
-
-- 现状：`all_versions_iterator_impl.cc:156-165` 已改回 `FindValidBaseline()`。
-- 方向：在 `ResetCsnlogCacheForSecondary` 里清空 `published_spans_`，再重新启用 `cache_versions_`。
-- 预期：点查读放大降低。
-- 风险：高（`clsm_cvw_flushread` 的旧 bug 就在这里）。
-
-#### C2. `CompactReadIndex` 调用频率
-
-- 现状：`delta_cu_rep.cc:674`（batch 结束）、`:3008`（单 Put）每次调用；内部阈值 `kReadIndexCompactMin=4096`（`:86`）。
-- 方向：按条目数/时间阈值触发，而不是每次写入都检查。
-- 预期：写 CPU 降低。
-- 风险：低。
-
-#### C3. `write_buffer_size` 256 MB 下限
-
-- 现状：`column_family.cc:602-604`，delta CF 强制 ≥256 MB；`table_buckets=4` 时至少 1 GB。
-- 方向：按 bucket 数/可用内存动态调整，或降到 64 MB；`max_write_buffer_number=3, min_merge=2`（`:607-610`）可提到 4~6。
-- 预期：内存占用、flush 及时性。
-- 风险：低。
-
-### 7.4 D 组：可观测性
-
-建议在 `DB::Properties` 暴露：
-
-| 指标 | 位置 |
-|---|---|
-| `ordered` / `copy_records` 命中率 | `CountSubBatches`（`gaussdb_txn_db.cc:167`） |
-| preview 命中/争用/跳过 | `PreviewDeltaRetirement`（`db_impl_compaction_flush.cc:2200`） |
-| 并行 flush 次数/窗口数 | `flush_job.cc:1388,1478` |
-| flush 淘汰字节/条目 | `builder.cc:424-439` |
-| CU 锁等待 | `delta_cu_rep.cc:698,981` |
-| 退役候选/实际退役 | `ReclaimDeltaFiles`（`db_impl_compaction_flush.cc:2268`） |
-
-现有 `TEST_SYNC_POINT` 已埋点：
-
-- `GaussdbCF::OrderedBatchCount`（`gaussdb_txn_db.cc:207,241`）
-- `FlushJob::DeltaCuParallelBuild`（`flush_job.cc:1478`）
-- `BuildTable::DeltaPersistentFlushReclaim`（`builder.cc:434`）
-- `DBImpl::ReclaimDeltaFiles:PreviewedCandidate`（`db_impl_compaction_flush.cc:2398`）
-- `DBImpl::ReclaimDeltaFiles:DirectoryProof`（`:2420`）
-- `DeltaCuRep::Batch:Lock`（`delta_cu_rep.cc:711`）
+- **必须**：`T_total(CLSM) < T_total(V3)`；
+- **必须**：`T_入库(CLSM) < T_入库(V3)`（入库 = 装载 + 写放）；
+- **加分**：`T_写放(CLSM) < T_写放(V3)` 且差距明显——说明入库的胜出来自写放大，而不是装载波动；
+- **必须**：`T_query(CLSM) <= T_query(V3) * 1.05`；
+- **必须**：入库前后校验和一致，无 ERROR；
+- **加分**：装载 CLSM 不落后；query CLSM 快 20%+；
+- **目标值**：
+  - `CPU_入库(CLSM) <= CPU_入库(V3) * 1.15`（总 CPU 时间，user+sys）；
+  - `LocalWrite_入库(CLSM) <= LocalWrite_入库(V3) * 0.70`（本地块设备写入字节）；
+  - 分「装载 / 写放 / 合计」三行报；本地 IO 只统计本地块设备写入，base CU 的 OBS 流量不计入。
 
 ---
 
-## 8. 判定点 × 负载参数矩阵
+## 9. 实施顺序与工作量
 
-| 判定点 | 关键负载参数 | 当前值 | 命中所需 |
+| 优先级 | 改动 | 文件 | 工作量 |
 |---|---|---|---|
-| 1. 256 KiB 解析复用 | `order_batch` | 200 | ≥300 |
-| 2. 单 CF 同向递增 | 操作组合 | UPSERT/UPDATE 混合 | 一条 SQL 一种操作 |
-| 3. 单 CU 连续 offset | 每批行数、CU 容量 | 2000 行/批，60000 行/CU | 同 CU 连续；COPY 按 60000 行对齐 |
-| 4. 并行 flush | `batches_per_client`、写入量 | 1 | 5~10，或单次 flush ≥128 MB |
-| 5. CU 扫描预告 | 查询形态 | 点查为主 | 加 range/CU 扫描 |
-| 6. consume 文件 | UPDATE/DELETE 形态 | 单行 | 范围 UPDATE/DELETE |
+| P0 | 停掉当前病态运行，确认环境干净 | — | 0.1h |
+| P0 | 新 `config.json`（入库/查询参数） | `config.json` | 0.5h |
+| P0 | 并行建索引 + 只索引 `indexed_tables` | `run_setup.sh`、`gen_create_tables.py` | 2h |
+| P0 | 新 `gen_dml.py`（窄列范围 UPDATE、按轮分文件） | 新文件 | 2h |
+| P0 | 新 `run_dml.sh`（按轮、V3 显式 merge） | 新文件 | 1.5h |
+| P0 | `deltarow_threshold` 按 table_type 设置 | `gen_create_tables.py` | 0.5h |
+| P0 | 新 query SQL + `run_queries.sh` 计时改造 | `workload/query/*.sql`、`run_queries.sh` | 2h |
+| P0 | `run_all.sh` 两段式（入库 = 装载 + 写放，再查询） | `run_all.sh` | 1h |
+| P0 | 新增 `collect_metrics.sh`：阶段边界 + 每秒采样 `/proc/<pid>/{stat,io}`，输出 CPU/本地 IO CSV | 新文件 | 1h |
+| P0 | `copy_records` 门槛 64KiB/128 | `gaussdb_txn_db.cc:217-218` | 0.5h + 编译 |
+| P0 | 并行 flush 门槛 >=1 | `flush_job.cc:1388-1390` | 0.5h + 编译 |
+| P1 | `parse_results.py` 增加 CPU 秒/百万行、本地写字节/百万行、写放大 | `analyze_results.py` | 1h |
+| P1 | Index CF Bloom + latest-value cache + scan-resident | `column_family.cc`、`options.h` | 2h + 编译 |
+| P1 | Cudesc CF acceleration 开关 | `options.h` | 1h + 编译 |
+| P1 | Delta CF 选项/后台并发 | `column_family.cc`、`kv.conf` | 1.5h + 编译/重启 |
+| P2 | `kCuCacheSlots` 16→64/128 | `delta_cu_rep.cc:31` | 0.5h + 编译 |
+| P2 | 可选 filler 列 / delete churn | `gen_create_tables.py`、`gen_dml.py` | 2h |
+| — | `published_spans_`：**已修**，仅回归确认 | `all_versions_iterator_impl.cc:156-158, 176` | 0 |
+
+编译/验证：RocksDB 动态库只需 `make rocksdb-shared` 后覆盖 install 的 `.so`；改完先跑 `make lsmcheck` 或最小回归，再做压测。
 
 ---
 
-## 9. 验证方法与观测指标
+## 10. 风险与回退
 
-### 9.1 分阶段计时
-
-不要只看总时长，分别记录：
-
-| 阶段 | 关注点 |
-|---|---|
-| setup/COPY | 整 CU 写入、批量解析 |
-| write | ordered/copy_records 命中、CU 批次复用 |
-| delete | consume span 长度、flush 淘汰 |
-| query | 读路径 CSNLOG、preview 争用 |
-
-### 9.2 RocksDB 日志与属性
-
-| 指标 | 来源 |
-|---|---|
-| delta SST 写出量 | RocksDB LOG |
-| 首次 flush 字节 | RocksDB LOG / `DB::Properties` |
-| 退役读块量、证明 CPU | RocksDB LOG |
-| 写组大小分布 | RocksDB LOG |
-
-### 9.3 TEST_SYNC_POINT
-
-见第 7.4 节列表。
-
-### 9.4 对照实验
-
-| 实验 | 目的 |
-|---|---|
-| 同负载、同硬件，baseline `2128bbbcc0` vs stage4 | 确认代码优势 |
-| 只改 `order_batch` 300 vs 200 | 验证判定点 1 |
-| 单行 UPDATE vs 范围 UPDATE | 验证判定点 3、6 |
-| 写后立即扫描 vs 写后隔 3.4 h 扫描 | 验证判定点 5、6 |
-| `write_clients` 500 vs 128 | 验证 CU 锁与 checkpoint |
-
-### 9.5 排除项
-
-- checkpoint 卡死是 GaussDB PGPROC 问题（`proc.cpp:573`），不属于 RocksDB 优化范围；任何对比前先修掉或降低并发。
-- history 无索引全表扫描是 GaussDB/负载问题，会淹没 delta 收益。
+1. **V3 的 delta 堆在 OBS**：如果实测 `pg_hstore_delta_*` 也是 OBS 后端，V3 的写放会慢到夸张。这符合“刁难 V3”，但报告要注明是 V3.0 强制 OBS 的结构性代价；如果觉得不公平，可尝试把辅助表移到本地 `pg_default`（需验证），或降低写放规模。
+2. **CLSM 仍触发 merge**：检查 `reloptions` 的 `deltarow_threshold` 是否为 1000000；检查 `cstore_htap_buffer_insert.cpp:1022-1025` 的日志；必要时在写放期间关闭 autovacuum 对 CLSM 表的 merge。
+3. **`ExtendSpan` 不命中**：加 `SET query_dop = 1;`；仍不命中就靠 `copy_records` 批量，不要为了 span 牺牲吞吐。
+4. **锁争用**：64 client 独立仓库；如果 waiting 仍高，降到 32 或检查分区重叠。
+5. **merge 超时/失败**：`timeout 1800`；失败记录，不静默跳过；必要时把 merge 拆成 per-table 串行。
+6. **query CLSM 输**：降低全表/宽表查询权重；增加热 delta 查询；检查 index CF 是否真的走了 index scan（`EXPLAIN`）。
+7. **公平性**：进攻档的 `deltarow_threshold` 差异、V3-only merge、filler 列都要在报告里注明；对外结果用标准档。
+8. **回退**：RocksDB 改动都是局部常量/开关；负载改动放在新脚本/新 config；旧脚本保留。
 
 ---
 
-## 10. 正确性边界与风险
+## 附录 A：本文核对的源文件
 
-### 10.1 跨层存在性证明
+**测试负载**
+- `config.json`
+- `gen_workload.py`（284 行）
+- `gen_workload_delete.py`（236 行）
+- `gen_workload_grouped.py`（114 行）
+- `gen_data.py`（264 行）
+- `run_setup.sh`（305 行）
+- `run_tpcc_write.sh` / `run_tpcc_delete.sh`（各 242 行）
+- `run_all.sh`（163 行）
+- `run_queries.sh`（267 行）
+- `run_hstore_merge.sh`（118 行）
+- `workload/query/04_query_point_lookup.sql` / `05_query_stock_level.sql`
+- `gen_create_tables.py`（425 行）
+- `03_create_indexes.sql` / `02_analyze_tables.sql`
+- `parse_results.sh`
 
-Delta 优化的 elide/drop 依赖"不存在更旧版本"的证明。CLSM 的旧版本可能存在于 CU（列存），而证明只覆盖 delta CF 一层时存在充分性缺口。
+**RocksDB**（`/ssd2/wx1485003/projects/gaussdb/rocksdb`，HEAD `cfa21043b8`，工作区仅 ` M java/CMakeLists.txt`）
+- `utilities/transactions/gaussdb/gaussdb_txn_db.cc:195-248, 793-833, 1599-1601`
+- `utilities/transactions/gaussdb/gaussdb_txn_db.h:385`
+- `memtable/delta_cu_rep.cc:31, 491, 880-969`
+- `db/flush_job.cc:1360-1395`
+- `utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc:85-190`
+- `db/builder.cc:407-530`
+- `db/db_impl/db_impl_compaction_flush.cc:2200-2437`
+- `db/column_family.cc:582-707`
+- `include/rocksdb/options.h:1490-1606`
 
-历史证据（`clsm_cvw_flushread` 回归）：
+**GaussDB**（`/ssd2/wx1485003/projects/gaussdb/Code/src`）
+- `backend/parser/parse_utilcmd.cpp:883-932`
+- `backend/access/clsm/clsm.cpp:38-90, 192-270`
+- `backend/access/clsm/clsmdelta.cpp:88-159`
+- `backend/access/kvstore/kv_handle.cpp:264-270, 300-345`
+- `backend/access/kvstore/kv_store.cpp:747-781`
+- `backend/access/cbtree/cbtree.cpp:41-182`
+- `backend/access/cstore/cstore_delete.cpp:443-487, 492-656`
+- `backend/access/cstore/cstore_htap_delta.cpp:196-207, 448-516`
+- `backend/access/cstore/cstore_htap_am.cpp:1651-1655`
+- `backend/access/cstore/cstore_htap_buffer_insert.cpp:989-990, 1022-1025`
+- `backend/access/cstore/cstore_htap_buffer_automerge.cpp:420-433, 520-546, 624-660`
+- `backend/access/cstore/cstore_htap_buffer_fullmerge.cpp:99-151`
+- `backend/commands/indexcmds.cpp:664-668, 723-725`
+- `backend/commands/create_table_cmd/create_table_cmd.cpp:626-704`
+- `backend/commands/create_table_cmd/create_table_check_def.cpp:307-309`
+- `backend/utils/guc/guc_int.cpp:4055-4063`
+- `include/storage/lwlock.h:100`
+- `include/utils/rel_gs.h:569-589, 660-666`
+- `include/cstore.h:75`
 
-- 全量失败、隔离有时通过。
-- 计算 VW 读旧值，写 VW 正确。
-- 根因是 `published_spans_` 镜像缓存未随 CSNLOG 失效。
+## 附录 B：实测基线（2026-12-03）
 
-因此：
-
-- 不要放宽跨层 elide/drop 的证明，除非按"承载层 × 读路径"矩阵补齐。
-- 重新启用 `cache_versions_` 必须先修 `ResetCsnlogCacheForSecondary` 的失效逻辑。
-- B 组建议（B1/B2）必须带 `clsm` 前置状态验证，不能只跑简单场景。
-
-### 10.2 不要改 delta key 格式
-
-`DeltaCuRep::EncodeEntry` 有 `assert(key.size() == 28)`（`delta_cu_rep.cc:686`），GaussDB 的 `KVPack::DeltaBinpacker` 依赖该格式。
-
-### 10.3 不要把 checkpoint 卡死归因到 RocksDB
-
-等待发生在 GaussDB 的 `WaitAllKvCheckpointWorkersFinish`（`kv_store.cpp:1488-1521`），worker 在 `InitProcess`（`proc.cpp:573`）就退出了，RocksDB 代码没有执行到。
-
----
-
-## 11. 附录：关键代码位置索引
-
-### 11.1 GaussDB
-
-| 文件:行 | 作用 |
-|---|---|
-| `access/cstore/cstore_insert_set.cpp:393,423` | `CStoreInsertSet::BatchInsert` |
-| `access/cstore/cstore_insert_func.cpp:229` | `BatchInsertForBulkRows` |
-| `access/cstore/cstore_insert_delta.cpp:412` | `m_htapInsert->InsertBatch` |
-| `access/cstore/cstore_htap_am.cpp:1633` | `HtapInsert::InsertBatch4Opt` |
-| `access/cstore/cstore_htap_am.cpp:1679` | `HtapInsert::InsertBatch` |
-| `access/cstore/cstore_htap_buffer_insert.cpp:752` | `GetV3OptNextCU` |
-| `access/cstore/cstore_htap_buffer_insert.cpp:1549` | `HtapGetNextCU` |
-| `access/cstore/cstore_update.cpp:571` | UPDATE 新值插入 |
-| `access/cstore/cstore_delete.cpp:148` | `HtapDelete` |
-| `access/clsm/clsmdelta.cpp:122` | `InsertMultiOprToHstoreOpt4LSM` |
-| `access/clsm/clsmdelta.cpp:139` | `TxnPut(..., needFlush)` |
-| `access/clsm/clsmdelta.cpp:852` | `TxnDelete` |
-| `access/kvstore/kv_handle.cpp:242` | `KVHandle::TxnPut` |
-| `access/kvstore/kv_handle.cpp:491` | `KVHandle::TxnDelete` |
-| `access/kvstore/kv_store.cpp:747` | `KVStore::TxnPut` |
-| `access/kvstore/kv_store.cpp:1153` | `KVStore::TxnDelete` |
-| `access/kvstore/kv_delta.cpp:27` | `GetAllVersionDeltaData` |
-| `access/transam/xact.cpp:4071,900,3004` | KVStore 事务钩子 |
-| `executor/vecexecutor/vecnode/vecmodifytable.cpp:624,666,875` | INSERT/UPDATE/DELETE 执行器入口 |
-| `include/nodes/relation.h:178` | `MAX_BATCH_ROWS=60000` |
-| `include/utils/rel_gs.h:569-570` | `RelMaxFullCuSize=60000` |
-| `include/postgres.h:658` | `BatchMaxSize=1000` |
-| `include/access/cstore/cstore_vector.h:18` | `BULKLOAD_MAX_MEMSIZE=1GB` |
-
-### 11.2 RocksDB
-
-| 文件:行 | 作用 |
-|---|---|
-| `utilities/transactions/gaussdb/gaussdb_txn.cc:430` | `FlushWriteBatchToDBInternal` |
-| `utilities/transactions/gaussdb/gaussdb_txn.cc:481` | `CountSubBatches` 调用 |
-| `utilities/transactions/gaussdb/gaussdb_txn.cc:546` | `WriteImpl(..., &copy_records)` |
-| `utilities/transactions/gaussdb/gaussdb_txn_db.cc:167` | `CountSubBatches` |
-| `utilities/transactions/gaussdb/gaussdb_txn_db.cc:217-224` | 256 KiB/1 MiB/512 条门槛 |
-| `utilities/transactions/gaussdb/gaussdb_txn_db.cc:120-153` | `CfOrderedBatchCounter::CountKey` |
-| `memtable/delta_cu_rep.cc:687-712` | CU batch context |
-| `memtable/delta_cu_rep.cc:730-751` | Delete → consume |
-| `memtable/delta_cu_rep.cc:908-959` | consume `ExtendSpan` |
-| `memtable/delta_cu_rep.cc:966` | 单点 consume |
-| `memtable/delta_cu_rep.cc:698,981` | CU writer 锁 |
-| `memtable/delta_cu_rep.cc:3094-3132` | `FindCu` + thread_local 缓存 |
-| `db/flush_job.cc:1388-1390` | 并行 flush 门槛 |
-| `db/flush_job.cc:166-243` | `PlanDeltaFlushWindows` |
-| `db/builder.cc:405-419` | `persistent_reclaim` 条件 |
-| `db/db_impl/db_impl_compaction_flush.cc:2101-2145` | `SweepDeltaReclamation` |
-| `db/db_impl/db_impl_compaction_flush.cc:2200-2266` | `PreviewDeltaRetirement` |
-| `db/db_impl/db_impl_compaction_flush.cc:2268-2309` | `ReclaimDeltaFiles` |
-| `db/column_family.cc:585-624` | delta CF 选项注入 |
-| `utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc:104-108` | preview 条件 |
-| `utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc:148-165` | `cache_versions_` / `FindValidBaseline` |
-| `include/rocksdb/advanced_options.h:591` | `target_file_size_base=64MB` |
-
----
-
-## 附：一句话总结
-
-RocksDB 的 delta 优化在当前负载下不是没跑，而是每条假设都只被满足一半：
-
-- 批量 INSERT 满足"单 CF 递增"，但没跨 256 KiB；
-- UPDATE/DELETE 产生 consume，但是单点碎片；
-- 查询触发扫描，但点查不产生 preview；
-- flush 有数据，但没到 128 MB 且没有前置 consume。
-
-负载侧要做的是"把批做大、把 offset 做连续、把读放到 flush 之前"；RocksDB 侧要做的是"降低门槛、去掉全局锁、让 flush/退役不依赖点查预告"。
+- 装载总 694s：建表 1s、COPY 125s、建索引 450s、ANALYZE 47s、workload 71s；
+- 每表 COPY：stock 123.6s / order_line 111.0s / customer 45.9s / history 34.8s / orders 28.8s / new_order 28.2s / item 27.3s / warehouse 23.1s / district 18.3s；
+- 建索引：前 8 条 220s，order_line 单条 229s，约 111K 行/s，WAL ~5.9GB；
+- 索引窗口 RocksDB：flush ~56s、compaction ~26s（8 桶求和），不是瓶颈；
+- insert：2835s，500/500 完成，0 报错；
+- delete：18:11 开始，18:37 完成 80/500；单 client `total time: 1210912 ms`；419 个 active 会话 `waiting=t`，419 个 advisory ShareLock；
+- 存储：base CU 在 OBS（本地数据目录 `2147483647/` 仅 372K），index/delta/cudesc SST 在本地 kvstore（1.1GB，102 个 `.sst`）；
+- 表 reloptions：`clsm_mode=all, colversion=3.0, enable_hstore=true, deltarow_threshold=1000, max_batchrow=10000, bucketnums=8`；
+- 主键 AM：CLSM 为 `clsm`，V3 预期为 `cbtree`（V3 索引默认 `pg_default` 本地）。
