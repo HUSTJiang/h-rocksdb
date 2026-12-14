@@ -8,13 +8,81 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <utility>
 
 #include "db/epoch/epoch_algebra.h"
 #include "rocksdb/comparator.h"
+#include "rocksdb/epoch_ordered_boundaries.h"
 #include "util/coding.h"
 #include "util/xxhash.h"
 
 namespace ROCKSDB_NAMESPACE {
+namespace {
+
+constexpr char kOrderedBoundaryName[] = "OrderedBoundaries.v1";
+
+// The manifest extension contains the same length-prefixed keys as the
+// physical split list. Point routing, stage clipping and recovery must use
+// exactly that order, including embedded zeros and keys of differing lengths.
+class OrderedBoundaryRouter final : public EpochRouteRouter {
+ public:
+  explicit OrderedBoundaryRouter(std::string bytes)
+      : config_(std::move(bytes)) {}
+  const char* Name() const override { return kOrderedBoundaryName; }
+  void EncodeConfig(std::string* dst) const override { *dst = config_; }
+  void RouteKey(const Slice& key, std::string* dst) const override {
+    dst->assign(key.data(), key.size());
+  }
+  Slice RouteKeyView(const Slice& key, std::string*) const override {
+    return key;
+  }
+  Status ValidateComparator(const Comparator& cmp) const override {
+    if (&cmp != BytewiseComparator()) {
+      return Status::InvalidArgument(
+          "epoch slab: ordered boundaries require BytewiseComparator");
+    }
+    return Status::OK();
+  }
+
+ private:
+  const std::string config_;
+};
+
+Status EncodeBoundaries(const std::vector<std::string>& keys,
+                        std::string* encoded) {
+  encoded->clear();
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const Slice key(keys[i]);
+    if (key.empty() || (i > 0 && key.compare(keys[i - 1]) <= 0)) {
+      return Status::InvalidArgument(
+          "epoch slab: expected strictly increasing, nonempty split keys");
+    }
+    if (key.size() > std::numeric_limits<uint32_t>::max() ||
+        encoded->size() + VarintLength(key.size()) + key.size() >
+            std::numeric_limits<uint32_t>::max()) {
+      return Status::InvalidArgument("epoch slab: ordered boundaries too large");
+    }
+    PutLengthPrefixedSlice(encoded, key);
+  }
+  return Status::OK();
+}
+
+}  // namespace
+
+Status NewOrderedBoundaryRouter(
+    const std::vector<std::string>& boundaries,
+    std::shared_ptr<const EpochRouteRouter>* result) {
+  if (result == nullptr) {
+    return Status::InvalidArgument("epoch slab: missing route router output");
+  }
+  std::string encoded;
+  Status s = EncodeBoundaries(boundaries, &encoded);
+  if (!s.ok()) return s;
+  *result = std::make_shared<const OrderedBoundaryRouter>(std::move(encoded));
+  return Status::OK();
+}
+
 namespace epoch {
 
 namespace {
@@ -130,7 +198,7 @@ Status PartitionMap::Create(const EpochSlabOptions& options, PartitionMap* out) 
   uint32_t nbytes = 1;
   while ((static_cast<uint64_t>(1) << (8 * nbytes)) < fh) {
     nbytes++;
-    if (nbytes > 8) {
+    if (nbytes >= 8) {
       return Status::InvalidArgument("epoch slab: f^H too large for prefixes");
     }
   }
@@ -142,13 +210,41 @@ Status PartitionMap::Create(const EpochSlabOptions& options, PartitionMap* out) 
         "epoch slab: ordered_prefix_bytes too small to split f^H ranges");
   }
   out->bottom_splits_.clear();
-  out->uniform_split_bytes_ = nbytes;
-  out->bottom_splits_.reserve(fh - 1);
-  const uint64_t prefix_domain = uint64_t{1} << (8 * nbytes);
-  for (uint64_t j = 1; j < fh; j++) {
-    const uint64_t split = static_cast<uint64_t>(
-        (static_cast<unsigned __int128>(j) * prefix_domain) / fh);
-    out->bottom_splits_.push_back(EncodeBeBytes(split, nbytes));
+  if (out->route_router_name_ == kOrderedBoundaryName) {
+    if (out->mode_ != PathAssignmentMode::kOrderedPrefix ||
+        out->ordered_prefix_bytes_ != 0 ||
+        out->route_router_->overrides_route_assignment() ||
+        out->route_router_->range_ops_are_single_route()) {
+      return Status::InvalidArgument(
+          "epoch slab: ordered boundaries require full ordered keys");
+    }
+    Slice bytes(out->route_router_config_);
+    for (uint64_t j = 1; j < fh; ++j) {
+      Slice split;
+      if (!GetLengthPrefixedSlice(&bytes, &split)) {
+        return Status::InvalidArgument("epoch slab: missing ordered boundary");
+      }
+      out->bottom_splits_.emplace_back(split.data(), split.size());
+    }
+    // Rebind the reserved identity to the built-in full-key implementation.
+    // A custom implementation cannot silently supply a different RouteKey.
+    s = NewOrderedBoundaryRouter(out->bottom_splits_, &out->route_router_);
+    if (!s.ok()) return s;
+    std::string canonical;
+    out->route_router_->EncodeConfig(&canonical);
+    if (!bytes.empty() || canonical != out->route_router_config_) {
+      return Status::InvalidArgument("epoch slab: malformed ordered boundaries");
+    }
+    out->uniform_split_bytes_ = 0;
+  } else {
+    out->uniform_split_bytes_ = nbytes;
+    out->bottom_splits_.reserve(fh - 1);
+    const uint64_t prefix_domain = uint64_t{1} << (8 * nbytes);
+    for (uint64_t j = 1; j < fh; ++j) {
+      const uint64_t split = static_cast<uint64_t>(
+          (static_cast<unsigned __int128>(j) * prefix_domain) / fh);
+      out->bottom_splits_.push_back(EncodeBeBytes(split, nbytes));
+    }
   }
 
   // Materialize bottom ranges: range 0 = [-inf, S_1), middle ranges, last
@@ -312,7 +408,10 @@ Status PartitionMap::Decode(const Slice& in, PartitionMap* out) {
   }
   mode = static_cast<uint8_t>(mode_v);
   uint32_t n = 0;
-  if (!GetVarint32(&s, &n)) {
+  if (!GetVarint32(&s, &n) || n > s.size() ||
+      !ValidateFanoutConfig(fanout, stages).ok() ||
+      (mode_v != static_cast<uint32_t>(PathAssignmentMode::kOrderedPrefix) &&
+       mode_v != static_cast<uint32_t>(PathAssignmentMode::kHash))) {
     return Status::Corruption("epoch slab: partition map decode failed");
   }
   out->fanout_ = fanout;
@@ -351,19 +450,19 @@ Status PartitionMap::Decode(const Slice& in, PartitionMap* out) {
     out->route_router_name_.assign(name.data(), name.size());
     out->route_router_config_.assign(config.data(), config.size());
   }
-  if (out->mode_ == PathAssignmentMode::kOrderedPrefix) {
-    for (uint32_t nb = 1; nb <= 8 && out->uniform_split_bytes_ == 0;
-         ++nb) {
-      bool uniform = true;
-      for (uint32_t i = 0; i < n; ++i) {
-        if (out->bottom_splits_[i] != EncodeBeBytes(i + 1, nb)) {
-          uniform = false;
-          break;
-        }
-      }
-      if (uniform) out->uniform_split_bytes_ = nb;
+  if (out->route_router_name_ == kOrderedBoundaryName) {
+    std::string canonical;
+    if (out->mode_ != PathAssignmentMode::kOrderedPrefix ||
+        out->ordered_prefix_bytes_ != 0 ||
+        !EncodeBoundaries(out->bottom_splits_, &canonical).ok() ||
+        canonical != out->route_router_config_) {
+      return Status::Corruption(
+          "epoch slab: ordered router does not match persisted split keys");
     }
   }
+  // A decoded split list is authoritative. Even [0x01, 0x02, 0x03] can be
+  // intentional. Arithmetic assignment is only enabled by Create() when it
+  // constructs the uniform layout itself.
   Status st = CheckedPow(fanout, stages - 1, &out->fanout_pow_h_);
   if (!st.ok()) return st;
   if (out->bottom_splits_.size() + 1 != out->fanout_pow_h_) {

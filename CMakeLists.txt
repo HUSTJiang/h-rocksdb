@@ -804,6 +804,7 @@ set(SOURCES
         memtable/hash_skiplist_rep.cc
         memtable/skiplistrep.cc
         memtable/vectorrep.cc
+        memtable/versioned_hash_memtable.cc
         memtable/write_buffer_manager.cc
         monitoring/histogram.cc
         monitoring/histogram_windowing.cc
@@ -1686,6 +1687,17 @@ if(WITH_BENCHMARK_TOOLS)
   add_test(NAME epoch_delta_integration_test
     COMMAND epoch_delta_integration_test${ARTIFACT_SUFFIX})
   if(NOT WITH_TESTS)
+    # The upstream memtable fixture needs the Debug-only DBImpl test hooks.
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+      add_executable(db_memtable_test${ARTIFACT_SUFFIX}
+        db/db_memtable_test.cc
+        db/db_test_util.cc
+        monitoring/thread_status_updater_debug.cc
+        table/mock_table.cc)
+      target_link_libraries(db_memtable_test${ARTIFACT_SUFFIX}
+        testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
+      add_test(NAME db_memtable_test COMMAND db_memtable_test${ARTIFACT_SUFFIX})
+    endif()
     foreach(source IN ITEMS
         delta/delta_cuid_collector_test.cc
         delta/global_delete_count_table_test.cc

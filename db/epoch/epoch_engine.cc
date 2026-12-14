@@ -95,6 +95,8 @@ class RelockOnExit {
 
 class SampledAddBatch {
  public:
+  ~SampledAddBatch() { Flush(); }
+
   void Add(const SampledCounter& counter, uint64_t delta) {
     std::atomic<uint64_t>* raw = counter.raw();
     Slot& s = slots_[(reinterpret_cast<uintptr_t>(raw) >> 4) & (kSlots - 1)];
@@ -139,13 +141,18 @@ SampledAddBatch& SampledAddTls() {
 }
 
 inline void SampledAdd(const SampledCounter& counter) {
-  thread_local uint64_t countdown = 0;
   const uint32_t shift = GetStatsSamplingShift().load(std::memory_order_relaxed);
   if (shift == 0) {
     counter.fetch_add(1, std::memory_order_relaxed);
     return;
   }
-  if ((countdown++ & ((1ull << shift) - 1)) == 0) {
+  // Different metrics use this same stream. Sampling the low bits of an
+  // event count would miss every other metric on a repeating two-event
+  // path (e.g., clean miss followed by authoritative miss). Use the high
+  // bits of a Weyl sequence so the selected slot rotates across requests.
+  thread_local uint64_t phase = 0;
+  phase += 0x9e3779b97f4a7c15ULL;
+  if ((phase >> (64 - shift)) == 0) {
     SampledAddTls().Add(counter, 1ull << shift);
   }
 }
@@ -2153,7 +2160,7 @@ Status EpochEngine::GetWithRoute(
         return Status::Corruption("Route tombstone lane contains point records");
     }
     bool skip_upper = false;
-    uint64_t already_probed = 0;
+    size_t prefix_checked = 0;
     if (route_view.read_source) {
       const auto probe = route_view.read_source->LookupIdentity(
           route_view.read_source->requires_identity() ?
@@ -2169,11 +2176,12 @@ Status EpochEngine::GetWithRoute(
         s = lookup(probe.file_number, true);
         if (!s.ok()) return s;
         if (st.Terminal()) return FinishGet(&st);
-        already_probed = probe.file_number;
-        // The proven singleton was the entire upper set. A negative reader
-        // result has already checked its point/range evidence; walking every
-        // level just to skip this same file repeats route and list lookups.
-        skip_upper = route_view.read_source->singleton();
+        // The sealed image covers the very same ordered lists below. No
+        // earlier file contains this class and the range lane was checked
+        // above. Even on a collision or a nonterminal merge we have now
+        // resolved the prefix through the owner, including across levels.
+        prefix_checked = static_cast<size_t>(probe.canonical_position) + 1;
+        skip_upper = prefix_checked == route_view.read_source->canonical_sources();
       }
       if (probe.branch != ReadSourceProjection::Branch::kCleanMiss &&
           probe.branch != ReadSourceProjection::Branch::kProven)
@@ -2185,8 +2193,14 @@ Status EpochEngine::GetWithRoute(
       for (uint32_t level = 0; level < snap->num_levels(); ++level) {
         const auto& files =
             snap->PartitionFiles(level, snap->PathPartition(route, level));
-        for (auto it = files.rbegin(); it != files.rend(); ++it) {
-          if (it->file_number == already_probed) continue;
+        if (prefix_checked >= files.size()) {
+          prefix_checked -= files.size();
+          continue;
+        }
+        auto it = files.rbegin() + prefix_checked;
+        prefix_checked = 0;
+        for (; it != files.rend(); ++it) {
+          TEST_SYNC_POINT("EpochEngine::SstRead:FallbackFile");
           SampledAdd(metrics_.get_fallback_sst_probes);
           s = lookup(it->file_number);
           if (!s.ok()) return s;
@@ -2233,7 +2247,6 @@ Status EpochEngine::GetWithRoute(
               return Status::NotFound();
             case TableReader::LatestPointResult::kAbsent:
               SampledAdd(metrics_.get_authoritative_miss);
-              SampledAdd(metrics_.get_authoritative_miss);
               return Status::NotFound();
             case TableReader::LatestPointResult::kNeedsFullReader:
               break;
@@ -2247,7 +2260,6 @@ Status EpochEngine::GetWithRoute(
       s = lookup_resident(*resident);
       if (!s.ok()) return s;
     }
-    if (!st.Terminal()) SampledAdd(metrics_.get_authoritative_miss);
     if (!st.Terminal()) SampledAdd(metrics_.get_authoritative_miss);
     return FinishGet(&st);
 }
@@ -2373,7 +2385,9 @@ Status EpochEngine::GetFromOrderedSources(const ReadOptions& read_options,
       merged->Next();
       continue;
     }
-    SequenceNumber covering = 0;
+    // A range deletion may still reside in a mutable or immutable
+    // memtable even when the newest visible point is already in an SST.
+    SequenceNumber covering = max_covering;
     for (const auto& t : tombs) {
       if (t.seq <= snapshot && t.seq >= ikey.sequence &&
           ucmp->Compare(key, t.start) >= 0 && ucmp->Compare(key, t.end) < 0 &&

@@ -5,9 +5,11 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "db/db_test_util.h"
 #include "db/memtable.h"
+#include "db/memtable_bloom.h"
 #include "db/range_del_aggregator.h"
 #include "port/stack_trace.h"
 #include "rocksdb/memtablerep.h"
@@ -19,6 +21,89 @@ class DBMemTableTest : public DBTestBase {
  public:
   DBMemTableTest() : DBTestBase("db_memtable_test", /*env_do_fsync=*/true) {}
 };
+
+TEST(MemTableBloomTest, PrefixAndWholeKeyShareOnlyIdenticalInput) {
+  std::unique_ptr<const SliceTransform> noop(NewNoopTransform());
+  std::unique_ptr<const SliceTransform> fixed(NewFixedPrefixTransform(3));
+  std::unique_ptr<const SliceTransform> capped(NewCappedPrefixTransform(3));
+  auto added = [](const SliceTransform* transform, bool whole, Slice key) {
+    std::vector<std::string> keys;
+    AddMemTableBloomKeys(transform, whole, key, [&](const Slice& x) {
+      keys.emplace_back(x.ToString());
+    });
+    return keys;
+  };
+  using V = std::vector<std::string>;
+  EXPECT_EQ(V{}, added(nullptr, false, "abc"));
+  EXPECT_EQ(V{"abc"}, added(nullptr, true, "abc"));
+  EXPECT_EQ(V{"abc"}, added(noop.get(), true, "abc"));
+  EXPECT_EQ(V{""}, added(noop.get(), true, ""));
+  EXPECT_EQ(V{"abc"}, added(noop.get(), false, "abc"));
+  EXPECT_EQ(V{"abc"}, added(fixed.get(), true, "abc"));
+  EXPECT_EQ(V{"a"}, added(capped.get(), true, "a"));
+  EXPECT_EQ(V{"ab"}, added(fixed.get(), true, "ab"));
+  EXPECT_EQ(V{}, added(fixed.get(), false, "ab"));
+  EXPECT_EQ(V{"abc"}, added(capped.get(), false, "abcde"));
+  EXPECT_EQ((V{"abc", "abcde"}), added(fixed.get(), true, "abcde"));
+  const std::string binary("A\0BC", 4);
+  EXPECT_EQ((V{binary.substr(0, 3), binary}), added(capped.get(), true, binary));
+
+  // The size alone cannot establish that a custom transform returned
+  // the full key. Preserve both inputs when the addresses differ.
+  struct Independent final : public SliceTransform {
+    const char* Name() const override { return "Independent"; }
+    Slice Transform(const Slice&) const override { return Slice("xyz"); }
+    bool InDomain(const Slice& key) const override { return key.size() == 3; }
+  } independent;
+  EXPECT_EQ((V{"xyz", "abc"}), added(&independent, true, "abc"));
+}
+
+TEST_F(DBMemTableTest, PointAndPrefixReadsWithSharedFilter) {
+  for (bool concurrent : {false, true}) {
+    for (bool noop : {false, true}) {
+      auto options = CurrentOptions();
+      options.memtable_whole_key_filtering = true;
+      options.memtable_prefix_bloom_size_ratio = 0.025;
+      options.prefix_extractor.reset(noop ? NewNoopTransform()
+                                          : NewCappedPrefixTransform(3));
+      options.allow_concurrent_memtable_write = concurrent;
+      DestroyAndReopen(options);
+      ASSERT_OK(Put("ab", "short"));
+      ASSERT_OK(Put("abc", "before"));
+      const Snapshot* snapshot = db_->GetSnapshot();
+      ASSERT_OK(Put("abc", "after"));
+      ASSERT_OK(Put("abcd", "next"));
+      ASSERT_EQ(Get("ab"), "short");
+      ASSERT_EQ(Get("abc", snapshot), "before");
+      ASSERT_EQ(Get("abc"), "after");
+      ASSERT_EQ(Get("abcd"), "next");
+      ASSERT_EQ(Get("missing"), "NOT_FOUND");
+      {
+        ReadOptions ro;
+        ro.prefix_same_as_start = true;
+        std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+        it->Seek("abc");
+        ASSERT_TRUE(it->Valid());
+        EXPECT_EQ(it->key().ToString(), "abc");
+        if (!noop) {
+          it->Next();
+          ASSERT_TRUE(it->Valid());
+          EXPECT_EQ(it->key().ToString(), "abcd");
+        }
+        ASSERT_OK(it->status());
+      }
+      db_->ReleaseSnapshot(snapshot);
+      ASSERT_OK(Delete("abc"));
+      ASSERT_EQ(Get("abc"), "NOT_FOUND");
+      ASSERT_EQ(Get("abcd"), "next");
+      ASSERT_OK(Flush());
+      Reopen(options);
+      ASSERT_EQ(Get("ab"), "short");
+      ASSERT_EQ(Get("abc"), "NOT_FOUND");
+      ASSERT_EQ(Get("abcd"), "next");
+    }
+  }
+}
 
 class MockMemTableRep : public MemTableRep {
  public:

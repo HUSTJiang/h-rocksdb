@@ -16,6 +16,7 @@
 
 #include "db/dbformat.h"
 #include "db/kv_checksum.h"
+#include "db/memtable_bloom.h"
 #include "db/merge_context.h"
 #include "db/merge_helper.h"
 #include "db/pinned_iterators_manager.h"
@@ -793,12 +794,11 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
                          std::memory_order_relaxed);
     }
 
-    if (bloom_filter_ && prefix_extractor_ &&
-        prefix_extractor_->InDomain(key_without_ts)) {
-      bloom_filter_->Add(prefix_extractor_->Transform(key_without_ts));
-    }
-    if (bloom_filter_ && moptions_.memtable_whole_key_filtering) {
-      bloom_filter_->Add(key_without_ts);
+    if (bloom_filter_) {
+      AddMemTableBloomKeys(
+          prefix_extractor_, moptions_.memtable_whole_key_filtering,
+          key_without_ts,
+          [this](const Slice& k) { bloom_filter_->Add(k); });
     }
 
     // The first sequence number inserted into the memtable
@@ -829,13 +829,11 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
       post_process_info->num_deletes++;
     }
 
-    if (bloom_filter_ && prefix_extractor_ &&
-        prefix_extractor_->InDomain(key_without_ts)) {
-      bloom_filter_->AddConcurrently(
-          prefix_extractor_->Transform(key_without_ts));
-    }
-    if (bloom_filter_ && moptions_.memtable_whole_key_filtering) {
-      bloom_filter_->AddConcurrently(key_without_ts);
+    if (bloom_filter_) {
+      AddMemTableBloomKeys(
+          prefix_extractor_, moptions_.memtable_whole_key_filtering,
+          key_without_ts,
+          [this](const Slice& k) { bloom_filter_->AddConcurrently(k); });
     }
 
     // atomically update first_seqno_ and earliest_seqno_.

@@ -141,6 +141,10 @@ class ReadPackedClasses {
   const std::shared_ptr<ReadProjectionArena>& arena() const { return arena_; }
 
  private:
+  friend class ReadSourceProjectionEditor;
+  // Only the editor can prove absence and supply zero as a replacement.
+  uint32_t RewriteOwner(uint32_t class_id, uint32_t replacement,
+                        const std::vector<uint8_t>& accepted);
   struct OwnerPosition {
     uint32_t bucket = 0;
     uint32_t slot = 0;

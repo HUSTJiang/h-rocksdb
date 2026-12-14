@@ -497,6 +497,148 @@ TEST(ReadProjectionTest, CapsuleFirstSourceOverlayAndConcurrentConditionalRemap)
   }
 }
 
+TEST(ReadProjectionTest, SuffixKeepsNewerOwnersAndFirstOutputAliases) {
+  using Branch = ReadSourceProjection::Branch;
+  ReadClassSpec spec{5, 5};
+  std::vector<uint32_t> aliases[4];
+  for (uint32_t id = 0; id < 5000; ++id) {
+    uint32_t c = spec.ClassOf(id);
+    if (c < 4) aliases[c].push_back(id);
+  }
+  for (const auto& ids : aliases) ASSERT_GE(ids.size(), 3U);
+  CapsuleEvidence prefix(10, {aliases[0][0]});
+  CapsuleEvidence a(20, {aliases[0][1], aliases[1][0], aliases[2][0]});
+  CapsuleEvidence b(30, {aliases[1][1], aliases[2][1], aliases[3][0]});
+  CapsuleEvidence flush(40, {aliases[3][1]});
+  CapsuleEvidence first(50, {aliases[1][0]});
+  CapsuleEvidence second(60, {aliases[1][1]});
+  ReadPackedClasses::Options options;
+  options.half_buckets = 13;
+  ReadSourceProjectionEditor editor;
+  ASSERT_OK(editor.Rebuild(0, spec, options, {0, 3, 1},
+                           {prefix.evidence(), a.evidence(), b.evidence()},
+                           std::make_shared<ReadProjectionArena>()));
+  auto pinned = editor.Seal();
+  editor.Begin(pinned);
+  ASSERT_OK(editor.Flush(0, {flush.evidence()}));
+  auto latest = editor.Seal();
+  editor.Begin(latest);
+  // The input vector is unordered. The committed sequence determines the suffix.
+  ASSERT_OK(editor.Compact(0, {b.evidence(), a.evidence()},
+                           {first.evidence(), second.evidence()},
+                           {40, 10, 50, 60}));
+  auto now = editor.Seal();
+  ASSERT_EQ(3U, now->classes().entries());
+  ASSERT_EQ(10U, now->LookupIdentity(aliases[0][1]).file_number);
+  ASSERT_EQ(50U, now->LookupIdentity(aliases[1][2]).file_number);
+  ASSERT_EQ(Branch::kCleanMiss, now->LookupIdentity(aliases[2][0]).branch);
+  ASSERT_EQ(Branch::kCleanMiss, now->LookupIdentity(aliases[2][2]).branch);
+  ASSERT_EQ(40U, now->LookupIdentity(aliases[3][0]).file_number);
+  ASSERT_EQ(20U, latest->LookupIdentity(aliases[2][1]).file_number);
+  ASSERT_EQ(30U, pinned->LookupIdentity(aliases[3][0]).file_number);
+  editor.Begin(latest);
+  auto incomplete = first.evidence();
+  incomplete.capsule = nullptr;
+  ASSERT_OK(editor.Compact(0, {a.evidence(), b.evidence()},
+                           {incomplete, second.evidence()}, {40, 10, 50, 60}));
+  ASSERT_EQ(Branch::kUntrusted,
+            editor.Seal()->LookupIdentity(aliases[2][0]).branch);
+}
+
+TEST(ReadProjectionTest, SuffixErasesSlotsAndStashOnlyInCleanImages) {
+  using Branch = ReadSourceProjection::Branch;
+  ReadPackedClasses::Options options;
+  // With one bucket pair, all classes have just one candidate bucket.
+  options.half_buckets = 1;
+  options.stash_limit = 8;
+  CapsuleEvidence a(10, {0, 1});
+  CapsuleEvidence b(20, {2});
+  CapsuleEvidence tail(30, {3, 4, 5, 6, 7, 8, 9, 10, 11});
+  for (uint8_t width : {3, 12, 32}) {
+    options.handle_bits = width;
+    for (bool dirty : {false, true}) {
+      options.stash_limit = dirty ? 7 : 8;
+      ReadSourceProjectionEditor editor;
+      ASSERT_OK(editor.Rebuild(0, {0, 32}, options, {0, 3, 1},
+                               {a.evidence(), b.evidence(), tail.evidence()},
+                               std::make_shared<ReadProjectionArena>()));
+      auto base = editor.Seal();
+      ASSERT_EQ(dirty, base->classes().has_dirty());
+      ASSERT_EQ(dirty ? 11U : 12U, base->classes().entries());
+      editor.Begin(base);
+      ASSERT_OK(editor.Compact(0, {tail.evidence()}, {}, {10, 20}));
+      auto result = editor.Seal();
+      ASSERT_EQ(dirty ? 11U : 3U, result->classes().entries());
+      for (uint32_t id = 0; id < 12; ++id) {
+        auto expected = id < 3 ? Branch::kProven : Branch::kCleanMiss;
+        ASSERT_EQ(dirty ? Branch::kDirty : expected,
+                  result->LookupIdentity(id).branch);
+        ASSERT_EQ(dirty ? Branch::kDirty : Branch::kProven,
+                  base->LookupIdentity(id).branch);
+      }
+      if (dirty) continue;
+      editor.Begin(result);
+      ASSERT_OK(editor.Flush(0, {tail.evidence()}));
+      auto full = editor.Seal();
+      ASSERT_EQ(12U, full->classes().entries());
+      ASSERT_FALSE(full->classes().has_dirty());
+      ASSERT_EQ(30U, full->LookupIdentity(11).file_number);
+      ASSERT_EQ(Branch::kCleanMiss, result->LookupIdentity(11).branch);
+    }
+  }
+}
+
+TEST(ReadProjectionTest, UnprovenSuffixCannotEraseAPrecedingAlias) {
+  CapsuleEvidence a(10, {1, 2});
+  CapsuleEvidence b(20, {1, 3});
+  CapsuleEvidence c(30, {4});
+  CapsuleEvidence moved(40, {1, 2, 4});
+  ReadPackedClasses::Options options;
+  options.half_buckets = 17;
+  ReadSourceProjectionEditor editor;
+  ASSERT_OK(editor.Rebuild(0, {0, 32}, options, {0, 3, 1},
+                           {a.evidence(), b.evidence(), c.evidence()},
+                           std::make_shared<ReadProjectionArena>()));
+  editor.Begin(editor.Seal());
+  ASSERT_OK(editor.Compact(0, {a.evidence(), c.evidence()}, {moved.evidence()},
+                           {20, 40}));
+  auto image = editor.Seal();
+  ASSERT_EQ(ReadSourceProjection::Branch::kHint,
+            image->LookupIdentity(1).branch);
+  ASSERT_EQ(40U, image->LookupIdentity(1).file_number);
+  editor.Begin(image);
+  ASSERT_OK(editor.Compact(0, {moved.evidence()}, {}, {20}));
+  auto result = editor.Seal();
+  ASSERT_EQ(ReadSourceProjection::Branch::kRetired,
+            result->LookupIdentity(1).branch);
+  ASSERT_EQ(ReadSourceProjection::Branch::kRetired,
+            result->LookupIdentity(2).branch);
+}
+
+TEST(ReadProjectionTest, RecycledSourceCodesKeepCleanMissesAndPinnedImagesValid) {
+  auto arena = std::make_shared<ReadProjectionArena>();
+  ReadSourceProjectionEditor editor;
+  ReadPackedClasses::Options geometry;
+  geometry.half_buckets = 31;
+  auto current = std::make_unique<CapsuleEvidence>(10, std::vector<uint32_t>{0, 1, 2});
+  ASSERT_OK(editor.Rebuild(0, {0, 32}, geometry, {0, 3, 1}, {current->evidence()}, arena));
+  auto image = editor.Seal();
+  auto pinned = image;
+  for (uint64_t file = 11; file < 200; ++file) {
+    auto output = std::make_unique<CapsuleEvidence>(file, std::vector<uint32_t>{0, 1});
+    editor.Begin(image);
+    ASSERT_OK(editor.Compact(0, {current->evidence()}, {output->evidence()}, {file}));
+    image = editor.Seal();
+    ASSERT_LE(image->catalog_slots(), 2U);
+    ASSERT_EQ(2U, image->classes().handle_bits());
+    ASSERT_EQ(file, image->LookupIdentity(0).file_number);
+    ASSERT_EQ(ReadSourceProjection::Branch::kCleanMiss, image->LookupIdentity(2).branch);
+    ASSERT_EQ(10U, pinned->LookupIdentity(0).file_number);
+    ASSERT_EQ(10U, pinned->LookupIdentity(2).file_number);
+    current = std::move(output);
+  }
+}
+
 TEST(ReadProjectionTest, CrossingSourceInvalidatesAuthorityAndRetiredIsNotEmpty) {
   auto arena = std::make_shared<ReadProjectionArena>();
   CapsuleEvidence first(10, {1, 2});
@@ -742,21 +884,23 @@ TEST(ReadProjectionTest, ScopedRecoveryVisitsEachSegmentOnce) {
 }
 
 TEST(ReadProjectionTest, RecycledSourceCodesKeepMarkersAndPinnedImagesValid) {
+  CapsuleEvidence older(9, {2});  // An unconsumed alias requires a marker.
   auto arena = std::make_shared<ReadProjectionArena>();
   ReadSourceProjectionEditor editor;
   ReadPackedClasses::Options geometry;
   geometry.half_buckets = 31;
   auto current = std::make_unique<CapsuleEvidence>(10, std::vector<uint32_t>{0, 1, 2});
-  ASSERT_OK(editor.Rebuild(0, {0, 32}, geometry, {0, 3, 1}, {current->evidence()}, arena));
+  ASSERT_OK(editor.Rebuild(0, {0, 32}, geometry, {0, 3, 1},
+                           {current->evidence(), older.evidence()}, arena));
   auto image = editor.Seal();
   auto pinned = image;
   for (uint64_t file = 11; file < 200; ++file) {
     auto output = std::make_unique<CapsuleEvidence>(file, std::vector<uint32_t>{0, 1});
     editor.Begin(image);
-    ASSERT_OK(editor.Compact(0, {current->evidence()}, {output->evidence()}, {file}));
+    ASSERT_OK(editor.Compact(0, {current->evidence()}, {output->evidence()}, {file, 9}));
     image = editor.Seal();
-    ASSERT_LE(image->catalog_slots(), 2U);
-    ASSERT_EQ(2U, image->classes().handle_bits());
+    ASSERT_LE(image->catalog_slots(), 3U);
+    ASSERT_EQ(3U, image->classes().handle_bits());
     ASSERT_EQ(file, image->LookupIdentity(0).file_number);
     ASSERT_EQ(ReadSourceProjection::Branch::kRetired, image->LookupIdentity(2).branch);
     ASSERT_EQ(10U, pinned->LookupIdentity(0).file_number);
@@ -767,10 +911,11 @@ TEST(ReadProjectionTest, RecycledSourceCodesKeepMarkersAndPinnedImagesValid) {
   auto bad_input = current->evidence();
   bad_input.capsule = nullptr;
   CapsuleEvidence repaired(200, {0, 1});
-  ASSERT_OK(editor.Compact(0, {bad_input}, {repaired.evidence()}, {200}));
+  ASSERT_OK(editor.Compact(0, {bad_input, older.evidence()},
+                           {repaired.evidence()}, {200}));
   image = editor.Seal();
   ASSERT_EQ(ReadSourceProjection::Branch::kUntrusted, image->LookupIdentity(0).branch);
-  ASSERT_LE(image->catalog_slots(), 2U);
+  ASSERT_LE(image->catalog_slots(), 3U);
   ASSERT_OK(editor.Rebuild(0, {0, 32}, geometry, {0, 3, 1}, {repaired.evidence()}, arena));
   image = editor.Seal();
   ASSERT_EQ(ReadSourceProjection::Branch::kCleanMiss, image->LookupIdentity(2).branch);

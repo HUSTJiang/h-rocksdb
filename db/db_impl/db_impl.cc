@@ -2183,6 +2183,50 @@ static void CleanupGetMergeOperandsState(void* arg1, void* /*arg2*/) {
   delete state;
 }
 
+// Construct disjoint file lists without changing merge precedence on any
+// shared user key. Each list is ordered by its inclusive maximum. A new
+// file goes after the last list intersecting its range, even if an earlier
+// list has a gap. Equal boundary keys always count as overlap.
+static bool GroupEpochScanFiles(
+    const std::vector<FileMetaData*>& files,
+    std::vector<std::vector<FileMetaData*>>* groups) {
+  auto before = [](const Slice& a, const Slice& b) { return a.compare(b) < 0; };
+  using Run = std::map<Slice, FileMetaData*, decltype(before)>;
+  std::vector<Run> runs;
+  for (auto* f : files) {
+    const Slice a = f->smallest.Encode();
+    const Slice b = f->largest.Encode();
+    if (a.size() < 8 || b.size() < 8) return false;
+    const Slice lo = ExtractUserKey(a), hi = ExtractUserKey(b);
+    if (before(hi, lo)) return false;
+    size_t index = runs.size();
+    while (index > 0) {
+      const auto& run = runs[index - 1];
+      const auto it = run.lower_bound(lo);
+      if (it != run.end() &&
+          !before(hi, ExtractUserKey(it->second->smallest.Encode()))) {
+        break;
+      }
+      --index;
+    }
+    if (index == runs.size()) {
+      // Bound the planning work on heavily overlapping histories.
+      if (index >= 32) return false;
+      runs.emplace_back(before);
+    }
+    runs[index].emplace(hi, f);
+  }
+  if (runs.size() == files.size()) return false;
+  groups->reserve(runs.size());
+  for (const auto& run : runs) {
+    groups->emplace_back();
+    auto& dst = groups->back();
+    dst.reserve(run.size());
+    for (const auto& entry : run) dst.push_back(entry.second);
+  }
+  return true;
+}
+
 }  // namespace
 
 InternalIterator* DBImpl::NewInternalIterator(
@@ -2378,6 +2422,32 @@ InternalIterator* DBImpl::NewInternalIterator(
                                                              nullptr);
           }
         };
+        // With no bounds, a short scan may seek into any route. All point
+        // files remain reachable. Only disjoint spans can share one lazy
+        // iterator. Keep the original path for specialized read semantics.
+        std::vector<std::vector<FileMetaData*>> groups;
+        if (s.ok() && snapshot && !route_local && kept_files.size() > 1 &&
+            epoch_tombstones.empty() && !read_options.pin_data &&
+            tombstone_only_files.empty() && !read_options.iterate_lower_bound &&
+            !read_options.iterate_upper_bound && !read_options.table_filter &&
+            !read_options.async_io && !read_options.tailing &&
+            read_options.read_tier == kReadAllTier &&
+            prune_ucmp == BytewiseComparator() &&
+            !super_version->mutable_cf_options.prefix_extractor &&
+            GroupEpochScanFiles(kept_files, &groups)) {
+          TEST_SYNC_POINT_CALLBACK(
+              "DBImpl::NewInternalIterator:EpochScanGroups", &groups);
+          for (const auto& run : groups) {
+            if (run.size() == 1) {
+              add_eager_point_iter(run.front());
+            } else {
+              super_version->current->AddLazyLevelIterator(
+                  read_options, file_options_, &merge_iter_builder, run,
+                  /*level=*/0, allow_unprepared_value);
+            }
+          }
+          kept_files.clear();
+        }
         // P4b lazy bottom lane (docs section 11.7): a route's bottom files are
         // sorted and pairwise disjoint, so they can be served by one lazy
         // concatenating iterator that opens a single table per seek instead of

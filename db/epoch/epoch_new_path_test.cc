@@ -25,6 +25,7 @@
 #endif
 
 #include "rocksdb/db.h"
+#include "rocksdb/epoch_ordered_boundaries.h"
 #include "rocksdb/epoch_route_router.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/file_system.h"
@@ -35,11 +36,14 @@
 #include "rocksdb/route_read_table.h"
 #include "rocksdb/table.h"
 #include "rocksdb/table_properties.h"
+#include "rocksdb/versioned_hash_memtable.h"
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/epoch/epoch_engine.h"
+#include "db/memtable.h"
 #include "db/read_callback.h"
 #include "db/table_cache.h"
+#include "memory/arena.h"
 #include "table/epoch_slab/read_capsule.h"
 #include "table/multiget_context.h"
 #include "test_util/testharness.h"
@@ -292,13 +296,12 @@ void OpenFresh(const std::string& path, std::unique_ptr<DB>* db) {
   db->reset(raw);
 }
 
-// Inject at the filesystem interface actually used by the MANIFEST writer,
-// rather than changing a VersionSet/preflight Status. SST/WAL writes delegate.
+// Inject at the filesystem interface used by MANIFEST writes and WAL creation.
 class ManifestFaultFS : public FileSystemWrapper {
  public:
   enum class Fault {
     kNone, kAppend, kSync, kSyncedButError,
-    kCurrentRename, kCurrentRenamedButError
+    kCurrentRename, kCurrentRenamedButError, kCreateWal
   };
   ManifestFaultFS() : FileSystemWrapper(FileSystem::Default()) {}
   const char* Name() const override { return "ManifestFaultFS"; }
@@ -323,6 +326,10 @@ class ManifestFaultFS : public FileSystemWrapper {
   IOStatus NewWritableFile(const std::string& path, const FileOptions& options,
                           std::unique_ptr<FSWritableFile>* result,
                           IODebugContext* dbg) override {
+    if (path.size() > 4 && path.compare(path.size() - 4, 4, ".log") == 0 &&
+        Consume(Fault::kCreateWal)) {
+      return IOStatus::IOError("WAL creation filesystem fault");
+    }
     IOStatus status = target()->NewWritableFile(path, options, result, dbg);
     const auto slash = path.find_last_of('/');
     if (status.ok() && path.compare(slash == std::string::npos ? 0 : slash + 1,
@@ -1777,6 +1784,43 @@ TEST(EpochNewPathTest, BatchAtomicValuesVisible) {
   ASSERT_OK(db->Get(ReadOptions(), "b", &v)); EXPECT_EQ(v, "2");
 }
 
+TEST(EpochNewPathTest, SnapshotRangeInMemtableCoversFlushedPoint) {
+  std::unique_ptr<DB> db;
+  OpenFresh(TestPath("snapshot_mem_range"), &db);
+  const WriteOptions write;
+  ASSERT_OK(db->Put(write, "b", "old"));
+  ASSERT_OK(db->Put(write, "d", "edge"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ReadOptions before, after;
+  before.snapshot = db->GetSnapshot();
+  ASSERT_OK(db->DeleteRange(write, db->DefaultColumnFamily(), "b", "d"));
+  after.snapshot = db->GetSnapshot();
+  ASSERT_OK(db->Put(write, "b", "new"));
+
+  for (int i = 0; i < 2; ++i) {
+    std::string value;
+    ASSERT_OK(db->Get(before, "b", &value));
+    EXPECT_EQ(value, "old");
+    EXPECT_TRUE(db->Get(after, "b", &value).IsNotFound());
+    ASSERT_OK(db->Get(after, "d", &value));
+    EXPECT_EQ(value, "edge");
+    std::vector<std::string> values;
+    auto statuses = db->MultiGet(after, {Slice("b"), Slice("d")}, &values);
+    ASSERT_EQ(statuses.size(), 2U);
+    ASSERT_EQ(values.size(), 2U);
+    EXPECT_TRUE(statuses[0].IsNotFound());
+    ASSERT_OK(statuses[1]);
+    EXPECT_EQ(values[1], "edge");
+    ASSERT_OK(db->Get(ReadOptions(), "b", &value));
+    EXPECT_EQ(value, "new");
+    if (i == 0) {
+      ASSERT_OK(db->Flush(FlushOptions()));
+    }
+  }
+  db->ReleaseSnapshot(after.snapshot);
+  db->ReleaseSnapshot(before.snapshot);
+}
+
 TEST(EpochNewPathTest, RangeEndIsExclusive) {
   std::unique_ptr<DB> db; OpenFresh(TestPath("range_exclusive"), &db);
   for (const char* k : {"a", "b", "c", "d"}) ASSERT_OK(db->Put(WriteOptions(), k, k));
@@ -2289,6 +2333,86 @@ TEST(EpochNewPathTest, WalRecoveryReplaysUnflushedWrite) {
   std::string v; ASSERT_OK(db->Get(ReadOptions(), "durable", &v)); EXPECT_EQ(v, "yes");
 }
 
+// A single unflushed WAL spans several memtables when reopened with a
+// smaller buffer. Each spill has its own point files and possibly a tombstone
+// file. Check both the installed view and the next MANIFEST-only recovery.
+void CheckReplaySpills(bool fail_open) {
+  const auto path = TestPath(fail_open ? "wal_spill_retry" : "wal_multi_spill");
+  Options options = EpochOptions();
+  options.write_buffer_size = 8U << 20;
+  options.avoid_flush_during_shutdown = true;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  const WriteOptions write;
+  const ReadOptions read;
+  constexpr unsigned kRows = 4096;
+  auto key = [](unsigned i) { return "row-" + std::to_string(i); };
+  auto payload = [](unsigned i) {
+    return std::to_string(i) + std::string(144, 'a' + i % 26);
+  };
+  ASSERT_OK(db->Put(write, "erased", "before"));
+  ASSERT_OK(db->Put(write, "deleted", "before"));
+  ASSERT_OK(db->Put(write, "kept", "before"));
+  for (unsigned i = 0; i < kRows; ++i) {
+    if (i == kRows / 2) {
+      ASSERT_OK(db->DeleteRange(write, db->DefaultColumnFamily(), "e", "f"));
+      ASSERT_OK(db->Delete(write, "deleted"));
+      ASSERT_OK(db->Put(write, "kept", "after"));
+    }
+    ASSERT_OK(db->Put(write, key(i), payload(i)));
+  }
+  ASSERT_OK(db->FlushWAL(true));
+  const auto* engine_before = EpochImpl(db.get())->epoch_engine();
+  ASSERT_EQ(0U, engine_before->GetMetrics().flush_build_count);
+  db.reset();
+
+  options.create_if_missing = false;
+  options.write_buffer_size = 128U << 10;
+  if (fail_open) {
+    // Fail between replay and the recovery MANIFEST commit. No pending
+    // output marker may access DBImpl after the failed open destroys it.
+    auto fs = std::make_shared<ManifestFaultFS>();
+    auto env = NewCompositeEnv(fs);
+    Options fault_options = options;
+    fault_options.env = env.get();
+    fs->Arm(ManifestFaultFS::Fault::kCreateWal, {});
+    raw = nullptr;
+    ASSERT_TRUE(OpenEpochDB(fault_options, path, &raw).IsIOError());
+    ASSERT_EQ(nullptr, raw);
+    ASSERT_EQ(1U, fs->failures());
+  }
+  for (int pass = 0; pass < 2; ++pass) {
+    SCOPED_TRACE(pass);
+    ASSERT_OK(OpenEpochDB(options, path, &raw));
+    db.reset(raw);
+    auto* engine = EpochImpl(db.get())->epoch_engine();
+    if (pass == 0) {
+      ASSERT_GT(engine->GetMetrics().flush_build_count, 2U);
+    }
+    std::string value;
+    for (unsigned i = 0; i < kRows; ++i) {
+      ASSERT_OK(db->Get(read, key(i), &value)) << i;
+      ASSERT_EQ(payload(i), value);
+    }
+    EXPECT_TRUE(db->Get(read, "erased", &value).IsNotFound());
+    EXPECT_TRUE(db->Get(read, "deleted", &value).IsNotFound());
+    ASSERT_OK(db->Get(read, "kept", &value));
+    EXPECT_EQ("after", value);
+    db.reset();
+  }
+  ASSERT_OK(DestroyDB(path, options));
+}
+
+TEST(EpochNewPathTest, WalRecoveryPreservesEveryFlushInReplayOrder) {
+  CheckReplaySpills(false);
+}
+
+TEST(EpochNewPathTest, WalRecoveryPreservesEveryFlushAcrossOpenFailure) {
+  CheckReplaySpills(true);
+}
+
 TEST(EpochNewPathTest, ReopenAfterDeleteRange) {
   const std::string path = TestPath("reopen_range"); std::unique_ptr<DB> db; OpenFresh(path, &db);
   ASSERT_OK(db->Put(WriteOptions(), "a", "1")); ASSERT_OK(db->Put(WriteOptions(), "z", "2")); ASSERT_OK(db->Flush(FlushOptions()));
@@ -2416,6 +2540,102 @@ TEST(EpochNewPathTest, ConcurrentWritersAndRepeatedFlushDrain) {
 }
 
 
+
+TEST(EpochNewPathTest, ProvenClassCollisionContinuesAfterItsOwner) {
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 8;  // Keep four runs through reopen.
+  options.max_open_files = -1;
+  RouteReadTableOptions table;
+  table.hash_keys = {{113, 127, 131, 137}};
+  table.source_class_bits = 4;
+  options.table_factory.reset(NewRouteReadTableFactory(table));
+  const auto path = TestPath("owner_collision_suffix");
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  engine->StopCompactionThread();
+
+  epoch::ReadHashProtocol protocol;
+  protocol.cf_id = db->DefaultColumnFamily()->GetID();
+  protocol.SetKeys(table.hash_keys);
+  const epoch::ReadClassSpec spec{
+      static_cast<uint32_t>(table.hash_keys[2] ^ table.hash_keys[3]),
+      table.source_class_bits};
+  const std::string target = "test-0";
+  const auto id = protocol.Hash(target).identity();
+  std::vector<std::string> aliases, unrelated;
+  for (unsigned i = 1; i < 1024; ++i) {
+    if (aliases.size() >= 2 && unrelated.size() >= 2) break;
+    const auto key = "test-" + std::to_string(i);
+    if (spec.ClassOf(protocol.Hash(key).identity()) == spec.ClassOf(id)) {
+      aliases.push_back(key);
+    } else {
+      unrelated.push_back(key);
+    }
+  }
+  ASSERT_GE(aliases.size(), 2U);
+  ASSERT_GE(unrelated.size(), 2U);
+  for (const auto& key : {target, aliases[0], unrelated[0], unrelated[1]}) {
+    ASSERT_OK(db->Put(WriteOptions(), key, key));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  auto verify = [&] {
+    const auto image = engine->current_snapshot()->route_state(0)->read_source;
+    ASSERT_TRUE(image);
+    const auto probe = image->LookupIdentity(id);
+    ASSERT_EQ(epoch::ReadSourceProjection::Branch::kProven, probe.branch);
+    ASSERT_EQ(4U, image->canonical_sources());
+    ASSERT_EQ(2U, probe.canonical_position);
+#ifndef NDEBUG
+    auto* sync = SyncPoint::GetInstance();
+    unsigned attempts = 0;
+    sync->SetCallBack("EpochEngine::SstRead:FallbackFile",
+                      [&](void*) { ++attempts; });
+    sync->EnableProcessing();
+#endif
+    std::string v;
+    const auto found = db->Get(ReadOptions(), target, &v);
+    const auto absent = db->Get(ReadOptions(), aliases[1], &v);
+#ifndef NDEBUG
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+    // Neither collision needs to revisit the two files before the owner.
+    EXPECT_EQ(2U, attempts);
+#endif
+    EXPECT_OK(found);
+    EXPECT_TRUE(absent.IsNotFound());
+    ASSERT_OK(db->Get(ReadOptions(), target, &v));
+    EXPECT_EQ(target, v);
+    ASSERT_OK(db->Get(ReadOptions(), aliases[0], &v));
+    EXPECT_EQ(aliases[0], v);
+  };
+  verify();
+  db.reset();
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  db.reset(raw);
+  engine = EpochImpl(db.get())->epoch_engine();
+  engine->StopCompactionThread();
+  verify();
+
+  const Snapshot* history = db->GetSnapshot();
+  ASSERT_OK(db->Delete(WriteOptions(), target));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->Put(WriteOptions(), aliases[0], "new"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  std::string v;
+  EXPECT_TRUE(db->Get(ReadOptions(), target, &v).IsNotFound());
+  ReadOptions before;
+  before.snapshot = history;
+  ASSERT_OK(db->Get(before, target, &v));
+  EXPECT_EQ(target, v);
+  db->ReleaseSnapshot(history);
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
 
 TEST(EpochNewPathTest, FoldedClassCollisionsRemainReadableAfterRecovery) {
   const std::string path = TestPath("collision_rebuild");
@@ -2570,7 +2790,7 @@ TEST(EpochNewPathTest, LatestReadsUseProvenSources) {
   }
   const epoch::EpochEngineMetrics metrics = engine->GetMetrics();
   EXPECT_GT(metrics.get_source_proven - before.get_source_proven, 0U);
-  EXPECT_GT(metrics.get_authoritative_miss - before.get_authoritative_miss, 0U);
+  EXPECT_EQ(metrics.get_authoritative_miss - before.get_authoritative_miss, 16U);
   EXPECT_EQ(metrics.get_source_ordered_fallback - before.get_source_ordered_fallback, 0U);
   epoch::SetEpochGetStatsSamplingShift(10);
 }
@@ -2861,6 +3081,727 @@ std::string GaussdbIndexKey(uint32_t db_id, uint32_t table_id,
   PutFixed32(&key, table_id);
   key.append(payload);
   return key;
+}
+
+// Force all user keys into one bucket. Keep the comparator and arena alive
+// for the lifetime of the representation and its iterators.
+struct HashHistory {
+  using Cursor = std::unique_ptr<MemTableRep::Iterator>;
+  using Rows = std::vector<const char*>;
+
+  MemTable::KeyComparator cmp{InternalKeyComparator(BytewiseComparator())};
+  Arena arena;
+  std::unique_ptr<MemTableRep> rep;
+
+  explicit HashHistory(size_t buckets = 1)
+      : rep(NewVersionedHashMemTableFactory(buckets)->CreateMemTableRep(
+            cmp, &arena, nullptr, nullptr)) {}
+
+  const char* Add(const Slice& key, SequenceNumber n,
+                  ValueType type = kTypeValue) {
+    InternalKey internal(key, n, type);
+    std::string encoded;
+    PutLengthPrefixedSlice(&encoded, internal.Encode());
+    PutLengthPrefixedSlice(&encoded, type == kTypeDeletion ? "" : "v");
+    char* data;
+    auto handle = rep->Allocate(encoded.size(), &data);
+    std::memcpy(data, encoded.data(), encoded.size());
+    rep->Insert(handle);
+    return data;
+  }
+
+  Rows Visible(const Slice& key, SequenceNumber n) {
+    LookupKey query(key, n);
+    Rows result;
+    rep->Get(query, &result, [](void* dest, const char* row) {
+      static_cast<Rows*>(dest)->push_back(row);
+      return true;
+    });
+    return result;
+  }
+
+  Cursor NewCursor() { return Cursor(rep->GetIterator()); }
+
+  static Rows Forward(const Cursor& it) {
+    Rows result;
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      result.push_back(it->key());
+    }
+    return result;
+  }
+};
+
+TEST(EpochNewPathTest, VersionedHashOrderAtPartitionBoundaries) {
+  // Exercise both sides of the partition threshold, wide scatter cycles,
+  // complete prefix ties and partial groups of nonempty buckets.
+  for (size_t n : {0, 1, 15, 16, 17, 2047, 2048, 2049, 24577, 49153, 98305}) {
+    SCOPED_TRACE(n);
+    HashHistory h(131072);
+    HashHistory::Rows expected;
+    for (size_t i = 0; i < n; ++i) {
+      // Randomize the leading bits for large inputs. In the other cases
+      // some keys agree for two words, so the tie breaker matters.
+      std::string k(n == 2048 ? 16 : n <= 2049 ? 8 : 0, '\0');
+      const uint32_t tag = n <= 2049 ? static_cast<uint32_t>(i % 5)
+                               : static_cast<uint32_t>(i * 2654435761U);
+      PutFixed32(&k, tag);
+      k += std::to_string(i);
+      expected.push_back(h.Add(k, 8));
+      if (i % 7 == 0) {
+        expected.push_back(h.Add(k, 3, kTypeDeletion));
+        expected.push_back(h.Add(k, 6));
+      }
+    }
+    h.rep->MarkReadOnly();
+    std::sort(expected.begin(), expected.end(), [&](const char* a,
+                                                    const char* b) {
+      return h.cmp(a, b) < 0;
+    });
+    auto it = h.NewCursor();
+    ASSERT_EQ(HashHistory::Forward(it), expected);
+    if (expected.empty()) continue;
+    // Switch from forward traversal to seek and reverse traversal.
+    it->SeekToFirst();
+    const size_t middle = expected.size() / 2;
+    const char* key = expected[middle];
+    it->Seek(GetLengthPrefixedSlice(key), key);
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(it->key(), key);
+    for (size_t j = middle; j > 0; --j) {
+      it->Prev();
+      ASSERT_TRUE(it->Valid());
+      ASSERT_EQ(it->key(), expected[j - 1]);
+    }
+    it->Prev();
+    ASSERT_FALSE(it->Valid());
+    ASSERT_EQ(HashHistory::Forward(it), expected);
+  }
+}
+
+TEST(EpochNewPathTest, VersionedHashLookupSurvivesHeadReplacement) {
+  HashHistory h;
+  const std::string a("a\0", 2);
+  const std::string long_key(180, 'a');
+  auto first = h.Add(a, 2);
+  auto middle = h.Add(long_key, 4);
+  auto last = h.Add("a", 3);
+  auto newest = h.Add(long_key, 18);
+  auto newer = h.Add(a, 15);
+  auto between = h.Add(long_key, 7);
+  auto old = h.Add(long_key, 1);
+  auto tombstone = h.Add(long_key, 7, kTypeDeletion);
+  using Rows = HashHistory::Rows;
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass) h.rep->MarkReadOnly();
+    EXPECT_EQ((Rows{newer, first}), h.Visible(a, 15));
+    EXPECT_EQ((Rows{last}), h.Visible("a", 15));
+    EXPECT_EQ((Rows{newest, tombstone, between, middle, old}),
+              h.Visible(long_key, 18));
+    EXPECT_EQ((Rows{tombstone, between, middle, old}), h.Visible(long_key, 7));
+    EXPECT_EQ((Rows{middle, old}), h.Visible(long_key, 6));
+    EXPECT_TRUE(h.Visible(long_key, 0).empty());
+    EXPECT_TRUE(h.Visible("other", 42).empty());
+    EXPECT_TRUE(h.rep->Contains(between));
+    EXPECT_TRUE(h.rep->Contains(tombstone));
+  }
+}
+
+TEST(EpochNewPathTest, VersionedHashFrozenCursorPreservesTiedPosition) {
+  HashHistory h;
+  auto b = h.Add("b", 5);
+  auto c = h.Add("c", 4);
+  auto a = h.Add("a", 3);
+  // The internal memtable comparator does not break a sequence tie by type.
+  auto del = h.Add("b", 5, kTypeDeletion);
+  h.rep->MarkReadOnly();
+  auto it = h.NewCursor();
+  EXPECT_FALSE(it->Valid());
+  it->SeekToFirst();
+  it->Next();
+  it->Next();
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(b, it->key());
+  it->Prev();
+  ASSERT_TRUE(it->Valid());
+  EXPECT_EQ(del, it->key());
+  it->Prev();
+  ASSERT_TRUE(it->Valid());
+  EXPECT_EQ(a, it->key());
+  it->Prev();
+  EXPECT_FALSE(it->Valid());
+  auto seek = h.NewCursor();
+  seek->Seek(GetLengthPrefixedSlice(b), b);
+  ASSERT_TRUE(seek->Valid());
+  EXPECT_EQ(del, seek->key());
+  auto before = h.NewCursor();
+  before->SeekForPrev(InternalKey("bb", 1, kTypeValue).Encode(), nullptr);
+  ASSERT_TRUE(before->Valid());
+  EXPECT_EQ(b, before->key());
+  auto reverse = h.NewCursor();
+  reverse->SeekToLast();
+  ASSERT_TRUE(reverse->Valid());
+  EXPECT_EQ(c, reverse->key());
+  EXPECT_EQ((HashHistory::Rows{a, del, b, c}), h.Forward(it));
+}
+
+TEST(EpochNewPathTest, VersionedHashMutableCursorRetainsCapturedRows) {
+  HashHistory h;
+  auto empty = h.NewCursor();
+  auto first = h.Add("k", 2);
+  auto last = h.Add("k", 8);
+  auto captured = h.NewCursor();
+  auto between = h.Add("k", 4);
+  auto head = h.Add("k", 9);
+  auto other = h.Add("z", 3);
+  h.rep->MarkReadOnly();
+  EXPECT_TRUE(h.Forward(empty).empty());
+  EXPECT_EQ((HashHistory::Rows{last, first}), h.Forward(captured));
+  auto frozen = h.NewCursor();
+  const HashHistory::Rows expected{head, last, between, first, other};
+  EXPECT_EQ(expected, h.Forward(frozen));
+  EXPECT_EQ(expected, h.Forward(frozen));
+  frozen->SeekForPrev(InternalKey("a", 1, kTypeValue).Encode(), nullptr);
+  EXPECT_FALSE(frozen->Valid());
+  frozen->SeekForPrev(InternalKey("zz", 1, kTypeValue).Encode(), nullptr);
+  ASSERT_TRUE(frozen->Valid());
+  EXPECT_EQ(other, frozen->key());
+}
+
+TEST(EpochNewPathTest, VersionedHashFactoryRejectsIncompatibleOptions) {
+  Options options = EpochOptions();
+  options.allow_concurrent_memtable_write = false;
+  for (size_t n : {0u, 3u, 4096u, 1u << 27}) {
+    auto invalid = NewVersionedHashMemTableFactory(n);
+    ASSERT_TRUE(invalid->ValidateOptions(options, options).IsInvalidArgument());
+  }
+  auto factory = NewVersionedHashMemTableFactory(128);
+  ASSERT_OK(factory->ValidateOptions(options, options));
+  for (int i = 0; i < 4; ++i) {
+    Options bad = options;
+    bad.memtable_factory = factory;
+    if (i == 0) bad.comparator = ReverseBytewiseComparator();
+    if (i == 1) bad.allow_concurrent_memtable_write = true;
+    if (i == 2) bad.unordered_write = true;
+    if (i == 3) bad.inplace_update_support = true;
+    ASSERT_TRUE(factory->ValidateOptions(bad, bad).IsInvalidArgument());
+    DB* raw = nullptr;
+    Status s = OpenEpochDB(bad, TestPath("bad_hash"), &raw);
+    std::unique_ptr<DB> db(raw);
+    EXPECT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  }
+}
+
+TEST(EpochNewPathTest, VersionedHashFlushPreservesHistories) {
+  Options opts = EpochOptions();
+  opts.allow_concurrent_memtable_write = false;
+  opts.write_buffer_size = 2U << 20;
+  opts.epoch_slab_options.target_file_size = 128U << 10;
+  opts.memtable_factory = NewVersionedHashMemTableFactory(512);
+  const std::string path = TestPath("versioned_hash");
+  ASSERT_OK(DestroyDB(path, opts));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(opts, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  const WriteOptions w;
+  const std::string prefix("scope\0k/", 8);
+  auto key = [&](size_t i) { return prefix + char(i >> 8) + char(i & 255); };
+  using Values = std::map<std::string, std::string>;
+  Values first;
+  // Include keys with the same padded first and second words. The
+  // comparison inside a bin must resolve them in full bytewise order.
+  for (auto& k : {prefix, prefix + std::string(1, '\0'),
+                  prefix + std::string(180, 'z')}) {
+    first[k] = "boundary";
+    ASSERT_OK(db->Put(w, k, first[k]));
+  }
+  for (size_t i = 0; i < 4096; ++i) {
+    const auto k = key((i * 173) % 4096);
+    first[k] = "v" + std::to_string(i);
+    ASSERT_OK(db->Put(w, k, first[k]));
+  }
+  ReadOptions before;
+  before.snapshot = db->GetSnapshot();
+  Values next = first;
+  for (size_t i = 0; i < 4096; i += 3) {
+    const auto k = key(i);
+    ASSERT_OK(db->Delete(w, k));
+    next.erase(k);
+    if (i % 2 == 0) {
+      next[k] = "live" + std::to_string(i);
+      ASSERT_OK(db->Put(w, k, next[k]));
+    }
+  }
+  ASSERT_OK(
+      db->DeleteRange(w, db->DefaultColumnFamily(), key(1024), key(2048)));
+  next.erase(next.lower_bound(key(1024)), next.lower_bound(key(2048)));
+  ASSERT_OK(db->Put(w, key(1500), "revived"));
+  next[key(1500)] = "revived";
+  auto verify = [&](const ReadOptions& ro, const Values& expected) {
+    std::string v;
+    for (const auto& k :
+         {prefix, key(0), key(3), key(1024), key(1500), key(2048), key(4095)}) {
+      auto s = db->Get(ro, k, &v);
+      auto p = expected.find(k);
+      if (p == expected.end()) {
+        ASSERT_TRUE(s.IsNotFound()) << s.ToString();
+      } else {
+        ASSERT_OK(s);
+        ASSERT_EQ(p->second, v);
+      }
+    }
+    std::unique_ptr<Iterator> it(db->NewIterator(ro));
+    it->SeekToFirst();
+    for (const auto& p : expected) {
+      ASSERT_TRUE(it->Valid());
+      ASSERT_EQ(it->key().ToString(), p.first);
+      ASSERT_EQ(it->value().ToString(), p.second);
+      it->Next();
+    }
+    ASSERT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+    it->SeekToLast();
+    for (auto p = expected.rbegin(); p != expected.rend(); ++p) {
+      ASSERT_TRUE(it->Valid());
+      ASSERT_EQ(it->key().ToString(), p->first);
+      ASSERT_EQ(it->value().ToString(), p->second);
+      it->Prev();
+    }
+    ASSERT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+    it->SeekForPrev(key(1499));
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(it->key().ToString(),
+              std::prev(expected.upper_bound(key(1499)))->first);
+    ASSERT_OK(it->status());
+  };
+  verify(before, first);
+  verify(ReadOptions(), next);
+  ASSERT_OK(db->Flush(FlushOptions()));
+  verify(before, first);
+  verify(ReadOptions(), next);
+  db->ReleaseSnapshot(before.snapshot);
+  before.snapshot = nullptr;
+  ASSERT_OK(db->Put(w, key(1300), "after flush"));
+  next[key(1300)] = "after flush";
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(EpochImpl(db.get())->epoch_engine()->WaitForCompactionDrain(15000));
+  verify(ReadOptions(), next);
+  db.reset();
+  // The same files can be opened with the standard skip list.
+  opts.memtable_factory = std::make_shared<SkipListFactory>();
+  ASSERT_OK(OpenEpochDB(opts, path, &raw));
+  db.reset(raw);
+  verify(ReadOptions(), next);
+  db.reset();
+  ASSERT_OK(DestroyDB(path, opts));
+}
+
+TEST(EpochNewPathTest, OrderedBoundariesMatchPhysicalRangesAndReopen) {
+  Options options = EpochOptions();
+  auto& layout = options.epoch_slab_options;
+  layout.fanout = 2;
+  layout.non_bottom_stages = 3;
+  layout.ordered_prefix_bytes = 0;
+  layout.path_assignment_mode = PathAssignmentMode::kOrderedPrefix;
+  const std::string prefix = "shared-prefix:";
+  const std::vector<std::string> splits{
+      prefix + "b", prefix + "b" + std::string(1, '\0'), prefix + "d"};
+  ASSERT_OK(NewOrderedBoundaryRouter(splits, &layout.route_router));
+  epoch::PartitionMap map;
+  ASSERT_OK(epoch::PartitionMap::Create(layout, &map));
+  EXPECT_EQ(4U, map.BottomRangeCount());
+  EXPECT_EQ(splits[1], map.StageRange(1, 0).largest_exclusive);
+  EXPECT_EQ(splits[1], map.StageRange(1, 1).smallest);
+  uint64_t route = 0;
+  EXPECT_FALSE(map.SingleRouteRange(splits[0], splits[2], &route));
+  const std::vector<std::string> keys{
+      "a", prefix + "a", splits[0], splits[1], prefix + "c", splits[2], "z"};
+  const unsigned routes[]{0, 0, 1, 2, 2, 3, 3};
+  std::string encoded;
+  map.Encode(&encoded);
+  epoch::PartitionMap decoded;
+  ASSERT_OK(epoch::PartitionMap::Decode(encoded, &decoded));
+  for (size_t i = 0; i < keys.size(); ++i) {
+    EXPECT_EQ(routes[i], map.AssignBottom(keys[i]));
+    EXPECT_EQ(routes[i], decoded.AssignBottom(keys[i]));
+    const auto& range = map.BottomRange(routes[i]);
+    if (range.has_smallest) {
+      EXPECT_LE(range.smallest, keys[i]);
+    }
+    if (range.has_largest) {
+      EXPECT_LT(keys[i], range.largest_exclusive);
+    }
+  }
+  std::string roundtrip;
+  decoded.Encode(&roundtrip);
+  EXPECT_EQ(encoded, roundtrip);
+  encoded.back() ^= 1;
+  EXPECT_TRUE(epoch::PartitionMap::Decode(encoded, &decoded).IsCorruption());
+
+  const std::string path = TestPath("ordered_boundaries");
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  const WriteOptions write;
+  for (int j = 0; j < 12; ++j) {
+    for (const auto& key : keys) {
+      ASSERT_OK(db->Put(write, key, std::to_string(j) + key));
+    }
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  ASSERT_OK(engine->WaitForCompactionDrain(15000));
+  ReadOptions old;
+  old.snapshot = db->GetSnapshot();
+  ASSERT_OK(db->DeleteRange(write, db->DefaultColumnFamily(), splits[0],
+                            splits[2]));
+  ASSERT_OK(db->Put(write, splits[1], "new"));
+  const auto check = [&](const ReadOptions& read, bool historical) {
+    std::vector<std::string> visible;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      std::string value;
+      Status s = db->Get(read, keys[i], &value);
+      if (!historical && (i == 2 || i == 4)) {
+        EXPECT_TRUE(s.IsNotFound()) << s.ToString();
+        continue;
+      }
+      EXPECT_OK(s);
+      EXPECT_EQ(!historical && i == 3 ? "new" : "11" + keys[i], value);
+      visible.push_back(keys[i]);
+    }
+    std::unique_ptr<Iterator> it(db->NewIterator(read));
+    it->SeekToFirst();
+    for (const auto& key : visible) {
+      ASSERT_TRUE(it->Valid());
+      EXPECT_EQ(key, it->key().ToString());
+      it->Next();
+    }
+    EXPECT_FALSE(it->Valid());
+    EXPECT_OK(it->status());
+    it->SeekToLast();
+    for (auto i = visible.rbegin(); i != visible.rend(); ++i) {
+      ASSERT_TRUE(it->Valid());
+      EXPECT_EQ(*i, it->key().ToString());
+      it->Prev();
+    }
+    EXPECT_FALSE(it->Valid());
+    EXPECT_OK(it->status());
+  };
+  check(old, true);
+  check(ReadOptions(), false);
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(engine->WaitForCompactionDrain(15000));
+  check(old, true);
+  check(ReadOptions(), false);
+  db->ReleaseSnapshot(old.snapshot);
+  db.reset();
+  raw = nullptr;
+  options.create_if_missing = false;
+  ASSERT_OK(NewOrderedBoundaryRouter(splits, &layout.route_router));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  db.reset(raw);
+  check(ReadOptions(), false);
+  db.reset();
+  raw = nullptr;
+  auto other = splits;
+  other.back() += "x";
+  ASSERT_OK(NewOrderedBoundaryRouter(other, &layout.route_router));
+  ASSERT_NOK(OpenEpochDB(options, path, &raw));
+  layout.route_router = NewGaussdbRouteRouter();
+  ASSERT_NOK(OpenEpochDB(options, path, &raw));
+}
+
+TEST(EpochNewPathTest, OrderedBoundariesValidateInputsAndOrdinalKeys) {
+  auto opts = EpochOptions().epoch_slab_options;
+  opts.fanout = 4;
+  opts.non_bottom_stages = 2;
+  opts.path_assignment_mode = PathAssignmentMode::kOrderedPrefix;
+  opts.ordered_prefix_bytes = 0;
+  auto& router = opts.route_router;
+  EXPECT_NOK(NewOrderedBoundaryRouter({"a", "a", "b"}, &router));
+  EXPECT_NOK(NewOrderedBoundaryRouter({"a", "c", "b"}, &router));
+  EXPECT_NOK(NewOrderedBoundaryRouter({"", "a", "b"}, &router));
+  EXPECT_NOK(NewOrderedBoundaryRouter({"a", "b", "c"}, nullptr));
+  epoch::PartitionMap map;
+  ASSERT_OK(NewOrderedBoundaryRouter({"a", "b"}, &router));
+  EXPECT_NOK(epoch::PartitionMap::Create(opts, &map));
+  ASSERT_OK(NewOrderedBoundaryRouter({"a", "b", "c", "d"}, &router));
+  EXPECT_NOK(epoch::PartitionMap::Create(opts, &map));
+  ASSERT_OK(NewOrderedBoundaryRouter({"\1", "\2", "\3"}, &router));
+  ASSERT_OK(epoch::PartitionMap::Create(opts, &map));
+  epoch::PathAllocator allocator(&map);
+  EXPECT_NOK(allocator.ValidateComparator(*ReverseBytewiseComparator()));
+  EXPECT_OK(allocator.ValidateComparator(*BytewiseComparator()));
+  std::string wire;
+  map.Encode(&wire);
+  epoch::PartitionMap decoded;
+  ASSERT_OK(epoch::PartitionMap::Decode(wire, &decoded));
+  for (int i = 0; i < 256; ++i) {
+    const std::string key(1, static_cast<char>(i));
+    EXPECT_EQ(std::min(i, 3), static_cast<int>(map.AssignBottom(key)));
+    EXPECT_EQ(map.AssignBottom(key), decoded.AssignBottom(key));
+  }
+  opts.ordered_prefix_bytes = 1;
+  EXPECT_NOK(epoch::PartitionMap::Create(opts, &map));
+  opts.ordered_prefix_bytes = 0;
+  opts.path_assignment_mode = PathAssignmentMode::kHash;
+  EXPECT_NOK(epoch::PartitionMap::Create(opts, &map));
+}
+
+TEST(EpochNewPathTest, MissingPointCountedOnceAcrossBottomBounds) {
+  Options opts = EpochOptions();
+  opts.epoch_slab_options.route_router = NewGaussdbRouteRouter();
+  opts.epoch_slab_options.fanout = 2;
+  const std::string path = TestPath("count_bottom_misses");
+  ASSERT_OK(DestroyDB(path, opts));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(opts, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  const auto key = [](char c) {
+    return GaussdbIndexKey(1, 5, std::string(1, c));
+  };
+  for (int j = 0; j < 4; ++j) {
+    ASSERT_OK(db->Put(WriteOptions(), key('b'), "left"));
+    ASSERT_OK(db->Put(WriteOptions(), key('d'), "right"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  ASSERT_EQ(1U, engine->current_snapshot()->BottomFiles(0).size());
+  struct SamplingGuard {
+    SamplingGuard() { epoch::SetEpochGetStatsSamplingShift(0); }
+    ~SamplingGuard() { epoch::SetEpochGetStatsSamplingShift(10); }
+  } guard;
+  std::string value;
+  for (char c : {'a', 'c', 'e'}) {
+    const auto before = engine->GetMetrics();
+    ASSERT_TRUE(db->Get(ReadOptions(), key(c), &value).IsNotFound());
+    const auto after = engine->GetMetrics();
+    EXPECT_EQ(1U, after.get_authoritative_miss - before.get_authoritative_miss);
+    EXPECT_EQ(c == 'c' ? 1U : 0U,
+              after.get_bottom_sst_probes - before.get_bottom_sst_probes);
+  }
+
+  // A repeated path should sample both its probe and its final result.
+  epoch::SetEpochGetStatsSamplingShift(4);
+  const auto before = engine->GetMetrics();
+  for (int i = 0; i < 4096; ++i) {
+    ASSERT_TRUE(db->Get(ReadOptions(), key('c'), &value).IsNotFound());
+  }
+  const auto after = engine->GetMetrics();
+  for (auto n : {after.get_authoritative_miss - before.get_authoritative_miss,
+                 after.get_bottom_sst_probes - before.get_bottom_sst_probes}) {
+    EXPECT_GE(n, 3900U);
+    EXPECT_LE(n, 4300U);
+  }
+}
+
+TEST(EpochNewPathTest, UnboundedScanPreservesOverlappingVersionsAndSeeks) {
+  Options opts = EpochOptions();
+  opts.epoch_slab_options.route_router = NewGaussdbRouteRouter();
+  opts.epoch_slab_options.fanout = 2;
+  opts.write_buffer_size = 1 << 20;
+  opts.target_file_size_base = 16 << 10;
+  opts.epoch_slab_options.target_file_size = opts.target_file_size_base;
+  const std::string path = TestPath("grouped_scan");
+  ASSERT_OK(DestroyDB(path, opts));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(opts, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  const WriteOptions write;
+  const auto key = [](int i) {
+    return GaussdbIndexKey(1, 5, std::to_string(10000 + i));
+  };
+
+  // First build disjoint bottom files. A new file then overlaps them,
+  // including the extrema of the original key space.
+  for (int j = 0; j < 4; ++j) {
+    for (int i = 0; i < 512; ++i) {
+      ASSERT_OK(db->Put(write, key(i), std::string(200, 'a' + j)));
+    }
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  ASSERT_GE(engine->current_snapshot()->BottomFiles(0).size(), 2U);
+  const auto* snap = db->GetSnapshot();
+  ASSERT_NE(snap, nullptr);
+  for (int i = 0; i < 512; ++i) {
+    if (i % 7 == 0) {
+      ASSERT_OK(db->Delete(write, key(i)));
+    } else if (i % 3 == 0) {
+      ASSERT_OK(db->Put(write, key(i), "new"));
+    }
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  ASSERT_OK(db->DeleteRange(write, db->DefaultColumnFamily(), key(79),
+                            key(361)));
+  ASSERT_OK(db->Put(write, key(151), "later"));
+
+  auto verify = [&](bool historical, bool ignore, bool expect_grouped) {
+    ReadOptions ro;
+    ro.snapshot = historical ? snap : nullptr;
+    ro.ignore_range_deletions = ignore;
+    ReadOptions eager = ro;
+    eager.table_filter = [](const TableProperties&) { return true; };
+#ifndef NDEBUG
+    auto* sync = SyncPoint::GetInstance();
+    int plans = 0;
+    sync->SetCallBack("DBImpl::NewInternalIterator:EpochScanGroups",
+                      [&](void*) { ++plans; });
+    sync->EnableProcessing();
+#else
+    (void)expect_grouped;
+#endif
+    std::unique_ptr<Iterator> it(db->NewIterator(ro));
+    std::unique_ptr<Iterator> reference(db->NewIterator(eager));
+#ifndef NDEBUG
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+    EXPECT_EQ(expect_grouped ? 1 : 0, plans);
+#endif
+    auto compare = [&](int i) {
+      for (Iterator* cursor : {it.get(), reference.get()}) {
+        ASSERT_OK(cursor->status());
+        ASSERT_TRUE(cursor->Valid()) << i;
+        ASSERT_EQ(key(i), cursor->key().ToString());
+        const std::string value =
+            !historical && i == 151 ? "later" :
+            !historical && i % 3 == 0 ? "new" : std::string(200, 'd');
+        ASSERT_EQ(value, cursor->value().ToString()) << i;
+      }
+    };
+    std::vector<int> rows;
+    for (int i = 0; i < 512; ++i) {
+      if (historical || i == 151 ||
+          (i % 7 != 0 && (ignore || i < 79 || i >= 361))) {
+        rows.push_back(i);
+      }
+    }
+    it->SeekToFirst();
+    reference->SeekToFirst();
+    for (int i : rows) {
+      ASSERT_NO_FATAL_FAILURE(compare(i));
+      it->Next();
+      reference->Next();
+    }
+    ASSERT_FALSE(it->Valid());
+    ASSERT_FALSE(reference->Valid());
+    ASSERT_OK(it->status());
+    ASSERT_OK(reference->status());
+
+    it->SeekToLast();
+    reference->SeekToLast();
+    for (auto p = rows.rbegin(); p != rows.rend(); ++p) {
+      ASSERT_NO_FATAL_FAILURE(compare(*p));
+      it->Prev();
+      reference->Prev();
+    }
+    ASSERT_FALSE(it->Valid());
+    ASSERT_FALSE(reference->Valid());
+    ASSERT_OK(it->status());
+    ASSERT_OK(reference->status());
+
+    for (int i : {0, 63, 79, 105, 150, 151, 152, 360, 361, 400, 511, 512}) {
+      const auto next = std::lower_bound(rows.begin(), rows.end(), i);
+      it->Seek(key(i));
+      reference->Seek(key(i));
+      if (next == rows.end()) {
+        EXPECT_FALSE(it->Valid());
+        EXPECT_FALSE(reference->Valid());
+      } else {
+        ASSERT_NO_FATAL_FAILURE(compare(*next));
+        if (next != rows.begin()) {
+          it->Prev();
+          reference->Prev();
+          ASSERT_NO_FATAL_FAILURE(compare(*(next - 1)));
+          it->Next();
+          reference->Next();
+          ASSERT_NO_FATAL_FAILURE(compare(*next));
+        }
+      }
+      const auto prev = std::upper_bound(rows.begin(), rows.end(), i);
+      it->SeekForPrev(key(i));
+      reference->SeekForPrev(key(i));
+      if (prev == rows.begin()) {
+        EXPECT_FALSE(it->Valid());
+        EXPECT_FALSE(reference->Valid());
+      } else {
+        ASSERT_NO_FATAL_FAILURE(compare(*(prev - 1)));
+      }
+      ASSERT_OK(it->status());
+      ASSERT_OK(reference->status());
+    }
+  };
+  verify(true, false, true);
+  verify(false, false, true);
+  verify(false, true, true);
+  db->ReleaseSnapshot(snap);
+  // Flushing the range places it in the separate SST lane. That layout
+  // still uses the eager plan and the outer range visibility wrapper.
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  verify(false, false, false);
+}
+
+TEST(EpochNewPathTest, LazyBottomKeepsMemtableRangeSlot) {
+  Options opts = EpochOptions();
+  opts.epoch_slab_options.route_router = NewGaussdbRouteRouter();
+  opts.epoch_slab_options.fanout = 2;
+  opts.write_buffer_size = 1 << 20;
+  opts.target_file_size_base = 16 << 10;
+  opts.epoch_slab_options.target_file_size = opts.target_file_size_base;
+  const std::string path = TestPath("lazy_bottom_range_slot");
+  ASSERT_OK(DestroyDB(path, opts));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(opts, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  const WriteOptions write;
+  const auto key = [](int i) {
+    return GaussdbIndexKey(1, 5, std::to_string(10000 + i));
+  };
+  // The half-open bounds select one route and span multiple bottom files.
+  for (int j = 0; j < 4; ++j) {
+    for (int i = 0; i < 512; ++i) {
+      ASSERT_OK(db->Put(write, key(i), std::string(200, 'a' + j)));
+    }
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  ASSERT_GE(engine->current_snapshot()->BottomFiles(0).size(), 2U);
+  ASSERT_OK(db->DeleteRange(write, db->DefaultColumnFamily(), key(64), key(384)));
+  const std::string from = key(0), through = key(512);
+  const Slice lower(from), upper(through);
+  const auto start = engine->GetMetrics().route_local_iter;
+  for (bool ignore : {false, true}) {
+    ReadOptions ro;
+    ro.iterate_lower_bound = &lower;
+    ro.iterate_upper_bound = &upper;
+    ro.ignore_range_deletions = ignore;
+    std::unique_ptr<Iterator> it(db->NewIterator(ro));
+    it->SeekToFirst();
+    for (int i = 0; i < 512; ++i) {
+      if (!ignore && 64 <= i && i < 384) continue;
+      ASSERT_TRUE(it->Valid()) << i;
+      ASSERT_EQ(key(i), it->key().ToString());
+      it->Next();
+    }
+    EXPECT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+    it->SeekToLast();
+    for (int i = 511; i >= 0; --i) {
+      if (!ignore && 64 <= i && i < 384) continue;
+      ASSERT_TRUE(it->Valid()) << i;
+      ASSERT_EQ(key(i), it->key().ToString());
+      it->Prev();
+    }
+    EXPECT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+  }
+  EXPECT_GT(engine->GetMetrics().route_local_iter, start);
 }
 
 TEST(EpochNewPathTest, UniformRouteArithmeticMatchesWideReference) {

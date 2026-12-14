@@ -1996,7 +1996,14 @@ void Version::AddLazyLevelIterator(
       TableReaderCaller::kUserIterator, IsFilterSkipped(level), level,
       /*range_del_agg=*/nullptr, /*compaction_boundaries=*/nullptr,
       allow_unprepared_value, /*range_tombstone_iter_ptr_=*/nullptr);
-  merge_iter_builder->AddIterator(level_iter);
+  // Epoch SST ranges are handled by the outer visibility wrapper. A
+  // memtable can still provide a range iterator, so the merge builder
+  // needs a matching empty range slot for this point-only child.
+  if (read_options.ignore_range_deletions) {
+    merge_iter_builder->AddIterator(level_iter);
+  } else {
+    merge_iter_builder->AddPointAndTombstoneIterator(level_iter, nullptr);
+  }
 }
 
 void Version::AddIteratorsForLevel(const ReadOptions& read_options,
