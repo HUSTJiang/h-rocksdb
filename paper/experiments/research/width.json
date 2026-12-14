@@ -1,0 +1,20 @@
+{
+  "binary": "4a0885524ad0bd251f28010c9906636d8bd03b518ce0b4c918ab146a012dc2bf",
+  "census": "2ea1f7e3c1e766ea8ee3438f93f221c55ec2087b1d6996e0c3ddf9bc54272915",
+  "compiler": "13.3.0",
+  "csv": "c63062b56cc01d129636e582eaeb53a2d465d1875f15f0cbec16ee6eb8ac0ec9",
+  "driver": "f3a60844776e2b80200bce929e5b5eeb8e581d8f77d74521abf0dc7377ecd32e",
+  "flags": [
+    "-std=c++17",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-pthread",
+    "-fno-rtti",
+    "-DROCKSDB_PLATFORM_POSIX",
+    "-DROCKSDB_LIB_IO_POSIX",
+    "-DOS_LINUX"
+  ],
+  "library": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024"
+}

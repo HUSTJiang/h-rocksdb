@@ -1,0 +1,26 @@
+{
+  "route": {
+    "raw_log": "TABLE RouteReadTable restart=4 cache_mib=0\nTABLE RouteReadTable restart=4 cache_mib=0\nTABLE RouteReadTable restart=4 cache_mib=0\nRESULT records=1000000 initial_sst=1039882520 final_sst=1106564719 seconds=52.7312 inclusive_seconds=190.678 read_bytes=3011010560 write_bytes=8300367872 drain_read_bytes=2757021696 drain_write_bytes=6663503872P99 overflow\n",
+    "exit": {
+      "code": 2,
+      "scope_seconds": 228.7629524670774,
+      "peak_bytes": 2147483648,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    },
+    "exe_sha256": "9dd6e56fa649bfdc2436d0413229cc90b8ce0400a6abc5c6c22001ef39c5ba3a"
+  },
+  "upstream": {
+    "raw_log": "TABLE BlockBasedTable restart=16 cache_mib=64\nTABLE BlockBasedTable restart=16 cache_mib=64\nTABLE BlockBasedTable restart=16 cache_mib=64\nRESULT records=1000000 initial_sst=1043060062 final_sst=1335023428 seconds=39.6254 inclusive_seconds=40.489 read_bytes=151552 write_bytes=9232564224 drain_read_bytes=4096 drain_write_bytes=106528768 read=2098435 read_p99=43 update=2095869 update_p99=256\nTRACE 0 14755527503994197912\nTRACE 1 9321236605899029392\nTRACE 2 16897678457104778233\nTRACE 3 13879699829603740466\nTRACE 4 10138825789957378355\nTRACE 5 1622343521292194779\nTRACE 6 16739112188830006315\nTRACE 7 13423183087994593410\n",
+    "exit": {
+      "code": 0,
+      "scope_seconds": 66.77994097198825,
+      "peak_bytes": 1607323648,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    },
+    "exe_sha256": "c463c05aee457bd99bca09c13c9bdd9b8c5dc48cbff69a997c50c441853cef4c"
+  }
+}

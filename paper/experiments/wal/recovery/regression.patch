@@ -1,0 +1,67 @@
+--- a/db/epoch/epoch_new_path_test.cc
++++ b/db/epoch/epoch_new_path_test.cc
+@@ -2326,6 +2326,64 @@
+   std::string v; ASSERT_OK(db->Get(ReadOptions(), "durable", &v)); EXPECT_EQ(v, "yes");
+ }
+ 
++// A single unflushed WAL spans several memtables when reopened with a
++// smaller buffer. Each spill has its own point files and possibly a tombstone
++// file. Check both the installed view and the next MANIFEST-only recovery.
++TEST(EpochNewPathTest, WalRecoveryPreservesEveryFlushInReplayOrder) {
++  const auto path = TestPath("wal_multi_spill");
++  Options options = EpochOptions();
++  options.write_buffer_size = 8U << 20;
++  options.avoid_flush_during_shutdown = true;
++  ASSERT_OK(DestroyDB(path, options));
++  DB* raw = nullptr;
++  ASSERT_OK(OpenEpochDB(options, path, &raw));
++  std::unique_ptr<DB> db(raw);
++  const WriteOptions write;
++  const ReadOptions read;
++  constexpr unsigned kRows = 4096;
++  auto key = [](unsigned i) { return "row-" + std::to_string(i); };
++  auto payload = [](unsigned i) {
++    return std::to_string(i) + std::string(144, 'a' + i % 26);
++  };
++  ASSERT_OK(db->Put(write, "erased", "before"));
++  ASSERT_OK(db->Put(write, "deleted", "before"));
++  ASSERT_OK(db->Put(write, "kept", "before"));
++  for (unsigned i = 0; i < kRows; ++i) {
++    if (i == kRows / 2) {
++      ASSERT_OK(db->DeleteRange(write, db->DefaultColumnFamily(), "e", "f"));
++      ASSERT_OK(db->Delete(write, "deleted"));
++      ASSERT_OK(db->Put(write, "kept", "after"));
++    }
++    ASSERT_OK(db->Put(write, key(i), payload(i)));
++  }
++  ASSERT_OK(db->FlushWAL(true));
++  ASSERT_EQ(0U, EpochImpl(db.get())->epoch_engine()->GetMetrics().flush_build_count);
++  db.reset();
++
++  options.create_if_missing = false;
++  options.write_buffer_size = 128U << 10;
++  for (int pass = 0; pass < 2; ++pass) {
++    SCOPED_TRACE(pass);
++    ASSERT_OK(OpenEpochDB(options, path, &raw));
++    db.reset(raw);
++    auto* engine = EpochImpl(db.get())->epoch_engine();
++    if (pass == 0) {
++      ASSERT_GT(engine->GetMetrics().flush_build_count, 2U);
++    }
++    std::string value;
++    for (unsigned i = 0; i < kRows; ++i) {
++      ASSERT_OK(db->Get(read, key(i), &value)) << i;
++      ASSERT_EQ(payload(i), value);
++    }
++    EXPECT_TRUE(db->Get(read, "erased", &value).IsNotFound());
++    EXPECT_TRUE(db->Get(read, "deleted", &value).IsNotFound());
++    ASSERT_OK(db->Get(read, "kept", &value));
++    EXPECT_EQ("after", value);
++    db.reset();
++  }
++  ASSERT_OK(DestroyDB(path, options));
++}
++
+ TEST(EpochNewPathTest, ReopenAfterDeleteRange) {
+   const std::string path = TestPath("reopen_range"); std::unique_ptr<DB> db; OpenFresh(path, &db);
+   ASSERT_OK(db->Put(WriteOptions(), "a", "1")); ASSERT_OK(db->Put(WriteOptions(), "z", "2")); ASSERT_OK(db->Flush(FlushOptions()));

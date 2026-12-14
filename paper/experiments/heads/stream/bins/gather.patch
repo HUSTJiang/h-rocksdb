@@ -1,0 +1,37 @@
+--- a/memtable/versioned_hash_memtable.cc
++++ b/memtable/versioned_hash_memtable.cc
+@@ -184,12 +184,31 @@
+     explicit Cursor(const Rep& rep) : cmp_(rep.cmp_) {
+       const bool frozen = rep.read_only_.load(std::memory_order_acquire);
+       heads_.reserve(rep.distinct_.load(std::memory_order_relaxed));
++      auto append = [&](Revision* head) {
++        for (auto* p = head; p; p = p->next_key.load(std::memory_order_acquire)) {
++          heads_.emplace_back(p);
++        }
++      };
++      // A sealed table has stable chains. Touch the next group of nonempty
++      // buckets before following any of their links into the arena.
++      constexpr size_t kBatch = 16;
++      Revision* pending[kBatch];
++      size_t queued = 0;
+       for (size_t i = 0; i < rep.buckets_; ++i) {
+-        auto* g = rep.heads_[i].load(std::memory_order_acquire);
+-        for (; g; g = g->next_key.load(std::memory_order_acquire)) {
+-          heads_.emplace_back(g);
++        auto* head = rep.heads_[i].load(std::memory_order_acquire);
++        if (!head) continue;
++        if (!frozen) {
++          append(head);
++          continue;
++        }
++        PREFETCH(head, 0, 1);
++        pending[queued++] = head;
++        if (queued == kBatch) {
++          for (auto* p : pending) append(p);
++          queued = 0;
+         }
+       }
++      for (size_t i = 0; i < queued; ++i) append(pending[i]);
+       Sort(
+           heads_, [](const Head& h) { return User(h.row->data()); },
+           [this](Head a, Head b) {

@@ -1,0 +1,52 @@
+--- a/core/core_workload.h
++++ b/core/core_workload.h
+@@ -213,17 +213,14 @@
+ }
+ 
+ inline std::string CoreWorkload::BuildKeyName(uint64_t key_num) {
+-  if (!ordered_inserts_) {
+-    key_num = utils::Hash(key_num);
+-  }
+-  const std::string prefix = "user";
+-  const std::string suffix = std::to_string(key_num);
+-  if (key_length_ <= prefix.size() + suffix.size()) {
+-    return prefix + suffix;
+-  }
+-  return prefix +
+-         std::string(key_length_ - prefix.size() - suffix.size(), '0') +
+-         suffix;
++  if (key_length_ < 16) throw std::runtime_error("binary keys require 16+ bytes");
++  const uint64_t hashed = ordered_inserts_ ? key_num : utils::Hash(key_num);
++  std::string encoded(key_length_, '0');
++  for (int i = 0; i < 8; ++i) {
++    encoded[i] = static_cast<char>(hashed >> (8*i));
++    encoded[8+i] = static_cast<char>(key_num >> (8*i));
++  }
++  return encoded;
+ }
+ 
+ inline std::string CoreWorkload::NextFieldName() {
+--- a/core/utils.h
++++ b/core/utils.h
+@@ -34,17 +34,13 @@
+ 
+ inline uint64_t Hash(uint64_t val) { return FNVHash64(val); }
+ 
++inline thread_local std::mt19937_64 request_rng(1), value_rng(1);
++inline void Seed(uint64_t seed) { request_rng.seed(seed); value_rng.seed(seed + 0xa5b113); }
+ inline double RandomDouble(double min = 0.0, double max = 1.0) {
+-  static std::default_random_engine generator;
+-  static std::uniform_real_distribution<double> uniform(min, max);
+-  return uniform(generator);
++  return std::uniform_real_distribution<double>(min, max)(request_rng);
+ }
+-
+-///
+-/// Returns an ASCII code that can be printed to desplay
+-///
+ inline char RandomPrintChar() {
+-  return rand() % 94 + 33;
++  return static_cast<char>(33 + value_rng() % 94);
+ }
+ 
+ class Exception : public std::exception {

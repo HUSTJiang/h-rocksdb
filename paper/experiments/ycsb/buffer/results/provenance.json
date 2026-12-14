@@ -1,0 +1,41 @@
+{
+  "ycsb": "785b78126f609a224bc8132450fd172f9d6c9978",
+  "shared_objects": {
+    "client.o": "396ecef587e80af44cbf6efc184e4d687d5c7baacd8d696dbec2a50b9fd6a92d",
+    "core_workload.o": "ce7317146a287a2d1370ff8244c2effc1258e36d557ea1e3b24c24a93d569bfa"
+  },
+  "engines": {
+    "route": {
+      "library": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024",
+      "executable": "156fc47fa94baf705a5b9ea00a00531ef0e5469204e5772629d772140541a710"
+    },
+    "upstream": {
+      "library": "06884c17a5d1da0ec20c00c354a904efdb302cf2a52b50cbfce66254ecb13d7d",
+      "executable": "1c8b2dd8a2b9818df1fec795e871496d7100a3ec3974636f101a6b1efdca2476"
+    }
+  },
+  "native_core": {
+    "client.h": "9745d34752328721d2e637a29f1cf6f727fc5fef835b4ff42083c139e20dfc79",
+    "const_generator.h": "b6579e0d1b3c09bdafb2e1b26887ba6cfcf9feff9e015486223db7c49c7b0812",
+    "core_workload.cc": "38133ed8ef24539bd0792574112c6a861280279940301668ba4579884ce40989",
+    "core_workload.h": "ca5ecc4e3993603f0447a907e88214e3acf9e2d68c3a6d9a3c1d8612ad359812",
+    "counter_generator.h": "870cebb8efbcfd58221a093f813f9a2f8c38444792d8acaa47a9db35f1aa8a8a",
+    "db.h": "80e454b6e58efd4d6f007d1e9130a04a57231049a90128e1a04d5e8ccf1b0fe6",
+    "discrete_generator.h": "7fc10cdbbb8889ab2517b9058708d598a17f85081b2780a2d9f91565a4d94056",
+    "generator.h": "f4d74ecc7056cde13bd8302a1812bf3806ef1030f883d55263f1f101ceaaa2c4",
+    "properties.h": "7fef5e6682bea168f51b07078944efacec42960f0b1f72e062ce77f09ed85ba5",
+    "scrambled_zipfian_generator.h": "ffe0790a6c555c83bca28fc6211d198a64abce96c510c81aa4fad7adf27f6171",
+    "skewed_latest_generator.h": "0716654b3665002210157b14cabb711542882f6a86486e675f71a728d4b2dbb4",
+    "timer.h": "3380040ffc77bb193b398d99e6d026a8829473af500fedabf5aae3c5b4747802",
+    "uniform_generator.h": "1cd3668dc4dc8e918672ca9d94bb23cfbb565a677e485ba9048c3c37cc26d529",
+    "utils.h": "4d6347ec22d87d8b2e10a3a421baafc215ad60422a059d63433c76416a773ecc",
+    "zipfian_generator.h": "92ed28792d6e11ae9cc16265d5bc10bb8913f12720dac7b906368722d5f4dbf9"
+  },
+  "harness": {
+    "client.cc": "a1a7f1d730e33a52f744f6979418e2a1911f3595505c1ade60fc187ba3a8d530",
+    "engine.cc": "2ed2609f8af9714d6ad49bf0c48864a95582ada68da9d22f46aa7d5e00b81c75",
+    "engine.h": "58ac25cb053ebda61cf64122cd52b413281cbe63e6650506447e02cf07aad5c9"
+  },
+  "spec_sha256": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+  "buffer_builder_sha256": "e4c90ba97fb82cf4c554765eaf9a2ed4a72bca3d2031efee9d6d6610d6cd72f6"
+}

@@ -1,0 +1,850 @@
+{
+  "protocol": {
+    "registered_utc": "2026-12-12T04:58:42.452324+00:00",
+    "settings": {
+      "records": 1000000,
+      "warm": 1048576,
+      "ops": 16000000,
+      "threads": 8,
+      "fixed_warm_seed": 11,
+      "cache_mib": 0,
+      "restart_rocks": 4,
+      "restart_route": 4,
+      "budget_mib": 256,
+      "swap_mib": 0,
+      "cpus": "0-15"
+    },
+    "cells": [
+      {
+        "tag": "13001-route",
+        "engine": "route",
+        "load": 13001,
+        "read": 17011,
+        "position": 1
+      },
+      {
+        "tag": "13001-upstream",
+        "engine": "upstream",
+        "load": 13001,
+        "read": 17011,
+        "position": 2
+      },
+      {
+        "tag": "13001-disco",
+        "engine": "disco",
+        "load": 13001,
+        "read": 17011,
+        "position": 3
+      },
+      {
+        "tag": "13001-remix",
+        "engine": "remix",
+        "load": 13001,
+        "read": 17011,
+        "position": 4
+      },
+      {
+        "tag": "13033-upstream",
+        "engine": "upstream",
+        "load": 13033,
+        "read": 17041,
+        "position": 1
+      },
+      {
+        "tag": "13033-disco",
+        "engine": "disco",
+        "load": 13033,
+        "read": 17041,
+        "position": 2
+      },
+      {
+        "tag": "13033-remix",
+        "engine": "remix",
+        "load": 13033,
+        "read": 17041,
+        "position": 3
+      },
+      {
+        "tag": "13033-route",
+        "engine": "route",
+        "load": 13033,
+        "read": 17041,
+        "position": 4
+      },
+      {
+        "tag": "13063-disco",
+        "engine": "disco",
+        "load": 13063,
+        "read": 17077,
+        "position": 1
+      },
+      {
+        "tag": "13063-remix",
+        "engine": "remix",
+        "load": 13063,
+        "read": 17077,
+        "position": 2
+      },
+      {
+        "tag": "13063-route",
+        "engine": "route",
+        "load": 13063,
+        "read": 17077,
+        "position": 3
+      },
+      {
+        "tag": "13063-upstream",
+        "engine": "upstream",
+        "load": 13063,
+        "read": 17077,
+        "position": 4
+      },
+      {
+        "tag": "13099-remix",
+        "engine": "remix",
+        "load": 13099,
+        "read": 17107,
+        "position": 1
+      },
+      {
+        "tag": "13099-route",
+        "engine": "route",
+        "load": 13099,
+        "read": 17107,
+        "position": 2
+      },
+      {
+        "tag": "13099-upstream",
+        "engine": "upstream",
+        "load": 13099,
+        "read": 17107,
+        "position": 3
+      },
+      {
+        "tag": "13099-disco",
+        "engine": "disco",
+        "load": 13099,
+        "read": 17107,
+        "position": 4
+      }
+    ],
+    "environment": {
+      "E2_DISCO_CACHE": "0",
+      "REMIX_CACHE_MIB": "0",
+      "E2_DISCO_BLOOM": "0"
+    },
+    "runner_sha256": "d847370e585cd9ba8316fd561a2fabd843cc2baf4bfcc8e962d9e21e2949cbb9",
+    "build": {
+      "ycsb": "785b78126f609a224bc8132450fd172f9d6c9978",
+      "peer": {
+        "author_commit": "a2c6e0fa6c1c2ab12c590a5dceef98265d3006b6",
+        "adapter_sha256": "68374faf75d75d5bf81a515b4ee492ec768c86197e8026c91ce65c0dcd8246a7",
+        "client_sha256": "42241f7d72a9ec5637b4cf896af7898d77405db88886ae088f1cfb9ddf6c4b6f",
+        "table_bloom_variant": false,
+        "library_sha256": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+        "disco_sha256": "21513eaa795a3fea472c495d0edc2eec112032d5f9bace94b982a733d948a952",
+        "remix_sha256": "1fca686c40f105c2a93f4597ba6da7af40d0449a7d52a043990d8923abfc3e58"
+      },
+      "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+      "libraries": {
+        "route": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024",
+        "upstream": "06884c17a5d1da0ec20c00c354a904efdb302cf2a52b50cbfce66254ecb13d7d"
+      },
+      "files": {
+        "common.o": "42241f7d72a9ec5637b4cf896af7898d77405db88886ae088f1cfb9ddf6c4b6f",
+        "disco.so": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+        "rocks_adapter.cc": "fec1bb9ad7cc272baba6d9bf96c7996c3df70201ee811d8f01bb7777a31be59a",
+        "disco_get": "21513eaa795a3fea472c495d0edc2eec112032d5f9bace94b982a733d948a952",
+        "remix_get": "1fca686c40f105c2a93f4597ba6da7af40d0449a7d52a043990d8923abfc3e58",
+        "route_get": "7025ca51f0ac27871b83a03f12bd96928e67fc538678d69389cb7915a5f7fa8c",
+        "upstream_get": "15111c947ab53aabb967e849075bdc3075a6e019b394721abf5de1b394fb6bf1"
+      },
+      "sources": {
+        "peers/client.cc": "8e54cb9f3eb22be8a8a8ce6e7603717c787cfd3eb11f71b87cfd3376068489bc",
+        "peers/build.py": "6888e3e86323dc4c5d701fd8936dabbde689b3840d6996e46c747b82bc9a82d0",
+        "point/adapter.h": "5c0a97781e6621c05ef9e08806710622f67f48a1dbf830f038485a6696cdce33",
+        "point/rocks_adapter.cc": "2a9e48c417fab02a098d2d80fc684385dd8b075682a4e62dd5a7d61615e7e269",
+        "point/disco_adapter.c": "68374faf75d75d5bf81a515b4ee492ec768c86197e8026c91ce65c0dcd8246a7",
+        "point/remix_open.c": "bce88e715b69c9c747e33cda901fe24dc3b08e37138361d3cab7a1b9f0dd41e6",
+        "point/link_remix.py": "c36e72b5800e5ec12b1b9d28e6169ddb90f2454309a1e3e1c4f087d509cd062a",
+        "ycsb/compact/workloadc.spec": "4e49831d364f32dab4d04010e86b7ce17a88d6a3246da9495aeb395d6f2c3d76",
+        "ycsb/compact/core.patch": "82f41185a39b5dcd7a1df9d4e22cc1efcb1f141268187e39d1422a31b2f37eda",
+        "ycsb/compiler.json": "591775ae5c6c2a4f8ea2d45cae7d675e9d88d7f7951a7cd748503626f8221f23"
+      }
+    }
+  },
+  "data": [
+    {
+      "cell": {
+        "tag": "13001-route",
+        "engine": "route",
+        "load": 13001,
+        "read": 17011,
+        "position": 1
+      },
+      "oracle": "7567480177896594115",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 251412480,
+          "log_sha256": "3c11f6b7214ddc49f57d4191b0dac50f89e1f2a9a5c3bc5a91503863eef42ea7"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 251412480,
+          "log_sha256": "5ac12142cea5443586be3c4f7fd5bc87dca7350f0cbbe5122cf3b90850346cfe"
+        }
+      },
+      "stable_inventory_sha256": "a0750dbb96e5a6956c6400c2b9d6ef41ac8de8b40591c5590ac6dbb4c7ef3042",
+      "immutable_bytes": 129397165,
+      "load": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\noracle=7567480177896594115 rows=1000000\n",
+      "run": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=299455413 histogram 1:4 2:529532 3:493816 4:20405 5:262 6:207 7:1085 8:782 9:1021 10:670 11:150 12:76 13:54 14:140 15:97 16:23 17:5 18:42 19:122 20:52 21:2 22:1 23:2 24:5 25:2 26:1 27:2 28:1 29:2 30:1 31:1 36:1 37:1 39:1 45:1 51:1 52:1 53:1 54:1 56:1 57:1 59:1\ntimed worker=0 reads=2000000 digest=2266619146683378153\ntimed worker=1 reads=2000000 digest=5201562013963368879\ntimed worker=2 reads=2000000 digest=4410866197023739076\ntimed worker=3 reads=2000000 digest=12629901205315325022\ntimed worker=4 reads=2000000 digest=15121431869460978707\ntimed worker=5 reads=2000000 digest=12852918521791264008\ntimed worker=6 reads=2000000 digest=9996850169581661728\ntimed worker=7 reads=2000000 digest=11309043313191744462\ntimed reads=16000000 ns=3568716312 histogram 1:3 2:13308880 3:2651659 4:8205 5:494 6:11193 7:13371 8:1958 9:636 10:393 11:163 12:70 13:99 14:352 15:737 16:217 17:17 18:91 19:828 20:441 21:21 22:9 23:14 24:26 25:28 26:8 27:10 28:7 29:5 30:5 31:4 32:6 33:2 34:5 35:2 36:2 37:1 38:4 40:6 41:1 43:4 44:4 45:2 47:1 49:1 50:2 52:2 53:1 61:1 92:1 93:1 94:1 95:1 99:1 107:1 113:1 347:1 546:1\nverified=1000000\noracle=7567480177896594115 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13001-upstream",
+        "engine": "upstream",
+        "load": 13001,
+        "read": 17011,
+        "position": 2
+      },
+      "oracle": "7567480177896594115",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 250294272,
+          "log_sha256": "b0cf85acbb512c1718b55c681796ecd9d23ab83ec034b604897c7111aa175e03"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 250294272,
+          "log_sha256": "69ad03550ed89b0cd602932fc74c383d467d3640ea917602a1a7473911aa4f9b"
+        }
+      },
+      "stable_inventory_sha256": "2fa857c1c593f1b2a47ba411e1568d6a7923d6f86bb133dda20b192f45a6e9c6",
+      "immutable_bytes": 124735546,
+      "load": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\noracle=7567480177896594115 rows=1000000\n",
+      "run": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=440673207 histogram 2:11608 3:748825 4:232806 5:41343 6:5137 7:3761 8:2068 9:838 10:817 11:457 12:134 13:73 14:57 15:48 16:176 17:95 18:18 19:42 20:142 21:55 22:2 23:5 24:11 25:17 26:6 27:5 28:4 29:4 30:3 31:1 32:2 33:2 38:2 46:1 47:2 50:3 52:1 54:1 55:1 57:1 64:1 71:1\ntimed worker=0 reads=2000000 digest=2266619146683378153\ntimed worker=1 reads=2000000 digest=5201562013963368879\ntimed worker=2 reads=2000000 digest=4410866197023739076\ntimed worker=3 reads=2000000 digest=12629901205315325022\ntimed worker=4 reads=2000000 digest=15121431869460978707\ntimed worker=5 reads=2000000 digest=12852918521791264008\ntimed worker=6 reads=2000000 digest=9996850169581661728\ntimed worker=7 reads=2000000 digest=11309043313191744462\ntimed reads=16000000 ns=5383723620 histogram 2:226647 3:13952693 4:1603461 5:165133 6:6525 7:15955 8:21226 9:3584 10:1120 11:613 12:236 13:84 14:46 15:65 16:523 17:517 18:96 19:97 20:500 21:534 22:91 23:19 24:27 25:36 26:34 27:17 28:9 29:3 30:8 31:8 32:2 33:7 34:5 35:7 36:2 37:3 38:2 39:3 42:1 43:5 44:5 45:6 46:3 47:4 49:6 50:6 51:2 53:3 54:1 55:1 56:1 59:1 60:2 62:1 63:2 64:1 67:1 71:1 74:1 80:1 82:1 102:1 117:1 127:1 130:1 212:1 322:1\nverified=1000000\noracle=7567480177896594115 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13001-disco",
+        "engine": "disco",
+        "load": 13001,
+        "read": 17011,
+        "position": 3
+      },
+      "oracle": "7567480177896594115",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "70",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "1a3c28196a64603540855eac32b19461670d82981d1b8d0274c17c61a76c4849"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "70",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "b37b6b442c4de558f48acde247a369de38be1591d2ef63924ecf2cc0406ebb8f"
+        }
+      },
+      "stable_inventory_sha256": "446a149f1a23ab9ba3fcdffa47879f15c3f7a219287014b318a9672d8b44332a",
+      "immutable_bytes": 125358632,
+      "load": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\ndisco drained=1 mt_bytes=0 head=32\noracle=7567480177896594115 rows=1000000\n",
+      "run": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=245791320 histogram 1:5254 2:849554 3:182876 4:6998 5:834 6:1143 7:664 8:420 9:260 10:123 11:66 12:50 13:31 14:39 15:93 16:19 17:6 18:26 19:85 20:12 21:4 23:6 24:2 25:1 27:1 36:1 54:1 56:1 59:2 61:1 67:1 68:1 73:1\ntimed worker=0 reads=2000000 digest=2266619146683378153\ntimed worker=1 reads=2000000 digest=5201562013963368879\ntimed worker=2 reads=2000000 digest=4410866197023739076\ntimed worker=3 reads=2000000 digest=12629901205315325022\ntimed worker=4 reads=2000000 digest=15121431869460978707\ntimed worker=5 reads=2000000 digest=12852918521791264008\ntimed worker=6 reads=2000000 digest=9996850169581661728\ntimed worker=7 reads=2000000 digest=11309043313191744462\ntimed reads=16000000 ns=3615906001 histogram 1:34401 2:12386191 3:3405582 4:132124 5:16481 6:12279 7:3876 8:1398 9:702 10:318 11:142 12:66 13:310 14:981 15:1615 16:276 17:32 18:857 19:1847 20:356 21:29 22:18 23:29 24:19 25:10 26:4 27:7 28:2 29:3 30:2 31:2 32:1 33:1 34:2 35:1 36:3 37:1 38:1 39:1 40:4 41:2 42:3 43:2 44:2 46:1 47:2 49:1 51:1 52:1 53:3 54:3 89:1 103:1 184:1 270:1 909:1\nverified=1000000\noracle=7567480177896594115 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13001-remix",
+        "engine": "remix",
+        "load": 13001,
+        "read": 17011,
+        "position": 4
+      },
+      "oracle": "7567480177896594115",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "68",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "bf24d0ee5100eb83d577f2042267ef80d6c240e9f210f6d82e982c4c09cae246"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "68",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "8795fa38c0fa20cbc737e79ea16be30fc97a883538496b77e9bddcf270a99036"
+        }
+      },
+      "stable_inventory_sha256": "849a2788cab98cee850b52d6da59a382396b34cfe107fc55d3e1295d342d313d",
+      "immutable_bytes": 121016872,
+      "load": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\ndisco drained=1 mt_bytes=0 head=32\noracle=7567480177896594115 rows=1000000\n",
+      "run": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=350467977 histogram 1:3007 2:445754 3:441188 4:129628 5:21131 6:3002 7:1458 8:1178 9:857 10:485 11:237 12:103 13:58 14:52 15:85 16:83 17:44 18:24 19:70 20:64 21:18 22:9 23:2 24:5 25:5 26:6 27:3 28:1 29:2 30:2 35:1 38:1 40:2 42:1 67:1 68:2 71:1 73:1 77:1 78:1 90:1 114:1 122:1\ntimed worker=0 reads=2000000 digest=2266619146683378153\ntimed worker=1 reads=2000000 digest=5201562013963368879\ntimed worker=2 reads=2000000 digest=4410866197023739076\ntimed worker=3 reads=2000000 digest=12629901205315325022\ntimed worker=4 reads=2000000 digest=15121431869460978707\ntimed worker=5 reads=2000000 digest=12852918521791264008\ntimed worker=6 reads=2000000 digest=9996850169581661728\ntimed worker=7 reads=2000000 digest=11309043313191744462\ntimed reads=16000000 ns=4454930198 histogram 1:51266 2:7517623 3:6669553 4:1520873 5:178746 6:21873 7:15539 8:10018 9:4209 10:1505 11:623 12:241 13:126 14:341 15:1754 16:1334 17:336 18:272 19:1821 20:1367 21:380 22:66 23:11 24:16 25:21 26:13 27:10 28:5 29:3 30:1 31:2 32:2 33:1 35:1 36:2 37:6 38:3 39:3 40:3 42:3 43:2 44:2 45:3 46:1 47:2 49:1 50:1 51:1 52:1 55:1 56:1 59:1 61:2 62:1 64:1 66:1 67:2 70:1 73:1 275:1 930:1\nverified=1000000\noracle=7567480177896594115 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13033-upstream",
+        "engine": "upstream",
+        "load": 13033,
+        "read": 17041,
+        "position": 1
+      },
+      "oracle": "12136050280789394882",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 239718400,
+          "log_sha256": "df90ba1f00f4020996fedb5f19064aa12cb21ca13ee8b2755217edc6b45f1006"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 239718400,
+          "log_sha256": "d7a723bd22488e17a93a2d4a4a0053cdc60084946a5c4f41c18a9a119e28f181"
+        }
+      },
+      "stable_inventory_sha256": "92059ab3e7cc080df90b8bfd1987c29a6e0a99f0cd11505567c7045ee8ff4ad5",
+      "immutable_bytes": 124709735,
+      "load": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\noracle=12136050280789394882 rows=1000000\n",
+      "run": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=438516814 histogram 2:108445 3:705860 4:194876 5:29194 6:4335 7:1035 8:1477 9:1096 10:731 11:497 12:255 13:134 14:94 15:131 16:89 17:42 18:15 19:43 20:126 21:64 22:5 23:4 24:3 25:5 26:4 27:3 28:2 29:1 37:1 46:1 61:6 63:1 65:1\ntimed worker=0 reads=2000000 digest=12905802539238986364\ntimed worker=1 reads=2000000 digest=3460030667416423226\ntimed worker=2 reads=2000000 digest=358728455653672378\ntimed worker=3 reads=2000000 digest=14257336840669007348\ntimed worker=4 reads=2000000 digest=15308585129556345944\ntimed worker=5 reads=2000000 digest=17998292414914508632\ntimed worker=6 reads=2000000 digest=17363087240299816052\ntimed worker=7 reads=2000000 digest=1465161778673910328\ntimed reads=16000000 ns=5144897905 histogram 2:1895566 3:12393307 4:1558048 5:100243 6:5308 7:9275 8:21379 9:7300 10:2044 11:1231 12:509 13:144 14:112 15:471 16:1579 17:573 18:20 19:275 20:1440 21:861 22:89 23:14 24:13 25:32 26:32 27:28 28:4 29:11 30:9 31:7 32:7 33:7 34:7 35:6 36:5 37:2 38:7 39:2 40:2 41:2 42:3 43:3 44:1 45:4 46:2 49:1 51:1 52:1 54:1 55:1 56:1 62:2 63:1 65:1 66:1 82:1 136:1 137:1 211:1 306:1\nverified=1000000\noracle=12136050280789394882 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13033-disco",
+        "engine": "disco",
+        "load": 13033,
+        "read": 17041,
+        "position": 2
+      },
+      "oracle": "12136050280789394882",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "70",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "edffbfede60b443a4a2d4f7be316d28f42e57908f964bee3a665f7f4a715f6ba"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "70",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "e38aadcf3f38d7013fdce5c5c6788c8398f9bf61036a1a6e792a1c49f00fa033"
+        }
+      },
+      "stable_inventory_sha256": "0da941173cc8d663bfe4b5bf28540f92159335c76af61d5e3a512a2e43304856",
+      "immutable_bytes": 125358632,
+      "load": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\ndisco drained=1 mt_bytes=0 head=32\noracle=12136050280789394882 rows=1000000\n",
+      "run": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=294403922 histogram 1:3942 2:721295 3:298353 4:20186 5:1021 6:670 7:366 8:527 9:1265 10:215 11:55 12:42 13:27 14:97 15:199 16:48 17:12 18:76 19:148 20:16 21:1 22:3 23:2 24:1 30:1 60:1 64:1 66:1 67:1 68:1 72:1 77:1 82:1\ntimed worker=0 reads=2000000 digest=12905802539238986364\ntimed worker=1 reads=2000000 digest=3460030667416423226\ntimed worker=2 reads=2000000 digest=358728455653672378\ntimed worker=3 reads=2000000 digest=14257336840669007348\ntimed worker=4 reads=2000000 digest=15308585129556345944\ntimed worker=5 reads=2000000 digest=17998292414914508632\ntimed worker=6 reads=2000000 digest=17363087240299816052\ntimed worker=7 reads=2000000 digest=1465161778673910328\ntimed reads=16000000 ns=3512662089 histogram 1:53460 2:13337316 3:2525895 4:47123 5:10586 6:12150 7:3670 8:1219 9:758 10:355 11:130 12:85 13:365 14:1116 15:1887 16:193 17:28 18:1086 19:2103 20:266 21:24 22:36 23:48 24:24 25:12 26:7 27:6 28:6 29:4 30:2 31:5 32:6 33:2 34:1 35:2 36:1 37:1 38:2 40:2 42:2 43:1 45:1 50:2 52:1 55:2 60:1 64:2 102:1 133:1 177:1 207:1 276:1 905:1\nverified=1000000\noracle=12136050280789394882 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13033-remix",
+        "engine": "remix",
+        "load": 13033,
+        "read": 17041,
+        "position": 3
+      },
+      "oracle": "12136050280789394882",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "105",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "14a1099a5bcfb2bb680bb52e371870f4a76df5de18415f0875511f57fd05d3ab"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "105",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "3fec5f3bd5adfc4ec1155d5c8999d26e8a5368b33149835d1fd9f3d8c96437aa"
+        }
+      },
+      "stable_inventory_sha256": "3a84fbbe0c5d29c7639f1e295c50630fe4d11c22825acaad3d92dae04efafb12",
+      "immutable_bytes": 121016872,
+      "load": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\ndisco drained=1 mt_bytes=0 head=32\noracle=12136050280789394882 rows=1000000\n",
+      "run": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=271911064 histogram 1:7959 2:675529 3:331566 4:27780 5:1686 6:907 7:1388 8:734 9:255 10:143 11:68 12:83 13:43 14:52 15:120 16:51 17:15 18:32 19:96 20:36 21:10 22:3 24:2 25:1 26:1 27:1 28:2 29:1 30:2 33:1 35:1 48:1 49:1 56:1 59:1 62:1 66:1 67:1 70:1\ntimed worker=0 reads=2000000 digest=12905802539238986364\ntimed worker=1 reads=2000000 digest=3460030667416423226\ntimed worker=2 reads=2000000 digest=358728455653672378\ntimed worker=3 reads=2000000 digest=14257336840669007348\ntimed worker=4 reads=2000000 digest=15308585129556345944\ntimed worker=5 reads=2000000 digest=17998292414914508632\ntimed worker=6 reads=2000000 digest=17363087240299816052\ntimed worker=7 reads=2000000 digest=1465161778673910328\ntimed reads=16000000 ns=4012368492 histogram 1:76695 2:9275280 3:6170448 4:419855 5:18882 6:10120 7:13163 8:5397 9:1617 10:713 11:284 12:110 13:153 14:836 15:1735 16:773 17:69 18:297 19:2073 20:1063 21:109 22:36 23:55 24:61 25:39 26:13 27:13 28:10 29:10 30:5 31:5 32:13 33:2 34:4 35:6 36:4 37:2 38:4 39:1 40:3 41:5 42:6 43:2 44:1 46:1 50:4 51:1 53:1 54:1 55:1 57:2 58:1 67:3 68:3 69:1 74:1 76:1 78:1 141:1 211:1 237:1 285:1 321:1 886:1\nverified=1000000\noracle=12136050280789394882 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13033-route",
+        "engine": "route",
+        "load": 13033,
+        "read": 17041,
+        "position": 4
+      },
+      "oracle": "12136050280789394882",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 242798592,
+          "log_sha256": "9a9304e2c634d538b6e197dae3f639bce230178c110c5cc9664a8a8bb777260c"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 242798592,
+          "log_sha256": "686cf2b868fedc686ba2369f1c9b13fa4b23cec0a636d0773255c63e34171d0c"
+        }
+      },
+      "stable_inventory_sha256": "1c6b6011c1f15a09b82bb1d3d2f584fbceb38b6235bf5d49235c34b426ebee61",
+      "immutable_bytes": 129398273,
+      "load": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\noracle=12136050280789394882 rows=1000000\n",
+      "run": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=310261620 histogram 1:1 2:616172 3:407226 4:20611 5:185 6:205 7:1086 8:734 9:850 10:866 11:109 12:36 13:46 14:52 15:135 16:40 17:10 18:34 19:114 20:28 21:1 22:5 23:5 24:4 25:2 26:2 27:2 28:2 29:1 30:1 35:1 42:1 45:2 50:3 51:1 53:1 59:1 78:1\ntimed worker=0 reads=2000000 digest=12905802539238986364\ntimed worker=1 reads=2000000 digest=3460030667416423226\ntimed worker=2 reads=2000000 digest=358728455653672378\ntimed worker=3 reads=2000000 digest=14257336840669007348\ntimed worker=4 reads=2000000 digest=15308585129556345944\ntimed worker=5 reads=2000000 digest=17998292414914508632\ntimed worker=6 reads=2000000 digest=17363087240299816052\ntimed worker=7 reads=2000000 digest=1465161778673910328\ntimed reads=16000000 ns=3816801776 histogram 1:2 2:10929075 3:4929650 4:96839 5:4562 6:4134 7:14664 8:8379 9:2255 10:1432 11:721 12:328 13:244 14:1000 15:1915 16:741 17:46 18:281 19:2442 20:919 21:43 22:18 23:32 24:55 25:58 26:27 27:13 28:10 29:11 30:6 31:7 32:2 33:6 34:8 35:6 36:8 37:5 38:4 40:3 42:1 43:2 44:1 45:5 46:1 47:2 48:2 49:1 50:1 52:1 54:2 55:2 56:1 59:1 60:1 61:1 62:1 64:1 74:1 78:1 81:1 89:1 90:2 91:1 95:1 99:1 144:1 148:1 168:1 182:1 191:1 198:1 200:1 206:1 208:1 227:1 237:1 344:1 604:1\nverified=1000000\noracle=12136050280789394882 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13063-disco",
+        "engine": "disco",
+        "load": 13063,
+        "read": 17077,
+        "position": 1
+      },
+      "oracle": "5659992391057334532",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "140",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "8ca0ae846ac68e20dcedd3c782f0d4a04a615a1f02aca0ea8650a93e11a1b1c7"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "140",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "a5708435f990e571a6fcb83c281c6552ddedf7056de794f07644a3aa2d65aa72"
+        }
+      },
+      "stable_inventory_sha256": "14dafe96dbece0306efa37065e9d58f44b2ea0ca1dc87acec16cb5221e5f20b6",
+      "immutable_bytes": 125358632,
+      "load": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\ndisco drained=1 mt_bytes=0 head=32\noracle=5659992391057334532 rows=1000000\n",
+      "run": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=239989473 histogram 1:4710 2:876507 3:158165 4:5288 5:674 6:1248 7:819 8:427 9:261 10:61 11:45 12:24 13:23 14:38 15:101 16:24 17:5 18:50 19:88 20:3 21:1 23:2 24:1 40:1 41:1 42:1 59:3 60:1 63:1 64:1 70:1 74:1\ntimed worker=0 reads=2000000 digest=4598900026363475300\ntimed worker=1 reads=2000000 digest=8238776369013381462\ntimed worker=2 reads=2000000 digest=1931182910558060609\ntimed worker=3 reads=2000000 digest=8358024737826743930\ntimed worker=4 reads=2000000 digest=16644985132709666136\ntimed worker=5 reads=2000000 digest=4838900404678590205\ntimed worker=6 reads=2000000 digest=18209801804637348348\ntimed worker=7 reads=2000000 digest=16168910789621555124\ntimed reads=16000000 ns=3453091961 histogram 1:54389 2:13720752 3:2148198 4:41187 5:12413 6:10141 7:3623 8:1175 9:547 10:355 11:132 12:48 13:318 14:960 15:1963 16:198 17:25 18:699 19:2371 20:308 21:24 22:51 23:38 24:25 25:4 26:6 27:2 28:1 29:3 30:4 31:3 32:1 33:1 35:1 36:1 37:2 40:1 41:3 42:3 45:1 47:2 48:4 49:3 50:1 59:2 65:1 69:1 80:1 88:1 90:1 110:1 121:1 183:1 213:1 288:1 916:1\nverified=1000000\noracle=5659992391057334532 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13063-remix",
+        "engine": "remix",
+        "load": 13063,
+        "read": 17077,
+        "position": 2
+      },
+      "oracle": "5659992391057334532",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "107",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "0385a6b848282f39b9cf7aebca77c2b627f0887d5a13484c7401df52748f510e"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "107",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "d796be3edadde1e3d362464bdb3dca1dbaaec572736ff5555120ea2f734dd4cb"
+        }
+      },
+      "stable_inventory_sha256": "c6e61bac1608595e200a292e531d01af7a3a2c8f8bb139bf1547209b44a382e8",
+      "immutable_bytes": 121016872,
+      "load": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\ndisco drained=1 mt_bytes=0 head=32\noracle=5659992391057334532 rows=1000000\n",
+      "run": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=290321206 histogram 1:6601 2:625245 3:374828 4:35231 5:2179 6:1316 7:1325 8:446 9:169 10:130 11:75 12:40 13:21 14:40 15:282 16:151 17:20 18:72 19:265 20:113 21:5 22:3 23:2 24:2 25:2 27:2 34:1 41:1 42:1 50:1 55:1 58:2 75:1 81:1 83:2\ntimed worker=0 reads=2000000 digest=4598900026363475300\ntimed worker=1 reads=2000000 digest=8238776369013381462\ntimed worker=2 reads=2000000 digest=1931182910558060609\ntimed worker=3 reads=2000000 digest=8358024737826743930\ntimed worker=4 reads=2000000 digest=16644985132709666136\ntimed worker=5 reads=2000000 digest=4838900404678590205\ntimed worker=6 reads=2000000 digest=18209801804637348348\ntimed worker=7 reads=2000000 digest=16168910789621555124\ntimed reads=16000000 ns=4069160659 histogram 1:91380 2:9272599 3:6002291 4:554447 5:36075 6:9895 7:13311 8:6827 9:3247 10:1262 11:494 12:191 13:195 14:582 15:2034 16:1011 17:123 18:406 19:2084 20:1176 21:150 22:26 23:25 24:42 25:27 26:14 27:9 28:6 29:2 30:6 31:4 32:3 34:4 35:1 36:7 38:1 39:3 40:4 41:1 42:3 43:2 44:4 45:1 46:1 50:1 53:1 56:1 57:1 61:1 62:1 64:1 66:1 67:1 93:1 99:1 103:1 107:3 111:1 119:2 122:1 182:1 192:1 209:1 262:1 881:1\nverified=1000000\noracle=5659992391057334532 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13063-route",
+        "engine": "route",
+        "load": 13063,
+        "read": 17077,
+        "position": 3
+      },
+      "oracle": "5659992391057334532",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 241627136,
+          "log_sha256": "a0ff5b257d49e6712fb974feb8cd384658aa783a167118f37fbd5563e0a5d349"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 241627136,
+          "log_sha256": "f988201cb1708dff5a4c23febaf776be9abe5a8975f395cded703ba4fd389f19"
+        }
+      },
+      "stable_inventory_sha256": "e88a16af6734e00c989834b0409ad3117b3f56771c029e0a8c87c8dc61960d0f",
+      "immutable_bytes": 129397854,
+      "load": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\noracle=5659992391057334532 rows=1000000\n",
+      "run": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=276865376 histogram 2:712483 3:310747 4:21225 5:262 6:571 7:1293 8:506 9:684 10:421 11:145 12:84 13:48 14:24 15:20 16:12 17:7 18:5 19:11 20:4 24:3 25:2 26:2 28:1 29:1 31:1 33:2 34:1 39:1 46:1 48:2 49:1 51:1 56:1 57:1 58:1 64:1 65:1\ntimed worker=0 reads=2000000 digest=4598900026363475300\ntimed worker=1 reads=2000000 digest=8238776369013381462\ntimed worker=2 reads=2000000 digest=1931182910558060609\ntimed worker=3 reads=2000000 digest=8358024737826743930\ntimed worker=4 reads=2000000 digest=16644985132709666136\ntimed worker=5 reads=2000000 digest=4838900404678590205\ntimed worker=6 reads=2000000 digest=18209801804637348348\ntimed worker=7 reads=2000000 digest=16168910789621555124\ntimed reads=16000000 ns=3815600518 histogram 1:1 2:10788938 3:5091117 4:79575 5:1723 6:5651 7:16922 8:6954 9:1882 10:843 11:329 12:133 13:90 14:484 15:1488 16:782 17:58 18:159 19:1493 20:1090 21:66 22:18 23:15 24:33 25:41 26:16 27:7 28:11 29:7 30:6 31:4 32:1 33:6 34:5 35:5 36:1 37:2 38:1 39:3 40:3 41:1 43:1 44:5 45:3 46:2 47:6 48:2 51:1 56:1 57:1 59:1 61:1 62:1 79:1 81:1 82:1 119:2 120:1 132:1 196:1 212:1 321:1 502:1\nverified=1000000\noracle=5659992391057334532 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13063-upstream",
+        "engine": "upstream",
+        "load": 13063,
+        "read": 17077,
+        "position": 4
+      },
+      "oracle": "5659992391057334532",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 187916288,
+          "log_sha256": "bba6d0276e46e6b5dec1d3f0b77c103516e972defdab41bb346780319ed93dc2"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 187916288,
+          "log_sha256": "b53a858318e6229f22105d5fa8f4b8c8825d6257d08a9981f7018f195dcaa1ad"
+        }
+      },
+      "stable_inventory_sha256": "d451c38c1fe9ab190deaa5fdcc570681c85adc929aa2c55c4c715352d1c2dcdb",
+      "immutable_bytes": 124726164,
+      "load": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\noracle=5659992391057334532 rows=1000000\n",
+      "run": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=384836068 histogram 2:119380 3:773460 4:139192 5:10853 6:649 7:695 8:1598 9:930 10:649 11:335 12:184 13:89 14:47 15:44 16:123 17:92 18:15 19:19 20:85 21:81 22:20 23:3 24:2 25:5 26:5 27:4 29:1 30:3 31:1 32:1 33:1 36:1 62:8 66:1\ntimed worker=0 reads=2000000 digest=4598900026363475300\ntimed worker=1 reads=2000000 digest=8238776369013381462\ntimed worker=2 reads=2000000 digest=1931182910558060609\ntimed worker=3 reads=2000000 digest=8358024737826743930\ntimed worker=4 reads=2000000 digest=16644985132709666136\ntimed worker=5 reads=2000000 digest=4838900404678590205\ntimed worker=6 reads=2000000 digest=18209801804637348348\ntimed worker=7 reads=2000000 digest=16168910789621555124\ntimed reads=16000000 ns=5305177728 histogram 2:1322536 3:12171994 4:2281733 5:154658 6:14705 7:8469 8:19527 9:10958 10:2810 11:1406 12:744 13:263 14:198 15:584 16:2302 17:1689 18:239 19:665 20:2664 21:1408 22:159 23:30 24:16 25:31 26:44 27:39 28:16 29:8 30:9 31:11 32:4 33:6 34:4 35:4 37:3 38:1 39:7 40:4 41:5 42:1 43:2 44:3 45:2 46:4 47:3 48:5 50:4 51:1 53:1 54:2 55:1 59:1 66:1 68:1 70:1 73:1 76:1 77:1 87:1 97:1 101:1 107:1 113:1 127:1 167:1 168:1 206:1 245:1 347:1\nverified=1000000\noracle=5659992391057334532 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13099-remix",
+        "engine": "remix",
+        "load": 13099,
+        "read": 17107,
+        "position": 1
+      },
+      "oracle": "6807650164307192417",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "106",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "da371b30ddc1c89396212984d9d40c0e8b586f5a608ce0e9590074fe1e4386ed"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "106",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "b09bcf97da179d958a87fe93ee62c996cd7bce40d736c66905bce78b1401d2bc"
+        }
+      },
+      "stable_inventory_sha256": "76dd56dd97e670a0cd09ac1c31ee14b90206399165f39bc0a40007c2642585c6",
+      "immutable_bytes": 121016872,
+      "load": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\ndisco drained=1 mt_bytes=0 head=32\noracle=6807650164307192417 rows=1000000\n",
+      "run": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=319262949 histogram 1:2037 2:445654 3:464390 4:115774 5:14963 6:1971 7:1321 8:1164 9:629 10:246 11:92 12:77 13:69 14:27 15:41 16:29 17:19 18:10 19:23 20:13 21:2 22:5 23:1 25:3 26:3 27:1 28:2 40:1 43:1 52:1 55:1 57:1 67:1 69:1 73:1 74:2\ntimed worker=0 reads=2000000 digest=17989706805246786692\ntimed worker=1 reads=2000000 digest=671130341480150818\ntimed worker=2 reads=2000000 digest=18292983418934675563\ntimed worker=3 reads=2000000 digest=8042800836133079346\ntimed worker=4 reads=2000000 digest=2914921202386987440\ntimed worker=5 reads=2000000 digest=2024565212690237678\ntimed worker=6 reads=2000000 digest=13438843243189602140\ntimed worker=7 reads=2000000 digest=1390022466212916510\ntimed reads=16000000 ns=4475767708 histogram 1:61005 2:7604239 3:6498994 4:1552429 5:207484 6:30897 7:15649 8:10168 9:4484 10:1851 11:797 12:325 13:230 14:768 15:2483 16:1785 17:481 18:466 19:2471 20:2019 21:583 22:103 23:29 24:41 25:43 26:34 27:27 28:9 29:17 30:8 31:3 32:5 33:8 34:7 35:3 36:6 37:1 38:4 39:2 40:5 41:3 43:5 44:1 45:2 48:1 51:1 53:1 54:1 55:1 56:1 57:2 59:2 60:1 61:1 63:4 64:1 67:1 68:1 78:2 119:1 190:1 214:1 331:1 945:1\nverified=1000000\noracle=6807650164307192417 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13099-route",
+        "engine": "route",
+        "load": 13099,
+        "read": 17107,
+        "position": 2
+      },
+      "oracle": "6807650164307192417",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 248111104,
+          "log_sha256": "8159a0e92e9c1641d0983e75a786205feaf95fa6a3a58b91c07e5882584355cd"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 248111104,
+          "log_sha256": "0e385de4349a4bb7d1252f856cbfe0e9195110d6e1cc1b7133fe4f384c4bb024"
+        }
+      },
+      "stable_inventory_sha256": "44678482d5c6390574ddaa4f10084204288e25878ca41b2786e77ad7264ae205",
+      "immutable_bytes": 129397291,
+      "load": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\noracle=6807650164307192417 rows=1000000\n",
+      "run": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=291679720 histogram 1:2 2:537278 3:447048 4:58411 5:1404 6:180 7:1044 8:1139 9:615 10:564 11:313 12:146 13:87 14:45 15:91 16:52 17:7 18:14 19:59 20:54 21:9 24:1 25:1 26:2 37:1 42:1 49:1 52:2 54:1 57:1 59:2 63:1\ntimed worker=0 reads=2000000 digest=17989706805246786692\ntimed worker=1 reads=2000000 digest=671130341480150818\ntimed worker=2 reads=2000000 digest=18292983418934675563\ntimed worker=3 reads=2000000 digest=8042800836133079346\ntimed worker=4 reads=2000000 digest=2914921202386987440\ntimed worker=5 reads=2000000 digest=2024565212690237678\ntimed worker=6 reads=2000000 digest=13438843243189602140\ntimed worker=7 reads=2000000 digest=1390022466212916510\ntimed reads=16000000 ns=4182264301 histogram 1:1 2:8563334 3:6973320 4:412930 5:7226 6:2231 7:12969 8:13164 9:3656 10:1584 11:677 12:273 13:158 14:535 15:1889 16:1594 17:127 18:211 19:1884 20:1738 21:201 22:15 23:17 24:31 25:59 26:33 27:22 28:11 29:7 30:7 31:3 32:5 33:1 34:5 35:1 36:3 37:7 38:5 39:3 40:3 41:4 42:1 44:2 46:1 47:2 48:2 49:1 50:2 51:2 52:2 53:2 54:1 56:3 58:1 60:2 62:3 63:3 64:2 65:1 66:1 67:2 68:1 71:1 76:1 77:1 79:3 80:1 81:1 82:1 92:1 93:1 97:1 98:1 128:1 149:1 217:1 321:1 358:1 547:1\nverified=1000000\noracle=6807650164307192417 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13099-upstream",
+        "engine": "upstream",
+        "load": 13099,
+        "read": 17107,
+        "position": 3
+      },
+      "oracle": "6807650164307192417",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 187400192,
+          "log_sha256": "453544378bec718b94e627aba50e0d472eff09a7302bdbbfc92114f75f146270"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 187400192,
+          "log_sha256": "ce00cf5fc6714c5f2b3ca8e5e30cfd57201b8b77f899b8e4784e52ebc89e258e"
+        }
+      },
+      "stable_inventory_sha256": "459dab51a5940b89e7ed47bc9b8418721f1fdf84c55e09d38eb290ae9a0acd6e",
+      "immutable_bytes": 124759032,
+      "load": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\noracle=6807650164307192417 rows=1000000\n",
+      "run": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=433552587 histogram 2:7052 3:561070 4:405479 5:50634 6:13231 7:4450 8:1857 9:1593 10:935 11:647 12:398 13:212 14:143 15:105 16:147 17:161 18:69 19:39 20:135 21:126 22:46 23:10 24:2 25:3 26:5 27:8 28:1 29:2 33:1 34:1 39:1 41:1 53:1 57:1 60:1 70:7 78:1 111:1\ntimed worker=0 reads=2000000 digest=17989706805246786692\ntimed worker=1 reads=2000000 digest=671130341480150818\ntimed worker=2 reads=2000000 digest=18292983418934675563\ntimed worker=3 reads=2000000 digest=8042800836133079346\ntimed worker=4 reads=2000000 digest=2914921202386987440\ntimed worker=5 reads=2000000 digest=2024565212690237678\ntimed worker=6 reads=2000000 digest=13438843243189602140\ntimed worker=7 reads=2000000 digest=1390022466212916510\ntimed reads=16000000 ns=6118012073 histogram 2:159434 3:9447924 4:5698581 5:497095 6:126243 7:12842 8:20690 9:15568 10:5102 11:4113 12:2664 13:759 14:455 15:609 16:1891 17:1396 18:205 19:427 20:1806 21:1547 22:317 23:70 24:23 25:28 26:22 27:24 28:21 29:15 30:17 31:20 32:8 33:3 34:3 35:2 37:2 38:1 39:5 40:5 41:1 42:6 43:6 44:7 45:5 47:1 48:1 49:3 50:1 51:2 52:2 53:2 54:1 55:1 56:3 57:2 58:1 60:4 61:2 62:1 63:1 70:1 72:1 118:1 135:1 152:1 189:1 199:1 214:1 227:1 353:1\nverified=1000000\noracle=6807650164307192417 rows=1000000\n"
+    },
+    {
+      "cell": {
+        "tag": "13099-disco",
+        "engine": "disco",
+        "load": 13099,
+        "read": 17107,
+        "position": 4
+      },
+      "oracle": "6807650164307192417",
+      "metadata": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "143",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "c48d8e2483d3330d042e8860639859293b5405bb8336cc8d9ac182b1a9f3f857"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "143",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "8ba6e73200db9ce3e509fb20b5939cf0596babf7041f2685420686216848daeb"
+        }
+      },
+      "stable_inventory_sha256": "2377cba7ca091eea7da7d6bfc556aa6c18061e06898d02c704031c7234a6a4ee",
+      "immutable_bytes": 125358632,
+      "load": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\ndisco drained=1 mt_bytes=0 head=32\noracle=6807650164307192417 rows=1000000\n",
+      "run": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nwarm worker=0 reads=131072 digest=2031586158700936318\nwarm worker=1 reads=131072 digest=3315861643951461884\nwarm worker=2 reads=131072 digest=7010199148037746423\nwarm worker=3 reads=131072 digest=15438425783090863985\nwarm worker=4 reads=131072 digest=8926482207819567588\nwarm worker=5 reads=131072 digest=7889985774823101936\nwarm worker=6 reads=131072 digest=7260998613769135535\nwarm worker=7 reads=131072 digest=16011381249040445682\nwarm reads=1048576 ns=253502669 histogram 1:4780 2:854610 3:176771 4:8507 5:966 6:721 7:1070 8:529 9:197 10:79 11:53 12:24 13:25 14:28 15:83 16:18 17:4 18:31 19:45 20:10 21:3 22:5 23:4 25:1 26:1 27:1 30:1 38:1 51:1 52:2 53:1 55:1 63:1 72:1 83:1\ntimed worker=0 reads=2000000 digest=17989706805246786692\ntimed worker=1 reads=2000000 digest=671130341480150818\ntimed worker=2 reads=2000000 digest=18292983418934675563\ntimed worker=3 reads=2000000 digest=8042800836133079346\ntimed worker=4 reads=2000000 digest=2914921202386987440\ntimed worker=5 reads=2000000 digest=2024565212690237678\ntimed worker=6 reads=2000000 digest=13438843243189602140\ntimed worker=7 reads=2000000 digest=1390022466212916510\ntimed reads=16000000 ns=3360254874 histogram 1:85249 2:13717705 3:2112326 4:54159 5:15099 6:7506 7:2308 8:634 9:201 10:86 11:39 12:25 13:96 14:429 15:1528 16:246 17:16 18:468 19:1506 20:280 21:16 22:16 23:5 24:5 25:6 26:2 28:2 29:1 32:2 33:2 34:1 35:5 36:3 39:3 40:1 42:3 44:1 45:1 53:4 54:1 56:1 57:2 71:1 72:1 74:1 83:1 87:1 92:1 102:1 119:1 125:1 391:1 987:1\nverified=1000000\noracle=6807650164307192417 rows=1000000\n"
+    }
+  ]
+}

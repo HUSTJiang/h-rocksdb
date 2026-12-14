@@ -1,0 +1,61 @@
+{
+  "study": "extended",
+  "ops": 33554432,
+  "stride": 2,
+  "reference": {
+    "buffer_mib": 4,
+    "buckets": 32768,
+    "manual": 0,
+    "block": 1024,
+    "restart": 4,
+    "filter": 1
+  },
+  "seeds": [
+    [
+      90617,
+      100609
+    ],
+    [
+      90631,
+      100637
+    ],
+    [
+      90659,
+      100651
+    ],
+    [
+      90679,
+      100693
+    ]
+  ],
+  "arms": {
+    "base": {},
+    "buffered16": {
+      "buffer_mib": 16,
+      "buckets": 131072,
+      "manual": 1
+    },
+    "disco": {},
+    "large": {
+      "buffer_mib": 16,
+      "buckets": 131072
+    },
+    "remix": {}
+  },
+  "contrasts": {
+    "large": [
+      "base",
+      "disco",
+      "remix"
+    ],
+    "buffered16": [
+      "large",
+      "disco",
+      "remix"
+    ],
+    "base": [
+      "disco",
+      "remix"
+    ]
+  }
+}

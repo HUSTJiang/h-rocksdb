@@ -1,0 +1,4657 @@
+{
+ "native": [
+  {
+   "tag": "route-7193",
+   "binary": "route_db_bench",
+   "measured_sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=filluniquerandom,flush,waitforcompaction,levelstats",
+      "--threads=1",
+      "--writes=1000000",
+      "--seed=7193",
+      "--block_restart_interval=4",
+      "--mmap_read=1"
+     ],
+     "expected": [
+      "filluniquerandom",
+      "1000000 operations",
+      "flush memtable"
+     ]
+    },
+    {
+     "name": "t1-c0-s7817-m1-scaling",
+     "cpus": "0-0",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=1",
+      "--seed=7193",
+      "--block_restart_interval=4",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=4800000",
+      "--paper_read_seed=7817"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      1,
+      4800000
+     ]
+    },
+    {
+     "name": "t4-c0-s7817-m1-scaling",
+     "cpus": "0-3",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=4",
+      "--seed=7193",
+      "--block_restart_interval=4",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=3200000",
+      "--paper_read_seed=7817"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      4,
+      3200000
+     ]
+    },
+    {
+     "name": "t8-c0-s7817-m1-scaling",
+     "cpus": "0-7",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=8",
+      "--seed=7193",
+      "--block_restart_interval=4",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=3000000",
+      "--paper_read_seed=7817"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      8,
+      3000000
+     ]
+    },
+    {
+     "name": "t16-c0-s7817-m1-scaling",
+     "cpus": "0-15",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=16",
+      "--seed=7193",
+      "--block_restart_interval=4",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=2000000",
+      "--paper_read_seed=7817"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      16,
+      2000000
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "upstream-7193",
+   "binary": "upstream_db_bench",
+   "measured_sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=filluniquerandom,flush,waitforcompaction,levelstats",
+      "--threads=1",
+      "--writes=1000000",
+      "--seed=7193",
+      "--block_restart_interval=16",
+      "--mmap_read=1"
+     ],
+     "expected": [
+      "filluniquerandom",
+      "1000000 operations",
+      "flush memtable"
+     ]
+    },
+    {
+     "name": "t16-c0-s7817-m1-scaling",
+     "cpus": "0-15",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=16",
+      "--seed=7193",
+      "--block_restart_interval=16",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=2000000",
+      "--paper_read_seed=7817"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      16,
+      2000000
+     ]
+    },
+    {
+     "name": "t8-c0-s7817-m1-scaling",
+     "cpus": "0-7",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=8",
+      "--seed=7193",
+      "--block_restart_interval=16",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=3000000",
+      "--paper_read_seed=7817"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      8,
+      3000000
+     ]
+    },
+    {
+     "name": "t4-c0-s7817-m1-scaling",
+     "cpus": "0-3",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=4",
+      "--seed=7193",
+      "--block_restart_interval=16",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=3200000",
+      "--paper_read_seed=7817"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      4,
+      3200000
+     ]
+    },
+    {
+     "name": "t1-c0-s7817-m1-scaling",
+     "cpus": "0-0",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=1",
+      "--seed=7193",
+      "--block_restart_interval=16",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=4800000",
+      "--paper_read_seed=7817"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      1,
+      4800000
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "upstream-7211",
+   "binary": "upstream_db_bench",
+   "measured_sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=filluniquerandom,flush,waitforcompaction,levelstats",
+      "--threads=1",
+      "--writes=1000000",
+      "--seed=7211",
+      "--block_restart_interval=16",
+      "--mmap_read=1"
+     ],
+     "expected": [
+      "filluniquerandom",
+      "1000000 operations",
+      "flush memtable"
+     ]
+    },
+    {
+     "name": "t8-c0-s7829-m1-scaling",
+     "cpus": "0-7",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=8",
+      "--seed=7211",
+      "--block_restart_interval=16",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=3000000",
+      "--paper_read_seed=7829"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      8,
+      3000000
+     ]
+    },
+    {
+     "name": "t16-c0-s7829-m1-scaling",
+     "cpus": "0-15",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=16",
+      "--seed=7211",
+      "--block_restart_interval=16",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=2000000",
+      "--paper_read_seed=7829"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      16,
+      2000000
+     ]
+    },
+    {
+     "name": "t1-c0-s7829-m1-scaling",
+     "cpus": "0-0",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=1",
+      "--seed=7211",
+      "--block_restart_interval=16",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=4800000",
+      "--paper_read_seed=7829"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      1,
+      4800000
+     ]
+    },
+    {
+     "name": "t4-c0-s7829-m1-scaling",
+     "cpus": "0-3",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=4",
+      "--seed=7211",
+      "--block_restart_interval=16",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=3200000",
+      "--paper_read_seed=7829"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      4,
+      3200000
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "route-7211",
+   "binary": "route_db_bench",
+   "measured_sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=filluniquerandom,flush,waitforcompaction,levelstats",
+      "--threads=1",
+      "--writes=1000000",
+      "--seed=7211",
+      "--block_restart_interval=4",
+      "--mmap_read=1"
+     ],
+     "expected": [
+      "filluniquerandom",
+      "1000000 operations",
+      "flush memtable"
+     ]
+    },
+    {
+     "name": "t4-c0-s7829-m1-scaling",
+     "cpus": "0-3",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=4",
+      "--seed=7211",
+      "--block_restart_interval=4",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=3200000",
+      "--paper_read_seed=7829"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      4,
+      3200000
+     ]
+    },
+    {
+     "name": "t1-c0-s7829-m1-scaling",
+     "cpus": "0-0",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=1",
+      "--seed=7211",
+      "--block_restart_interval=4",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=4800000",
+      "--paper_read_seed=7829"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      1,
+      4800000
+     ]
+    },
+    {
+     "name": "t16-c0-s7829-m1-scaling",
+     "cpus": "0-15",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=16",
+      "--seed=7211",
+      "--block_restart_interval=4",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=2000000",
+      "--paper_read_seed=7829"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      16,
+      2000000
+     ]
+    },
+    {
+     "name": "t8-c0-s7829-m1-scaling",
+     "cpus": "0-7",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=8",
+      "--seed=7211",
+      "--block_restart_interval=4",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=3000000",
+      "--paper_read_seed=7829"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      8,
+      3000000
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "route-7219",
+   "binary": "route_db_bench",
+   "measured_sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=filluniquerandom,flush,waitforcompaction,levelstats",
+      "--threads=1",
+      "--writes=1000000",
+      "--seed=7219",
+      "--block_restart_interval=4",
+      "--mmap_read=1"
+     ],
+     "expected": [
+      "filluniquerandom",
+      "1000000 operations",
+      "flush memtable"
+     ]
+    },
+    {
+     "name": "t16-c0-s7841-m1-scaling",
+     "cpus": "0-15",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=16",
+      "--seed=7219",
+      "--block_restart_interval=4",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=2000000",
+      "--paper_read_seed=7841"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      16,
+      2000000
+     ]
+    },
+    {
+     "name": "t8-c0-s7841-m1-scaling",
+     "cpus": "0-7",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=8",
+      "--seed=7219",
+      "--block_restart_interval=4",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=3000000",
+      "--paper_read_seed=7841"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      8,
+      3000000
+     ]
+    },
+    {
+     "name": "t4-c0-s7841-m1-scaling",
+     "cpus": "0-3",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=4",
+      "--seed=7219",
+      "--block_restart_interval=4",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=3200000",
+      "--paper_read_seed=7841"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      4,
+      3200000
+     ]
+    },
+    {
+     "name": "t1-c0-s7841-m1-scaling",
+     "cpus": "0-0",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--preload_table_readers=1",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--gaussdb_num_tables=0",
+      "--epoch_slab=1",
+      "--route_read_table=1",
+      "--bloom_bits=0",
+      "--epoch_non_bottom_stages=3",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=1",
+      "--seed=7219",
+      "--block_restart_interval=4",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=4800000",
+      "--paper_read_seed=7841"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      1,
+      4800000
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "upstream-7219",
+   "binary": "upstream_db_bench",
+   "measured_sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=filluniquerandom,flush,waitforcompaction,levelstats",
+      "--threads=1",
+      "--writes=1000000",
+      "--seed=7219",
+      "--block_restart_interval=16",
+      "--mmap_read=1"
+     ],
+     "expected": [
+      "filluniquerandom",
+      "1000000 operations",
+      "flush memtable"
+     ]
+    },
+    {
+     "name": "t1-c0-s7841-m1-scaling",
+     "cpus": "0-0",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=1",
+      "--seed=7219",
+      "--block_restart_interval=16",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=4800000",
+      "--paper_read_seed=7841"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      1,
+      4800000
+     ]
+    },
+    {
+     "name": "t4-c0-s7841-m1-scaling",
+     "cpus": "0-3",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=4",
+      "--seed=7219",
+      "--block_restart_interval=16",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=3200000",
+      "--paper_read_seed=7841"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      4,
+      3200000
+     ]
+    },
+    {
+     "name": "t8-c0-s7841-m1-scaling",
+     "cpus": "0-7",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=8",
+      "--seed=7219",
+      "--block_restart_interval=16",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=3000000",
+      "--paper_read_seed=7841"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      8,
+      3000000
+     ]
+    },
+    {
+     "name": "t16-c0-s7841-m1-scaling",
+     "cpus": "0-15",
+     "args": [
+      "--db={db}",
+      "--num=1000000",
+      "--key_size=32",
+      "--value_size=80",
+      "--value_size_distribution_type=fixed",
+      "--compression_type=none",
+      "--disable_wal=0",
+      "--sync=0",
+      "--cache_size=0",
+      "--cache_index_and_filter_blocks=0",
+      "--open_files=-1",
+      "--verify_checksum=1",
+      "--histogram=1",
+      "--statistics=0",
+      "--read_random_exp_range=0",
+      "--reverse_key_bytes=1",
+      "--bloom_bits=10",
+      "--block_size=4096",
+      "--write_buffer_size=4194304",
+      "--target_file_size_base=4194304",
+      "--target_file_size_multiplier=1",
+      "--max_bytes_for_level_base=16777216",
+      "--max_bytes_for_level_multiplier=4",
+      "--level_compaction_dynamic_level_bytes=0",
+      "--max_write_buffer_number=8",
+      "--max_background_jobs=8",
+      "--max_background_compactions=8",
+      "--max_background_flushes=4",
+      "--benchmarks=readtocache,readrandom",
+      "--threads=16",
+      "--seed=7219",
+      "--block_restart_interval=16",
+      "--mmap_read=1",
+      "--use_existing_db=1",
+      "--reads=2000000",
+      "--paper_read_seed=7841"
+     ],
+     "expected": [
+      "readtocache",
+      "readrandom"
+     ],
+     "native_audit": [
+      16,
+      2000000
+     ]
+    }
+   ]
+  }
+ ],
+ "screen": [
+  {
+   "tag": "screen-16-8",
+   "binary": "level_get",
+   "measured_sha256": "ef9d574f79abc738b77afa67aa516a3facb428f1b9d660f429e538e5b39dbab0",
+   "environment": {
+    "LEVEL_RESTART": "16",
+    "LEVEL_CACHE_MIB": "8"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7019"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7019"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "107019",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13959080784159596615",
+      "worker 1 125000 0 3423998153362096883",
+      "worker 2 125000 0 11514031989902993399",
+      "worker 3 125000 0 14092269897248459108",
+      "worker 4 125000 0 12756893410306130035",
+      "worker 5 125000 0 15515078894664661694",
+      "worker 6 125000 0 501992734907578811",
+      "worker 7 125000 0 18078843248121889225",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7507",
+      "10000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 25216 224784 3038680852531452392",
+      "worker 1 25079 224921 16671913036477353349",
+      "worker 2 24959 225041 1205483194962976475",
+      "worker 3 24946 225054 1904685846223007157",
+      "worker 4 25213 224787 3367240784356474426",
+      "worker 5 25114 224886 17928319815718717864",
+      "worker 6 24983 225017 8002642548573519516",
+      "worker 7 25117 224883 18026687688730850525",
+      "measured ops=2000000 hit=200627 miss=1799373"
+     ]
+    },
+    {
+     "name": "read-1",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7507",
+      "1000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 250000 0 729658598143047976",
+      "worker 1 250000 0 154371734146831301",
+      "worker 2 250000 0 1366717859073778011",
+      "worker 3 250000 0 13727139103562091701",
+      "worker 4 250000 0 14861155476904176762",
+      "worker 5 250000 0 7328708040889269800",
+      "worker 6 250000 0 16837573920951706396",
+      "worker 7 250000 0 14617085172948619165",
+      "measured ops=2000000 hit=2000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-2",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7523",
+      "1000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 250000 0 4281012591252035547",
+      "worker 1 250000 0 14900754547013878646",
+      "worker 2 250000 0 12434906634100126685",
+      "worker 3 250000 0 13023068887238315095",
+      "worker 4 250000 0 10010657744415682549",
+      "worker 5 250000 0 13614270524501381101",
+      "worker 6 250000 0 15859752207503802871",
+      "worker 7 250000 0 422615359520045145",
+      "measured ops=2000000 hit=2000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-3",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7523",
+      "10000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 25061 224939 14498906840388966235",
+      "worker 1 24798 225202 7996534250069779062",
+      "worker 2 24992 225008 10848958777530313053",
+      "worker 3 25019 224981 1852586119139954647",
+      "worker 4 24869 225131 12100763393779419829",
+      "worker 5 25015 224985 17961534225735550445",
+      "worker 6 24620 225380 10785278044960188791",
+      "worker 7 24944 225056 17880009629850958745",
+      "measured ops=2000000 hit=199318 miss=1800682"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "screen-4-8",
+   "binary": "level_get",
+   "measured_sha256": "ef9d574f79abc738b77afa67aa516a3facb428f1b9d660f429e538e5b39dbab0",
+   "environment": {
+    "LEVEL_RESTART": "4",
+    "LEVEL_CACHE_MIB": "8"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7019"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7019"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "107019",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13959080784159596615",
+      "worker 1 125000 0 3423998153362096883",
+      "worker 2 125000 0 11514031989902993399",
+      "worker 3 125000 0 14092269897248459108",
+      "worker 4 125000 0 12756893410306130035",
+      "worker 5 125000 0 15515078894664661694",
+      "worker 6 125000 0 501992734907578811",
+      "worker 7 125000 0 18078843248121889225",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7507",
+      "1000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 250000 0 729658598143047976",
+      "worker 1 250000 0 154371734146831301",
+      "worker 2 250000 0 1366717859073778011",
+      "worker 3 250000 0 13727139103562091701",
+      "worker 4 250000 0 14861155476904176762",
+      "worker 5 250000 0 7328708040889269800",
+      "worker 6 250000 0 16837573920951706396",
+      "worker 7 250000 0 14617085172948619165",
+      "measured ops=2000000 hit=2000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-1",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7507",
+      "10000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 25216 224784 3038680852531452392",
+      "worker 1 25079 224921 16671913036477353349",
+      "worker 2 24959 225041 1205483194962976475",
+      "worker 3 24946 225054 1904685846223007157",
+      "worker 4 25213 224787 3367240784356474426",
+      "worker 5 25114 224886 17928319815718717864",
+      "worker 6 24983 225017 8002642548573519516",
+      "worker 7 25117 224883 18026687688730850525",
+      "measured ops=2000000 hit=200627 miss=1799373"
+     ]
+    },
+    {
+     "name": "read-2",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7523",
+      "10000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 25061 224939 14498906840388966235",
+      "worker 1 24798 225202 7996534250069779062",
+      "worker 2 24992 225008 10848958777530313053",
+      "worker 3 25019 224981 1852586119139954647",
+      "worker 4 24869 225131 12100763393779419829",
+      "worker 5 25015 224985 17961534225735550445",
+      "worker 6 24620 225380 10785278044960188791",
+      "worker 7 24944 225056 17880009629850958745",
+      "measured ops=2000000 hit=199318 miss=1800682"
+     ]
+    },
+    {
+     "name": "read-3",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7523",
+      "1000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 250000 0 4281012591252035547",
+      "worker 1 250000 0 14900754547013878646",
+      "worker 2 250000 0 12434906634100126685",
+      "worker 3 250000 0 13023068887238315095",
+      "worker 4 250000 0 10010657744415682549",
+      "worker 5 250000 0 13614270524501381101",
+      "worker 6 250000 0 15859752207503802871",
+      "worker 7 250000 0 422615359520045145",
+      "measured ops=2000000 hit=2000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "screen-16-64",
+   "binary": "level_get",
+   "measured_sha256": "ef9d574f79abc738b77afa67aa516a3facb428f1b9d660f429e538e5b39dbab0",
+   "environment": {
+    "LEVEL_RESTART": "16",
+    "LEVEL_CACHE_MIB": "64"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7019"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7019"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "107019",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13959080784159596615",
+      "worker 1 125000 0 3423998153362096883",
+      "worker 2 125000 0 11514031989902993399",
+      "worker 3 125000 0 14092269897248459108",
+      "worker 4 125000 0 12756893410306130035",
+      "worker 5 125000 0 15515078894664661694",
+      "worker 6 125000 0 501992734907578811",
+      "worker 7 125000 0 18078843248121889225",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7507",
+      "10000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 25216 224784 3038680852531452392",
+      "worker 1 25079 224921 16671913036477353349",
+      "worker 2 24959 225041 1205483194962976475",
+      "worker 3 24946 225054 1904685846223007157",
+      "worker 4 25213 224787 3367240784356474426",
+      "worker 5 25114 224886 17928319815718717864",
+      "worker 6 24983 225017 8002642548573519516",
+      "worker 7 25117 224883 18026687688730850525",
+      "measured ops=2000000 hit=200627 miss=1799373"
+     ]
+    },
+    {
+     "name": "read-1",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7507",
+      "1000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 250000 0 729658598143047976",
+      "worker 1 250000 0 154371734146831301",
+      "worker 2 250000 0 1366717859073778011",
+      "worker 3 250000 0 13727139103562091701",
+      "worker 4 250000 0 14861155476904176762",
+      "worker 5 250000 0 7328708040889269800",
+      "worker 6 250000 0 16837573920951706396",
+      "worker 7 250000 0 14617085172948619165",
+      "measured ops=2000000 hit=2000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-2",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7523",
+      "1000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 250000 0 4281012591252035547",
+      "worker 1 250000 0 14900754547013878646",
+      "worker 2 250000 0 12434906634100126685",
+      "worker 3 250000 0 13023068887238315095",
+      "worker 4 250000 0 10010657744415682549",
+      "worker 5 250000 0 13614270524501381101",
+      "worker 6 250000 0 15859752207503802871",
+      "worker 7 250000 0 422615359520045145",
+      "measured ops=2000000 hit=2000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-3",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7523",
+      "10000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 25061 224939 14498906840388966235",
+      "worker 1 24798 225202 7996534250069779062",
+      "worker 2 24992 225008 10848958777530313053",
+      "worker 3 25019 224981 1852586119139954647",
+      "worker 4 24869 225131 12100763393779419829",
+      "worker 5 25015 224985 17961534225735550445",
+      "worker 6 24620 225380 10785278044960188791",
+      "worker 7 24944 225056 17880009629850958745",
+      "measured ops=2000000 hit=199318 miss=1800682"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "screen-4-64",
+   "binary": "level_get",
+   "measured_sha256": "ef9d574f79abc738b77afa67aa516a3facb428f1b9d660f429e538e5b39dbab0",
+   "environment": {
+    "LEVEL_RESTART": "4",
+    "LEVEL_CACHE_MIB": "64"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7019"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7019"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "107019",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13959080784159596615",
+      "worker 1 125000 0 3423998153362096883",
+      "worker 2 125000 0 11514031989902993399",
+      "worker 3 125000 0 14092269897248459108",
+      "worker 4 125000 0 12756893410306130035",
+      "worker 5 125000 0 15515078894664661694",
+      "worker 6 125000 0 501992734907578811",
+      "worker 7 125000 0 18078843248121889225",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7507",
+      "1000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 250000 0 729658598143047976",
+      "worker 1 250000 0 154371734146831301",
+      "worker 2 250000 0 1366717859073778011",
+      "worker 3 250000 0 13727139103562091701",
+      "worker 4 250000 0 14861155476904176762",
+      "worker 5 250000 0 7328708040889269800",
+      "worker 6 250000 0 16837573920951706396",
+      "worker 7 250000 0 14617085172948619165",
+      "measured ops=2000000 hit=2000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-1",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7507",
+      "10000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 25216 224784 3038680852531452392",
+      "worker 1 25079 224921 16671913036477353349",
+      "worker 2 24959 225041 1205483194962976475",
+      "worker 3 24946 225054 1904685846223007157",
+      "worker 4 25213 224787 3367240784356474426",
+      "worker 5 25114 224886 17928319815718717864",
+      "worker 6 24983 225017 8002642548573519516",
+      "worker 7 25117 224883 18026687688730850525",
+      "measured ops=2000000 hit=200627 miss=1799373"
+     ]
+    },
+    {
+     "name": "read-2",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7523",
+      "10000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 25061 224939 14498906840388966235",
+      "worker 1 24798 225202 7996534250069779062",
+      "worker 2 24992 225008 10848958777530313053",
+      "worker 3 25019 224981 1852586119139954647",
+      "worker 4 24869 225131 12100763393779419829",
+      "worker 5 25015 224985 17961534225735550445",
+      "worker 6 24620 225380 10785278044960188791",
+      "worker 7 24944 225056 17880009629850958745",
+      "measured ops=2000000 hit=199318 miss=1800682"
+     ]
+    },
+    {
+     "name": "read-3",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7523",
+      "1000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 250000 0 4281012591252035547",
+      "worker 1 250000 0 14900754547013878646",
+      "worker 2 250000 0 12434906634100126685",
+      "worker 3 250000 0 13023068887238315095",
+      "worker 4 250000 0 10010657744415682549",
+      "worker 5 250000 0 13614270524501381101",
+      "worker 6 250000 0 15859752207503802871",
+      "worker 7 250000 0 422615359520045145",
+      "measured ops=2000000 hit=2000000 miss=0"
+     ]
+    }
+   ]
+  }
+ ],
+ "formal": [
+  {
+   "tag": "route-7307-hit",
+   "binary": "route_get",
+   "measured_sha256": "fcb975a9dac454bc1422da51162b44ded24c3428a961627dd276a6619c20a1ed",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7307"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7307"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "107307",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 11527480249732891084",
+      "worker 1 125000 0 11105889353883665756",
+      "worker 2 125000 0 6114037108645418312",
+      "worker 3 125000 0 815971130910613685",
+      "worker 4 125000 0 8588485371978739053",
+      "worker 5 125000 0 14192425319942988678",
+      "worker 6 125000 0 6511639375672305616",
+      "worker 7 125000 0 10671986658513500590",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "8053",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 11929282051448856744",
+      "worker 1 2000000 0 2885006336514472993",
+      "worker 2 2000000 0 7187235983921434109",
+      "worker 3 2000000 0 3935190549746324630",
+      "worker 4 2000000 0 13772860048140478026",
+      "worker 5 2000000 0 15051766351878437355",
+      "worker 6 2000000 0 9353914998719916603",
+      "worker 7 2000000 0 15114541962170576412",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "route-7307-miss",
+   "binary": "route_get",
+   "measured_sha256": "fcb975a9dac454bc1422da51162b44ded24c3428a961627dd276a6619c20a1ed",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7307"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7307"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "107307",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 11527480249732891084",
+      "worker 1 125000 0 11105889353883665756",
+      "worker 2 125000 0 6114037108645418312",
+      "worker 3 125000 0 815971130910613685",
+      "worker 4 125000 0 8588485371978739053",
+      "worker 5 125000 0 14192425319942988678",
+      "worker 6 125000 0 6511639375672305616",
+      "worker 7 125000 0 10671986658513500590",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "8053",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400193 3599807 498820281455958948",
+      "worker 1 399469 3600531 18357988177424380794",
+      "worker 2 401004 3598996 4641341252875179309",
+      "worker 3 400862 3599138 13898559690333872584",
+      "worker 4 400030 3599970 7140262439841173076",
+      "worker 5 400654 3599346 9934226641519759013",
+      "worker 6 400344 3599656 11723917793855741016",
+      "worker 7 400422 3599578 8160111054851057212",
+      "measured ops=32000000 hit=3202978 miss=28797022"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "level-7307-miss",
+   "binary": "level_get",
+   "measured_sha256": "ef9d574f79abc738b77afa67aa516a3facb428f1b9d660f429e538e5b39dbab0",
+   "environment": {
+    "LEVEL_RESTART": "4",
+    "LEVEL_CACHE_MIB": "64"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7307"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7307"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "107307",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 11527480249732891084",
+      "worker 1 125000 0 11105889353883665756",
+      "worker 2 125000 0 6114037108645418312",
+      "worker 3 125000 0 815971130910613685",
+      "worker 4 125000 0 8588485371978739053",
+      "worker 5 125000 0 14192425319942988678",
+      "worker 6 125000 0 6511639375672305616",
+      "worker 7 125000 0 10671986658513500590",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "8053",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400193 3599807 498820281455958948",
+      "worker 1 399469 3600531 18357988177424380794",
+      "worker 2 401004 3598996 4641341252875179309",
+      "worker 3 400862 3599138 13898559690333872584",
+      "worker 4 400030 3599970 7140262439841173076",
+      "worker 5 400654 3599346 9934226641519759013",
+      "worker 6 400344 3599656 11723917793855741016",
+      "worker 7 400422 3599578 8160111054851057212",
+      "measured ops=32000000 hit=3202978 miss=28797022"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "level-7307-hit",
+   "binary": "level_get",
+   "measured_sha256": "ef9d574f79abc738b77afa67aa516a3facb428f1b9d660f429e538e5b39dbab0",
+   "environment": {
+    "LEVEL_RESTART": "16",
+    "LEVEL_CACHE_MIB": "8"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7307"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7307"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "107307",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 11527480249732891084",
+      "worker 1 125000 0 11105889353883665756",
+      "worker 2 125000 0 6114037108645418312",
+      "worker 3 125000 0 815971130910613685",
+      "worker 4 125000 0 8588485371978739053",
+      "worker 5 125000 0 14192425319942988678",
+      "worker 6 125000 0 6511639375672305616",
+      "worker 7 125000 0 10671986658513500590",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "8053",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 11929282051448856744",
+      "worker 1 2000000 0 2885006336514472993",
+      "worker 2 2000000 0 7187235983921434109",
+      "worker 3 2000000 0 3935190549746324630",
+      "worker 4 2000000 0 13772860048140478026",
+      "worker 5 2000000 0 15051766351878437355",
+      "worker 6 2000000 0 9353914998719916603",
+      "worker 7 2000000 0 15114541962170576412",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "upstream-7307-hit",
+   "binary": "upstream_get",
+   "measured_sha256": "b2b8703c07b6cd38d81f78186dd627f09b6a2da7d44e2b7dc520942611254c3c",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7307"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7307"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "107307",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 11527480249732891084",
+      "worker 1 125000 0 11105889353883665756",
+      "worker 2 125000 0 6114037108645418312",
+      "worker 3 125000 0 815971130910613685",
+      "worker 4 125000 0 8588485371978739053",
+      "worker 5 125000 0 14192425319942988678",
+      "worker 6 125000 0 6511639375672305616",
+      "worker 7 125000 0 10671986658513500590",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "8053",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 11929282051448856744",
+      "worker 1 2000000 0 2885006336514472993",
+      "worker 2 2000000 0 7187235983921434109",
+      "worker 3 2000000 0 3935190549746324630",
+      "worker 4 2000000 0 13772860048140478026",
+      "worker 5 2000000 0 15051766351878437355",
+      "worker 6 2000000 0 9353914998719916603",
+      "worker 7 2000000 0 15114541962170576412",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "upstream-7307-miss",
+   "binary": "upstream_get",
+   "measured_sha256": "b2b8703c07b6cd38d81f78186dd627f09b6a2da7d44e2b7dc520942611254c3c",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7307"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7307"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "107307",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 11527480249732891084",
+      "worker 1 125000 0 11105889353883665756",
+      "worker 2 125000 0 6114037108645418312",
+      "worker 3 125000 0 815971130910613685",
+      "worker 4 125000 0 8588485371978739053",
+      "worker 5 125000 0 14192425319942988678",
+      "worker 6 125000 0 6511639375672305616",
+      "worker 7 125000 0 10671986658513500590",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "8053",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400193 3599807 498820281455958948",
+      "worker 1 399469 3600531 18357988177424380794",
+      "worker 2 401004 3598996 4641341252875179309",
+      "worker 3 400862 3599138 13898559690333872584",
+      "worker 4 400030 3599970 7140262439841173076",
+      "worker 5 400654 3599346 9934226641519759013",
+      "worker 6 400344 3599656 11723917793855741016",
+      "worker 7 400422 3599578 8160111054851057212",
+      "measured ops=32000000 hit=3202978 miss=28797022"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "level-7321-miss",
+   "binary": "level_get",
+   "measured_sha256": "ef9d574f79abc738b77afa67aa516a3facb428f1b9d660f429e538e5b39dbab0",
+   "environment": {
+    "LEVEL_RESTART": "4",
+    "LEVEL_CACHE_MIB": "64"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7321"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7321"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "107321",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13286925793096169515",
+      "worker 1 125000 0 7062487018320587242",
+      "worker 2 125000 0 5284432133115090042",
+      "worker 3 125000 0 2409265674536924432",
+      "worker 4 125000 0 9788057701165050874",
+      "worker 5 125000 0 13193525269636617953",
+      "worker 6 125000 0 4532234204066854189",
+      "worker 7 125000 0 5920879995102297746",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "8059",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400344 3599656 11723917793855741016",
+      "worker 1 400422 3599578 8160111054851057212",
+      "worker 2 399634 3600366 9693740540719852009",
+      "worker 3 399683 3600317 11597299882815286015",
+      "worker 4 400217 3599783 17996878280805399445",
+      "worker 5 400444 3599556 7494360146305681584",
+      "worker 6 400349 3599651 13186426403530244560",
+      "worker 7 401971 3598029 1636421550731276552",
+      "measured ops=32000000 hit=3203064 miss=28796936"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "level-7321-hit",
+   "binary": "level_get",
+   "measured_sha256": "ef9d574f79abc738b77afa67aa516a3facb428f1b9d660f429e538e5b39dbab0",
+   "environment": {
+    "LEVEL_RESTART": "16",
+    "LEVEL_CACHE_MIB": "8"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7321"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7321"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "107321",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13286925793096169515",
+      "worker 1 125000 0 7062487018320587242",
+      "worker 2 125000 0 5284432133115090042",
+      "worker 3 125000 0 2409265674536924432",
+      "worker 4 125000 0 9788057701165050874",
+      "worker 5 125000 0 13193525269636617953",
+      "worker 6 125000 0 4532234204066854189",
+      "worker 7 125000 0 5920879995102297746",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "8059",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 9353914998719916603",
+      "worker 1 2000000 0 15114541962170576412",
+      "worker 2 2000000 0 8821240116970965052",
+      "worker 3 2000000 0 9509183683727878439",
+      "worker 4 2000000 0 14701954127881615380",
+      "worker 5 2000000 0 17420696518819417086",
+      "worker 6 2000000 0 10408272479289732415",
+      "worker 7 2000000 0 11784394058651691011",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "upstream-7321-hit",
+   "binary": "upstream_get",
+   "measured_sha256": "b2b8703c07b6cd38d81f78186dd627f09b6a2da7d44e2b7dc520942611254c3c",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7321"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7321"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "107321",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13286925793096169515",
+      "worker 1 125000 0 7062487018320587242",
+      "worker 2 125000 0 5284432133115090042",
+      "worker 3 125000 0 2409265674536924432",
+      "worker 4 125000 0 9788057701165050874",
+      "worker 5 125000 0 13193525269636617953",
+      "worker 6 125000 0 4532234204066854189",
+      "worker 7 125000 0 5920879995102297746",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "8059",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 9353914998719916603",
+      "worker 1 2000000 0 15114541962170576412",
+      "worker 2 2000000 0 8821240116970965052",
+      "worker 3 2000000 0 9509183683727878439",
+      "worker 4 2000000 0 14701954127881615380",
+      "worker 5 2000000 0 17420696518819417086",
+      "worker 6 2000000 0 10408272479289732415",
+      "worker 7 2000000 0 11784394058651691011",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "upstream-7321-miss",
+   "binary": "upstream_get",
+   "measured_sha256": "b2b8703c07b6cd38d81f78186dd627f09b6a2da7d44e2b7dc520942611254c3c",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7321"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7321"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "107321",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13286925793096169515",
+      "worker 1 125000 0 7062487018320587242",
+      "worker 2 125000 0 5284432133115090042",
+      "worker 3 125000 0 2409265674536924432",
+      "worker 4 125000 0 9788057701165050874",
+      "worker 5 125000 0 13193525269636617953",
+      "worker 6 125000 0 4532234204066854189",
+      "worker 7 125000 0 5920879995102297746",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "8059",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400344 3599656 11723917793855741016",
+      "worker 1 400422 3599578 8160111054851057212",
+      "worker 2 399634 3600366 9693740540719852009",
+      "worker 3 399683 3600317 11597299882815286015",
+      "worker 4 400217 3599783 17996878280805399445",
+      "worker 5 400444 3599556 7494360146305681584",
+      "worker 6 400349 3599651 13186426403530244560",
+      "worker 7 401971 3598029 1636421550731276552",
+      "measured ops=32000000 hit=3203064 miss=28796936"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "route-7321-miss",
+   "binary": "route_get",
+   "measured_sha256": "fcb975a9dac454bc1422da51162b44ded24c3428a961627dd276a6619c20a1ed",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7321"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7321"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "107321",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13286925793096169515",
+      "worker 1 125000 0 7062487018320587242",
+      "worker 2 125000 0 5284432133115090042",
+      "worker 3 125000 0 2409265674536924432",
+      "worker 4 125000 0 9788057701165050874",
+      "worker 5 125000 0 13193525269636617953",
+      "worker 6 125000 0 4532234204066854189",
+      "worker 7 125000 0 5920879995102297746",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "8059",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400344 3599656 11723917793855741016",
+      "worker 1 400422 3599578 8160111054851057212",
+      "worker 2 399634 3600366 9693740540719852009",
+      "worker 3 399683 3600317 11597299882815286015",
+      "worker 4 400217 3599783 17996878280805399445",
+      "worker 5 400444 3599556 7494360146305681584",
+      "worker 6 400349 3599651 13186426403530244560",
+      "worker 7 401971 3598029 1636421550731276552",
+      "measured ops=32000000 hit=3203064 miss=28796936"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "route-7321-hit",
+   "binary": "route_get",
+   "measured_sha256": "fcb975a9dac454bc1422da51162b44ded24c3428a961627dd276a6619c20a1ed",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7321"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7321"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "107321",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13286925793096169515",
+      "worker 1 125000 0 7062487018320587242",
+      "worker 2 125000 0 5284432133115090042",
+      "worker 3 125000 0 2409265674536924432",
+      "worker 4 125000 0 9788057701165050874",
+      "worker 5 125000 0 13193525269636617953",
+      "worker 6 125000 0 4532234204066854189",
+      "worker 7 125000 0 5920879995102297746",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "8059",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 9353914998719916603",
+      "worker 1 2000000 0 15114541962170576412",
+      "worker 2 2000000 0 8821240116970965052",
+      "worker 3 2000000 0 9509183683727878439",
+      "worker 4 2000000 0 14701954127881615380",
+      "worker 5 2000000 0 17420696518819417086",
+      "worker 6 2000000 0 10408272479289732415",
+      "worker 7 2000000 0 11784394058651691011",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "upstream-7331-hit",
+   "binary": "upstream_get",
+   "measured_sha256": "b2b8703c07b6cd38d81f78186dd627f09b6a2da7d44e2b7dc520942611254c3c",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7331"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7331"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "107331",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 16335729831871806738",
+      "worker 1 125000 0 16122559286531401375",
+      "worker 2 125000 0 16184014474456935309",
+      "worker 3 125000 0 974654771965197867",
+      "worker 4 125000 0 16208087270816995228",
+      "worker 5 125000 0 12947893904679283069",
+      "worker 6 125000 0 16916173822457905442",
+      "worker 7 125000 0 13474925118271940128",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "8069",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 3638726493861642915",
+      "worker 1 2000000 0 6183429075416301282",
+      "worker 2 2000000 0 4359295653030309624",
+      "worker 3 2000000 0 18194634858458386431",
+      "worker 4 2000000 0 4833640644130631753",
+      "worker 5 2000000 0 13762277102976654629",
+      "worker 6 2000000 0 16891619084215393140",
+      "worker 7 2000000 0 11363063220711400580",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "upstream-7331-miss",
+   "binary": "upstream_get",
+   "measured_sha256": "b2b8703c07b6cd38d81f78186dd627f09b6a2da7d44e2b7dc520942611254c3c",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7331"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7331"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "107331",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 16335729831871806738",
+      "worker 1 125000 0 16122559286531401375",
+      "worker 2 125000 0 16184014474456935309",
+      "worker 3 125000 0 974654771965197867",
+      "worker 4 125000 0 16208087270816995228",
+      "worker 5 125000 0 12947893904679283069",
+      "worker 6 125000 0 16916173822457905442",
+      "worker 7 125000 0 13474925118271940128",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "8069",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400843 3599157 270456193388564787",
+      "worker 1 400595 3599405 4422431256921205669",
+      "worker 2 400221 3599779 10247118089404871232",
+      "worker 3 400323 3599677 12682355146793136174",
+      "worker 4 399513 3600487 1353817933824510344",
+      "worker 5 400617 3599383 5680168304444150999",
+      "worker 6 401287 3598713 2902703160770333367",
+      "worker 7 400611 3599389 1754477298499614686",
+      "measured ops=32000000 hit=3204010 miss=28795990"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "route-7331-miss",
+   "binary": "route_get",
+   "measured_sha256": "fcb975a9dac454bc1422da51162b44ded24c3428a961627dd276a6619c20a1ed",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7331"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7331"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "107331",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 16335729831871806738",
+      "worker 1 125000 0 16122559286531401375",
+      "worker 2 125000 0 16184014474456935309",
+      "worker 3 125000 0 974654771965197867",
+      "worker 4 125000 0 16208087270816995228",
+      "worker 5 125000 0 12947893904679283069",
+      "worker 6 125000 0 16916173822457905442",
+      "worker 7 125000 0 13474925118271940128",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "8069",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400843 3599157 270456193388564787",
+      "worker 1 400595 3599405 4422431256921205669",
+      "worker 2 400221 3599779 10247118089404871232",
+      "worker 3 400323 3599677 12682355146793136174",
+      "worker 4 399513 3600487 1353817933824510344",
+      "worker 5 400617 3599383 5680168304444150999",
+      "worker 6 401287 3598713 2902703160770333367",
+      "worker 7 400611 3599389 1754477298499614686",
+      "measured ops=32000000 hit=3204010 miss=28795990"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "route-7331-hit",
+   "binary": "route_get",
+   "measured_sha256": "fcb975a9dac454bc1422da51162b44ded24c3428a961627dd276a6619c20a1ed",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7331"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7331"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "107331",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 16335729831871806738",
+      "worker 1 125000 0 16122559286531401375",
+      "worker 2 125000 0 16184014474456935309",
+      "worker 3 125000 0 974654771965197867",
+      "worker 4 125000 0 16208087270816995228",
+      "worker 5 125000 0 12947893904679283069",
+      "worker 6 125000 0 16916173822457905442",
+      "worker 7 125000 0 13474925118271940128",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "8069",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 3638726493861642915",
+      "worker 1 2000000 0 6183429075416301282",
+      "worker 2 2000000 0 4359295653030309624",
+      "worker 3 2000000 0 18194634858458386431",
+      "worker 4 2000000 0 4833640644130631753",
+      "worker 5 2000000 0 13762277102976654629",
+      "worker 6 2000000 0 16891619084215393140",
+      "worker 7 2000000 0 11363063220711400580",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "level-7331-hit",
+   "binary": "level_get",
+   "measured_sha256": "ef9d574f79abc738b77afa67aa516a3facb428f1b9d660f429e538e5b39dbab0",
+   "environment": {
+    "LEVEL_RESTART": "16",
+    "LEVEL_CACHE_MIB": "8"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7331"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7331"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "107331",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 16335729831871806738",
+      "worker 1 125000 0 16122559286531401375",
+      "worker 2 125000 0 16184014474456935309",
+      "worker 3 125000 0 974654771965197867",
+      "worker 4 125000 0 16208087270816995228",
+      "worker 5 125000 0 12947893904679283069",
+      "worker 6 125000 0 16916173822457905442",
+      "worker 7 125000 0 13474925118271940128",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "8069",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 3638726493861642915",
+      "worker 1 2000000 0 6183429075416301282",
+      "worker 2 2000000 0 4359295653030309624",
+      "worker 3 2000000 0 18194634858458386431",
+      "worker 4 2000000 0 4833640644130631753",
+      "worker 5 2000000 0 13762277102976654629",
+      "worker 6 2000000 0 16891619084215393140",
+      "worker 7 2000000 0 11363063220711400580",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "level-7331-miss",
+   "binary": "level_get",
+   "measured_sha256": "ef9d574f79abc738b77afa67aa516a3facb428f1b9d660f429e538e5b39dbab0",
+   "environment": {
+    "LEVEL_RESTART": "4",
+    "LEVEL_CACHE_MIB": "64"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7331"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7331"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "107331",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 16335729831871806738",
+      "worker 1 125000 0 16122559286531401375",
+      "worker 2 125000 0 16184014474456935309",
+      "worker 3 125000 0 974654771965197867",
+      "worker 4 125000 0 16208087270816995228",
+      "worker 5 125000 0 12947893904679283069",
+      "worker 6 125000 0 16916173822457905442",
+      "worker 7 125000 0 13474925118271940128",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "8069",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400843 3599157 270456193388564787",
+      "worker 1 400595 3599405 4422431256921205669",
+      "worker 2 400221 3599779 10247118089404871232",
+      "worker 3 400323 3599677 12682355146793136174",
+      "worker 4 399513 3600487 1353817933824510344",
+      "worker 5 400617 3599383 5680168304444150999",
+      "worker 6 401287 3598713 2902703160770333367",
+      "worker 7 400611 3599389 1754477298499614686",
+      "measured ops=32000000 hit=3204010 miss=28795990"
+     ]
+    }
+   ]
+  }
+ ],
+ "remix-screen": [
+  {
+   "tag": "screen-c0",
+   "binary": "remix_get",
+   "measured_sha256": "eee7d980b2fd73d60c31cbd4463f733f4a1d2ca739ea9c297749f99a5448fd32",
+   "environment": {
+    "REMIX_CACHE_MIB": "0"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7019"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7019"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "107019",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13959080784159596615",
+      "worker 1 125000 0 3423998153362096883",
+      "worker 2 125000 0 11514031989902993399",
+      "worker 3 125000 0 14092269897248459108",
+      "worker 4 125000 0 12756893410306130035",
+      "worker 5 125000 0 15515078894664661694",
+      "worker 6 125000 0 501992734907578811",
+      "worker 7 125000 0 18078843248121889225",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7507",
+      "1000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 250000 0 729658598143047976",
+      "worker 1 250000 0 154371734146831301",
+      "worker 2 250000 0 1366717859073778011",
+      "worker 3 250000 0 13727139103562091701",
+      "worker 4 250000 0 14861155476904176762",
+      "worker 5 250000 0 7328708040889269800",
+      "worker 6 250000 0 16837573920951706396",
+      "worker 7 250000 0 14617085172948619165",
+      "measured ops=2000000 hit=2000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-1",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7507",
+      "10000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 25216 224784 3038680852531452392",
+      "worker 1 25079 224921 16671913036477353349",
+      "worker 2 24959 225041 1205483194962976475",
+      "worker 3 24946 225054 1904685846223007157",
+      "worker 4 25213 224787 3367240784356474426",
+      "worker 5 25114 224886 17928319815718717864",
+      "worker 6 24983 225017 8002642548573519516",
+      "worker 7 25117 224883 18026687688730850525",
+      "measured ops=2000000 hit=200627 miss=1799373"
+     ]
+    },
+    {
+     "name": "read-2",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7523",
+      "10000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 25061 224939 14498906840388966235",
+      "worker 1 24798 225202 7996534250069779062",
+      "worker 2 24992 225008 10848958777530313053",
+      "worker 3 25019 224981 1852586119139954647",
+      "worker 4 24869 225131 12100763393779419829",
+      "worker 5 25015 224985 17961534225735550445",
+      "worker 6 24620 225380 10785278044960188791",
+      "worker 7 24944 225056 17880009629850958745",
+      "measured ops=2000000 hit=199318 miss=1800682"
+     ]
+    },
+    {
+     "name": "read-3",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7523",
+      "1000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 250000 0 4281012591252035547",
+      "worker 1 250000 0 14900754547013878646",
+      "worker 2 250000 0 12434906634100126685",
+      "worker 3 250000 0 13023068887238315095",
+      "worker 4 250000 0 10010657744415682549",
+      "worker 5 250000 0 13614270524501381101",
+      "worker 6 250000 0 15859752207503802871",
+      "worker 7 250000 0 422615359520045145",
+      "measured ops=2000000 hit=2000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "screen-c64",
+   "binary": "remix_get",
+   "measured_sha256": "eee7d980b2fd73d60c31cbd4463f733f4a1d2ca739ea9c297749f99a5448fd32",
+   "environment": {
+    "REMIX_CACHE_MIB": "64"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7019"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7019"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "107019",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13959080784159596615",
+      "worker 1 125000 0 3423998153362096883",
+      "worker 2 125000 0 11514031989902993399",
+      "worker 3 125000 0 14092269897248459108",
+      "worker 4 125000 0 12756893410306130035",
+      "worker 5 125000 0 15515078894664661694",
+      "worker 6 125000 0 501992734907578811",
+      "worker 7 125000 0 18078843248121889225",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7507",
+      "10000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 25216 224784 3038680852531452392",
+      "worker 1 25079 224921 16671913036477353349",
+      "worker 2 24959 225041 1205483194962976475",
+      "worker 3 24946 225054 1904685846223007157",
+      "worker 4 25213 224787 3367240784356474426",
+      "worker 5 25114 224886 17928319815718717864",
+      "worker 6 24983 225017 8002642548573519516",
+      "worker 7 25117 224883 18026687688730850525",
+      "measured ops=2000000 hit=200627 miss=1799373"
+     ]
+    },
+    {
+     "name": "read-1",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7507",
+      "1000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 250000 0 729658598143047976",
+      "worker 1 250000 0 154371734146831301",
+      "worker 2 250000 0 1366717859073778011",
+      "worker 3 250000 0 13727139103562091701",
+      "worker 4 250000 0 14861155476904176762",
+      "worker 5 250000 0 7328708040889269800",
+      "worker 6 250000 0 16837573920951706396",
+      "worker 7 250000 0 14617085172948619165",
+      "measured ops=2000000 hit=2000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-2",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7523",
+      "1000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 250000 0 4281012591252035547",
+      "worker 1 250000 0 14900754547013878646",
+      "worker 2 250000 0 12434906634100126685",
+      "worker 3 250000 0 13023068887238315095",
+      "worker 4 250000 0 10010657744415682549",
+      "worker 5 250000 0 13614270524501381101",
+      "worker 6 250000 0 15859752207503802871",
+      "worker 7 250000 0 422615359520045145",
+      "measured ops=2000000 hit=2000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-3",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7019",
+      "7523",
+      "10000000",
+      "250000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 25061 224939 14498906840388966235",
+      "worker 1 24798 225202 7996534250069779062",
+      "worker 2 24992 225008 10848958777530313053",
+      "worker 3 25019 224981 1852586119139954647",
+      "worker 4 24869 225131 12100763393779419829",
+      "worker 5 25015 224985 17961534225735550445",
+      "worker 6 24620 225380 10785278044960188791",
+      "worker 7 24944 225056 17880009629850958745",
+      "measured ops=2000000 hit=199318 miss=1800682"
+     ]
+    }
+   ]
+  }
+ ],
+ "remix-formal": [
+  {
+   "tag": "route-7307-hit",
+   "binary": "route_get",
+   "measured_sha256": "fcb975a9dac454bc1422da51162b44ded24c3428a961627dd276a6619c20a1ed",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7307"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7307"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "107307",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 11527480249732891084",
+      "worker 1 125000 0 11105889353883665756",
+      "worker 2 125000 0 6114037108645418312",
+      "worker 3 125000 0 815971130910613685",
+      "worker 4 125000 0 8588485371978739053",
+      "worker 5 125000 0 14192425319942988678",
+      "worker 6 125000 0 6511639375672305616",
+      "worker 7 125000 0 10671986658513500590",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "8053",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 11929282051448856744",
+      "worker 1 2000000 0 2885006336514472993",
+      "worker 2 2000000 0 7187235983921434109",
+      "worker 3 2000000 0 3935190549746324630",
+      "worker 4 2000000 0 13772860048140478026",
+      "worker 5 2000000 0 15051766351878437355",
+      "worker 6 2000000 0 9353914998719916603",
+      "worker 7 2000000 0 15114541962170576412",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "route-7307-miss",
+   "binary": "route_get",
+   "measured_sha256": "fcb975a9dac454bc1422da51162b44ded24c3428a961627dd276a6619c20a1ed",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7307"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7307"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "107307",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 11527480249732891084",
+      "worker 1 125000 0 11105889353883665756",
+      "worker 2 125000 0 6114037108645418312",
+      "worker 3 125000 0 815971130910613685",
+      "worker 4 125000 0 8588485371978739053",
+      "worker 5 125000 0 14192425319942988678",
+      "worker 6 125000 0 6511639375672305616",
+      "worker 7 125000 0 10671986658513500590",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "8053",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400193 3599807 498820281455958948",
+      "worker 1 399469 3600531 18357988177424380794",
+      "worker 2 401004 3598996 4641341252875179309",
+      "worker 3 400862 3599138 13898559690333872584",
+      "worker 4 400030 3599970 7140262439841173076",
+      "worker 5 400654 3599346 9934226641519759013",
+      "worker 6 400344 3599656 11723917793855741016",
+      "worker 7 400422 3599578 8160111054851057212",
+      "measured ops=32000000 hit=3202978 miss=28797022"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "remix-7307-miss",
+   "binary": "remix_get",
+   "measured_sha256": "eee7d980b2fd73d60c31cbd4463f733f4a1d2ca739ea9c297749f99a5448fd32",
+   "environment": {
+    "REMIX_CACHE_MIB": "0"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7307"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7307"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "107307",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 11527480249732891084",
+      "worker 1 125000 0 11105889353883665756",
+      "worker 2 125000 0 6114037108645418312",
+      "worker 3 125000 0 815971130910613685",
+      "worker 4 125000 0 8588485371978739053",
+      "worker 5 125000 0 14192425319942988678",
+      "worker 6 125000 0 6511639375672305616",
+      "worker 7 125000 0 10671986658513500590",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "8053",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400193 3599807 498820281455958948",
+      "worker 1 399469 3600531 18357988177424380794",
+      "worker 2 401004 3598996 4641341252875179309",
+      "worker 3 400862 3599138 13898559690333872584",
+      "worker 4 400030 3599970 7140262439841173076",
+      "worker 5 400654 3599346 9934226641519759013",
+      "worker 6 400344 3599656 11723917793855741016",
+      "worker 7 400422 3599578 8160111054851057212",
+      "measured ops=32000000 hit=3202978 miss=28797022"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "remix-7307-hit",
+   "binary": "remix_get",
+   "measured_sha256": "eee7d980b2fd73d60c31cbd4463f733f4a1d2ca739ea9c297749f99a5448fd32",
+   "environment": {
+    "REMIX_CACHE_MIB": "0"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7307"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7307"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "107307",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 11527480249732891084",
+      "worker 1 125000 0 11105889353883665756",
+      "worker 2 125000 0 6114037108645418312",
+      "worker 3 125000 0 815971130910613685",
+      "worker 4 125000 0 8588485371978739053",
+      "worker 5 125000 0 14192425319942988678",
+      "worker 6 125000 0 6511639375672305616",
+      "worker 7 125000 0 10671986658513500590",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7307",
+      "8053",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 11929282051448856744",
+      "worker 1 2000000 0 2885006336514472993",
+      "worker 2 2000000 0 7187235983921434109",
+      "worker 3 2000000 0 3935190549746324630",
+      "worker 4 2000000 0 13772860048140478026",
+      "worker 5 2000000 0 15051766351878437355",
+      "worker 6 2000000 0 9353914998719916603",
+      "worker 7 2000000 0 15114541962170576412",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "remix-7321-miss",
+   "binary": "remix_get",
+   "measured_sha256": "eee7d980b2fd73d60c31cbd4463f733f4a1d2ca739ea9c297749f99a5448fd32",
+   "environment": {
+    "REMIX_CACHE_MIB": "0"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7321"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7321"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "107321",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13286925793096169515",
+      "worker 1 125000 0 7062487018320587242",
+      "worker 2 125000 0 5284432133115090042",
+      "worker 3 125000 0 2409265674536924432",
+      "worker 4 125000 0 9788057701165050874",
+      "worker 5 125000 0 13193525269636617953",
+      "worker 6 125000 0 4532234204066854189",
+      "worker 7 125000 0 5920879995102297746",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "8059",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400344 3599656 11723917793855741016",
+      "worker 1 400422 3599578 8160111054851057212",
+      "worker 2 399634 3600366 9693740540719852009",
+      "worker 3 399683 3600317 11597299882815286015",
+      "worker 4 400217 3599783 17996878280805399445",
+      "worker 5 400444 3599556 7494360146305681584",
+      "worker 6 400349 3599651 13186426403530244560",
+      "worker 7 401971 3598029 1636421550731276552",
+      "measured ops=32000000 hit=3203064 miss=28796936"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "remix-7321-hit",
+   "binary": "remix_get",
+   "measured_sha256": "eee7d980b2fd73d60c31cbd4463f733f4a1d2ca739ea9c297749f99a5448fd32",
+   "environment": {
+    "REMIX_CACHE_MIB": "0"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7321"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7321"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "107321",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13286925793096169515",
+      "worker 1 125000 0 7062487018320587242",
+      "worker 2 125000 0 5284432133115090042",
+      "worker 3 125000 0 2409265674536924432",
+      "worker 4 125000 0 9788057701165050874",
+      "worker 5 125000 0 13193525269636617953",
+      "worker 6 125000 0 4532234204066854189",
+      "worker 7 125000 0 5920879995102297746",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "8059",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 9353914998719916603",
+      "worker 1 2000000 0 15114541962170576412",
+      "worker 2 2000000 0 8821240116970965052",
+      "worker 3 2000000 0 9509183683727878439",
+      "worker 4 2000000 0 14701954127881615380",
+      "worker 5 2000000 0 17420696518819417086",
+      "worker 6 2000000 0 10408272479289732415",
+      "worker 7 2000000 0 11784394058651691011",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "route-7321-hit",
+   "binary": "route_get",
+   "measured_sha256": "fcb975a9dac454bc1422da51162b44ded24c3428a961627dd276a6619c20a1ed",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7321"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7321"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "107321",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13286925793096169515",
+      "worker 1 125000 0 7062487018320587242",
+      "worker 2 125000 0 5284432133115090042",
+      "worker 3 125000 0 2409265674536924432",
+      "worker 4 125000 0 9788057701165050874",
+      "worker 5 125000 0 13193525269636617953",
+      "worker 6 125000 0 4532234204066854189",
+      "worker 7 125000 0 5920879995102297746",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "8059",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 9353914998719916603",
+      "worker 1 2000000 0 15114541962170576412",
+      "worker 2 2000000 0 8821240116970965052",
+      "worker 3 2000000 0 9509183683727878439",
+      "worker 4 2000000 0 14701954127881615380",
+      "worker 5 2000000 0 17420696518819417086",
+      "worker 6 2000000 0 10408272479289732415",
+      "worker 7 2000000 0 11784394058651691011",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "route-7321-miss",
+   "binary": "route_get",
+   "measured_sha256": "fcb975a9dac454bc1422da51162b44ded24c3428a961627dd276a6619c20a1ed",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7321"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7321"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "107321",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 13286925793096169515",
+      "worker 1 125000 0 7062487018320587242",
+      "worker 2 125000 0 5284432133115090042",
+      "worker 3 125000 0 2409265674536924432",
+      "worker 4 125000 0 9788057701165050874",
+      "worker 5 125000 0 13193525269636617953",
+      "worker 6 125000 0 4532234204066854189",
+      "worker 7 125000 0 5920879995102297746",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7321",
+      "8059",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400344 3599656 11723917793855741016",
+      "worker 1 400422 3599578 8160111054851057212",
+      "worker 2 399634 3600366 9693740540719852009",
+      "worker 3 399683 3600317 11597299882815286015",
+      "worker 4 400217 3599783 17996878280805399445",
+      "worker 5 400444 3599556 7494360146305681584",
+      "worker 6 400349 3599651 13186426403530244560",
+      "worker 7 401971 3598029 1636421550731276552",
+      "measured ops=32000000 hit=3203064 miss=28796936"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "route-7331-hit",
+   "binary": "route_get",
+   "measured_sha256": "fcb975a9dac454bc1422da51162b44ded24c3428a961627dd276a6619c20a1ed",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7331"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7331"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "107331",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 16335729831871806738",
+      "worker 1 125000 0 16122559286531401375",
+      "worker 2 125000 0 16184014474456935309",
+      "worker 3 125000 0 974654771965197867",
+      "worker 4 125000 0 16208087270816995228",
+      "worker 5 125000 0 12947893904679283069",
+      "worker 6 125000 0 16916173822457905442",
+      "worker 7 125000 0 13474925118271940128",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "8069",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 3638726493861642915",
+      "worker 1 2000000 0 6183429075416301282",
+      "worker 2 2000000 0 4359295653030309624",
+      "worker 3 2000000 0 18194634858458386431",
+      "worker 4 2000000 0 4833640644130631753",
+      "worker 5 2000000 0 13762277102976654629",
+      "worker 6 2000000 0 16891619084215393140",
+      "worker 7 2000000 0 11363063220711400580",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "route-7331-miss",
+   "binary": "route_get",
+   "measured_sha256": "fcb975a9dac454bc1422da51162b44ded24c3428a961627dd276a6619c20a1ed",
+   "environment": {},
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7331"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7331"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "107331",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 16335729831871806738",
+      "worker 1 125000 0 16122559286531401375",
+      "worker 2 125000 0 16184014474456935309",
+      "worker 3 125000 0 974654771965197867",
+      "worker 4 125000 0 16208087270816995228",
+      "worker 5 125000 0 12947893904679283069",
+      "worker 6 125000 0 16916173822457905442",
+      "worker 7 125000 0 13474925118271940128",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "8069",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400843 3599157 270456193388564787",
+      "worker 1 400595 3599405 4422431256921205669",
+      "worker 2 400221 3599779 10247118089404871232",
+      "worker 3 400323 3599677 12682355146793136174",
+      "worker 4 399513 3600487 1353817933824510344",
+      "worker 5 400617 3599383 5680168304444150999",
+      "worker 6 401287 3598713 2902703160770333367",
+      "worker 7 400611 3599389 1754477298499614686",
+      "measured ops=32000000 hit=3204010 miss=28795990"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "remix-7331-miss",
+   "binary": "remix_get",
+   "measured_sha256": "eee7d980b2fd73d60c31cbd4463f733f4a1d2ca739ea9c297749f99a5448fd32",
+   "environment": {
+    "REMIX_CACHE_MIB": "0"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7331"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7331"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "107331",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 16335729831871806738",
+      "worker 1 125000 0 16122559286531401375",
+      "worker 2 125000 0 16184014474456935309",
+      "worker 3 125000 0 974654771965197867",
+      "worker 4 125000 0 16208087270816995228",
+      "worker 5 125000 0 12947893904679283069",
+      "worker 6 125000 0 16916173822457905442",
+      "worker 7 125000 0 13474925118271940128",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "8069",
+      "10000000",
+      "4000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 400843 3599157 270456193388564787",
+      "worker 1 400595 3599405 4422431256921205669",
+      "worker 2 400221 3599779 10247118089404871232",
+      "worker 3 400323 3599677 12682355146793136174",
+      "worker 4 399513 3600487 1353817933824510344",
+      "worker 5 400617 3599383 5680168304444150999",
+      "worker 6 401287 3598713 2902703160770333367",
+      "worker 7 400611 3599389 1754477298499614686",
+      "measured ops=32000000 hit=3204010 miss=28795990"
+     ]
+    }
+   ]
+  },
+  {
+   "tag": "remix-7331-hit",
+   "binary": "remix_get",
+   "measured_sha256": "eee7d980b2fd73d60c31cbd4463f733f4a1d2ca739ea9c297749f99a5448fd32",
+   "environment": {
+    "REMIX_CACHE_MIB": "0"
+   },
+   "steps": [
+    {
+     "name": "load",
+     "cpus": "0-15",
+     "args": [
+      "load",
+      "{db}",
+      "1000000",
+      "7331"
+     ],
+     "expected": [
+      "load_ok n=1000000 seed=7331"
+     ]
+    },
+    {
+     "name": "prepare",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "107331",
+      "1000000",
+      "125000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 125000 0 16335729831871806738",
+      "worker 1 125000 0 16122559286531401375",
+      "worker 2 125000 0 16184014474456935309",
+      "worker 3 125000 0 974654771965197867",
+      "worker 4 125000 0 16208087270816995228",
+      "worker 5 125000 0 12947893904679283069",
+      "worker 6 125000 0 16916173822457905442",
+      "worker 7 125000 0 13474925118271940128",
+      "measured ops=1000000 hit=1000000 miss=0"
+     ]
+    },
+    {
+     "name": "read-0",
+     "cpus": "0-15",
+     "args": [
+      "run",
+      "{db}",
+      "1000000",
+      "7331",
+      "8069",
+      "1000000",
+      "2000000"
+     ],
+     "expected": [
+      "warm_ok n=1000000 hash=9949039602956879072",
+      "worker 0 2000000 0 3638726493861642915",
+      "worker 1 2000000 0 6183429075416301282",
+      "worker 2 2000000 0 4359295653030309624",
+      "worker 3 2000000 0 18194634858458386431",
+      "worker 4 2000000 0 4833640644130631753",
+      "worker 5 2000000 0 13762277102976654629",
+      "worker 6 2000000 0 16891619084215393140",
+      "worker 7 2000000 0 11363063220711400580",
+      "measured ops=16000000 hit=16000000 miss=0"
+     ]
+    }
+   ]
+  }
+ ]
+}

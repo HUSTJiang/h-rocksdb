@@ -1,0 +1,56 @@
+{
+  "inputs": {
+    "proof.cc": "ce20c94aeffb91f23ab8a1296236b2bb1dc49f6d709af2b354befe63b3944b9c",
+    "proof.py": "397d90894c526006c61dfcf1ea5e58ac63f001a9c1f32ef6777a99bae629349b"
+  },
+  "scans": {
+    "sources": {
+      "extended/scans/compile.py": "c2552da416b7fb40aadae8a347a4dc4b245ae1becd912a36c6d0cc3a065c18a9",
+      "extended/scans/slot.patch": "42c10cc59fadad6cea75da5d970952c5da520bcc456dc3f3ce71ef2f1c048ca2",
+      "extended/scans/group.patch": "616d568805444d3918f945696358adf6615f32529d26f535632d479ea15e311f",
+      "ycsb/compiler.json": "591775ae5c6c2a4f8ea2d45cae7d675e9d88d7f7951a7cd748503626f8221f23"
+    },
+    "parent": "8582061e3f6f175933ebcd302d3e7b86c139f21dc36661161b81ab05d6b44032",
+    "arms": {
+      "control": {
+        "library": "66d63478350ed1fe2e3e3dcf9e78eda610eb0c70ebf289f78d318118bd21fdfb",
+        "objects": {
+          "slot": {
+            "prior": "ef03c5d297dcaed68a2a639b6827029055d25e744b46c1456987605e3bc9b71f",
+            "source": "358729a5cf6eb83115fea9c3f428bdda83ab6bb543af6106b90f5b4f4f3f7c8b",
+            "object": "13a284ade821d7c3a0a96f22fdf9e4415b29b4ebe2f659cdbf1ef795b3263f87"
+          },
+          "group": {
+            "prior": "2a54a65fd35b18900d17e9aaa5e6e4f4b8f92c551c7dbf351ec945209e0c67db",
+            "source": "2a54a65fd35b18900d17e9aaa5e6e4f4b8f92c551c7dbf351ec945209e0c67db",
+            "object": "16e0efdfe67dc2bb9e6970ba410df49a6aa1583ea90d8a0e5b06548defd6f225"
+          }
+        }
+      },
+      "group": {
+        "library": "2b7efb803282741b89697650a43cddb0a03f6e53920dc61ff6db53d121701e6e",
+        "objects": {
+          "slot": {
+            "prior": "ef03c5d297dcaed68a2a639b6827029055d25e744b46c1456987605e3bc9b71f",
+            "source": "358729a5cf6eb83115fea9c3f428bdda83ab6bb543af6106b90f5b4f4f3f7c8b",
+            "object": "13a284ade821d7c3a0a96f22fdf9e4415b29b4ebe2f659cdbf1ef795b3263f87"
+          },
+          "group": {
+            "prior": "2a54a65fd35b18900d17e9aaa5e6e4f4b8f92c551c7dbf351ec945209e0c67db",
+            "source": "669b0b972de80ee3e4a5bb11fc14f9dfc0813a65192fa24d418107204f66df19",
+            "object": "1379fabe780c39e1beec12899ef51d73e0c264a8deebfd6e822f92dc1f1a9270"
+          }
+        }
+      }
+    }
+  },
+  "adapter": "bb3e774aaf799eaae6f5fa6a240400a114e97bf8c5294745a1c6aac7c7b1b3ef",
+  "group": {
+    "binary": "f999c0a22d2c79d633552b3104c10a14592175efc9b8196bb0c994986b14cbfc",
+    "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=original block=4096 interval=4 manual=0 hash=0\nlogfs mapped=0 opened=22\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=original block=4096 interval=4 manual=0 hash=0\nlogfs mapped=0 opened=1\nplans=256\nfiles=20 runs=2\npasses=7 seeks=35000 rows=1066526\n"
+  },
+  "control": {
+    "binary": "709d720982644debe05d53f86b9c0a3da7bfe62f4403949567a8a21b884c8ece",
+    "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=original block=4096 interval=4 manual=0 hash=0\nlogfs mapped=0 opened=22\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=original block=4096 interval=4 manual=0 hash=0\nlogfs mapped=0 opened=1\nplans=256\nfiles=20 runs=2\npasses=7 seeks=35000 rows=1066526\n"
+  }
+}

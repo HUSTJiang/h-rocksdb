@@ -1,0 +1,2011 @@
+{
+  "protocol": {
+    "registered": "2026-12-12T05:55:05.014049+00:00",
+    "cells": [
+      {
+        "load": 64007,
+        "read": 74011,
+        "order": [
+          "copy",
+          "borrow"
+        ]
+      },
+      {
+        "load": 64109,
+        "read": 74131,
+        "order": [
+          "borrow",
+          "copy"
+        ]
+      },
+      {
+        "load": 64217,
+        "read": 74243,
+        "order": [
+          "copy",
+          "borrow"
+        ]
+      },
+      {
+        "load": 64333,
+        "read": 74353,
+        "order": [
+          "borrow",
+          "copy"
+        ]
+      }
+    ],
+    "config": {
+      "records": 1000000,
+      "domain": 1111111,
+      "ops": 16000000,
+      "threads": 8,
+      "cpus": "0-7",
+      "budget_mib": 256,
+      "swap_mib": 0,
+      "block": 4096,
+      "restart": 4
+    },
+    "binaries": {
+      "load": "aa4101e97530b4accc79cdeefae39593c6169eae35c74488cbc876d6a933bcb2",
+      "oracle": "58784663efe23f3cb451fe670567c858bcdfaa7e7f4e4da436e095bc3eb7b143",
+      "copy": "6a6ce1c93e7a42c314652c84bb4cb962f9951451527c2da7cc2613e110bcd76d",
+      "borrow": "5959f43857c430313c5a8e84a1e11c07d4ea62bc45c182b85477b3edfee4b542",
+      "copy-audit": "4e8a4c1351a24459ad831916031291596614602c0e42c5412c5870cefb97dde6",
+      "borrow-audit": "652774e3a790f6aa101d3803200e763aa26f4791348fd6055bc94eca0280d241"
+    },
+    "sources": {
+      "borrow/run.py": "d4caf2f599374288c1d7789aa9c3fb826ab86b4bf5386c7df4ad595bb2080344",
+      "borrow/build.py": "58407d3fe9babe8c04fe2742f9b52830d459f5e0d71386ccff50d60ed58e685d",
+      "borrow/borrow.patch": "f3f0dde26dc67dcae62e95e49507bb84bc10a49e2d76184fb52efc19ed7c1d98",
+      "borrow/copy-audit.patch": "f3544d04b65897e24aee430ea4614af1aa829e0471480a3a5fd98eab9acbfceb",
+      "borrow/borrow-audit.patch": "adfa2b03765006c90fd273d7ed020ede9e0471126cb68a4e4f0101e945039326",
+      "peers/run.py": "d847370e585cd9ba8316fd561a2fabd843cc2baf4bfcc8e962d9e21e2949cbb9",
+      "tuning/worker.py": "d02a6e6444b7093182153e3ff764cbf4f975f499769b7ac8115d1a87b73591a8",
+      "native_large.py": "f72b0fa7202cb89cdd7468c2071f8ec5e40afb32b7671aa848b4f02948e1d2e2",
+      "dbbench/binding.h": "9a86ffb1346483e561e2c31becb91de90d6f1b3b7a674b851c18165d44a18ff3",
+      "dbbench/build.py": "fd06070c4f81a4bd5fb0c2f1fbc54ad1d2d14d4d4eea9b9f81b940cc07b2e1c7",
+      "point/rocks_adapter.cc": "2a9e48c417fab02a098d2d80fc684385dd8b075682a4e62dd5a7d61615e7e269"
+    },
+    "base": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024",
+    "adapter": "c5e8abe191db2d7c55ef1df8683e4a1668cfa49979ead587b2f526a14f61e9e2",
+    "compiles": {
+      "copy": {
+        "read_table.cc": "66cb78e79928b7076b003314ba99dfaaf4bf223e5481d9b6e158ecdbdc71ba0b",
+        "route_get": "7025ca51f0ac27871b83a03f12bd96928e67fc538678d69389cb7915a5f7fa8c",
+        "route_read": "6a6ce1c93e7a42c314652c84bb4cb962f9951451527c2da7cc2613e110bcd76d",
+        "mmap.patch": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "read_table.cc.o": "81dce1037936369657cc117f1e2330737743d6fb02fe7667f0f54f8c631df1f2",
+        "librocksdb.a": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024",
+        "route_mix": "b6b7a95281cb4653d8bc259fa524ee212c36aad0aede1defd061824c25603668",
+        "index_tests": "bc1b49e8e73a5cc12bd506a8339f5c07d50c4b13159aa4c2e06efe468d695970"
+      },
+      "borrow": {
+        "read_table.cc": "9f3691bd779f981876c5639e1cc0eadb587d53cbe3b4e7e3dc5504e84cf1a82a",
+        "route_get": "080a915ea8ce10d63408fbab3f252e8364a06887580b39a177e7ffdcdfc4ffb4",
+        "route_read": "5959f43857c430313c5a8e84a1e11c07d4ea62bc45c182b85477b3edfee4b542",
+        "mmap.patch": "f3f0dde26dc67dcae62e95e49507bb84bc10a49e2d76184fb52efc19ed7c1d98",
+        "read_table.cc.o": "6827a6996ac25000d3585f0d076dae4d838e783d8415eeead63b43dfa4b2b198",
+        "librocksdb.a": "757d6d51934b2b9366319b5677b021ed16115fef2fdf612db5030d828cd0ac62",
+        "route_mix": "264144a14e8762d0e8d1f9a4d8e0bc32574e82009769175b736c5b6bd5db2782",
+        "index_tests": "34d8f21077c88535029613265ca9750b1743102d5fd5452b47309b2f1cae5963"
+      },
+      "copy-audit": {
+        "read_table.cc": "4ad68b6fbcc8939307d1ea0b40de0c6074c6e1bdd656c789bda9c2f5192ca33b",
+        "route_get": "be50679f1f1e1f5468518c49ec10afd31315b059863d8dc2c58709b7704c0aff",
+        "route_read": "4e8a4c1351a24459ad831916031291596614602c0e42c5412c5870cefb97dde6",
+        "mmap.patch": "f3544d04b65897e24aee430ea4614af1aa829e0471480a3a5fd98eab9acbfceb",
+        "read_table.cc.o": "ffba48d51d66eb25d774dc9288311882717b9afefd94b5409394d390baa5e7e9",
+        "librocksdb.a": "29eb159f2621b838d99109dbee40ec8161e71ac4b3a3f8d57957829c3e6eb90b",
+        "route_mix": "7405777f97fce1df26de55e28ded105cfab8a641292201addce15d4366e9018a"
+      },
+      "borrow-audit": {
+        "read_table.cc": "a65f0983b9d1c0ec462c696ef72de10d32eb3e29c783b798f495f978d141f17e",
+        "route_get": "eb3641508d114b5d466409cdd58f70041b9bfb8e726ed6e3faef5275d2a2c8af",
+        "route_read": "652774e3a790f6aa101d3803200e763aa26f4791348fd6055bc94eca0280d241",
+        "mmap.patch": "adfa2b03765006c90fd273d7ed020ede9e0471126cb68a4e4f0101e945039326",
+        "read_table.cc.o": "806e8b3378f769df7e4a90eaaea74ce56302230552b7434439d25e4485b3ecd1",
+        "librocksdb.a": "2c0ffd72186e0822c596988171faf6962b1b5bc0e092a657455b823a3a2c2dec",
+        "route_mix": "459a5e957089b13d576986a87ac8bb122528382fdf3bc2ba7ec098ddad289754"
+      }
+    }
+  },
+  "data": {
+    "64007": {
+      "steps": {
+        "load": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_load",
+            "load",
+            "{db}",
+            "1000000",
+            "64007"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "load_ok n=1000000 seed=64007\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\n"
+        },
+        "copy": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=2000000",
+            "--num=1111111",
+            "--seed=64007",
+            "--paper_read_seed=74011",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=2 hash=10731709431262526620\npoint_audit tid=2 found=1801485 reads=2000000 bytes=201766320\nrequest_digest tid=0 hash=7258192510350946847\npoint_audit tid=0 found=1799309 reads=2000000 bytes=201522608\nrequest_digest tid=5 hash=4965501851339680571\npoint_audit tid=5 found=1800487 reads=2000000 bytes=201654544\nrequest_digest tid=3 hash=12312998383341294362\npoint_audit tid=3 found=1800403 reads=2000000 bytes=201645136\nrequest_digest tid=6 hash=1216316872244841519\npoint_audit tid=6 found=1800615 reads=2000000 bytes=201668880\nrequest_digest tid=1 hash=4341688116309949830\npoint_audit tid=1 found=1799711 reads=2000000 bytes=201567632\nrequest_digest tid=4 hash=17182581746050794490\npoint_audit tid=4 found=1800396 reads=2000000 bytes=201644352\nrequest_digest tid=7 hash=9031193623375488714\npoint_audit tid=7 found=1799029 reads=2000000 bytes=201491248\nreadrandom   :       1.635 micros/op 4709803 ops/sec 3.397 seconds 16000000 operations;  452.8 MB/s (1799309 of 2000000 found)\n\nMicroseconds per read:\nCount: 16000000 Average: 1.6355  StdDev: 0.78\nMin: 0  Median: 1.2247  Max: 519\nPercentiles: P50: 1.22 P75: 1.65 P99: 2.84 P99.9: 6.60 P99.99: 14.99\n------------------------------------------------------\n[       0,       1 ]  5887452  36.797%  36.797% #######\n(       1,       2 ]  9402566  58.766%  95.563% ############\n(       2,       3 ]   655619   4.098%  99.660% #\n(       3,       4 ]    23260   0.145%  99.806% \n(       4,       6 ]    12810   0.080%  99.886% \n(       6,      10 ]    15178   0.095%  99.981% \n(      10,      15 ]     1517   0.009%  99.990% \n(      15,      22 ]     1474   0.009%  99.999% \n(      22,      34 ]       71   0.000% 100.000% \n(      34,      51 ]       31   0.000% 100.000% \n(      51,      76 ]        8   0.000% 100.000% \n(      76,     110 ]        2   0.000% 100.000% \n(     170,     250 ]        3   0.000% 100.000% \n(     250,     380 ]        5   0.000% 100.000% \n(     380,     580 ]        4   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\n"
+        },
+        "borrow": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=2000000",
+            "--num=1111111",
+            "--seed=64007",
+            "--paper_read_seed=74011",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=6 hash=1216316872244841519\npoint_audit tid=6 found=1800615 reads=2000000 bytes=201668880\nrequest_digest tid=1 hash=4341688116309949830\npoint_audit tid=1 found=1799711 reads=2000000 bytes=201567632\nrequest_digest tid=4 hash=17182581746050794490\npoint_audit tid=4 found=1800396 reads=2000000 bytes=201644352\nrequest_digest tid=0 hash=7258192510350946847\npoint_audit tid=0 found=1799309 reads=2000000 bytes=201522608\nrequest_digest tid=3 hash=12312998383341294362\npoint_audit tid=3 found=1800403 reads=2000000 bytes=201645136\nrequest_digest tid=2 hash=10731709431262526620\npoint_audit tid=2 found=1801485 reads=2000000 bytes=201766320\nrequest_digest tid=5 hash=4965501851339680571\npoint_audit tid=5 found=1800487 reads=2000000 bytes=201654544\nrequest_digest tid=7 hash=9031193623375488714\npoint_audit tid=7 found=1799029 reads=2000000 bytes=201491248\nreadrandom   :       1.665 micros/op 4773498 ops/sec 3.352 seconds 16000000 operations;  458.9 MB/s (1799309 of 2000000 found)\n\nMicroseconds per read:\nCount: 16000000 Average: 1.6654  StdDev: 0.79\nMin: 0  Median: 1.2551  Max: 506\nPercentiles: P50: 1.26 P75: 1.67 P99: 2.87 P99.9: 7.28 P99.99: 17.09\n------------------------------------------------------\n[       0,       1 ]  5547019  34.669%  34.669% #######\n(       1,       2 ]  9615655  60.098%  94.767% ############\n(       2,       3 ]   779661   4.873%  99.640% #\n(       3,       4 ]    24358   0.152%  99.792% \n(       4,       6 ]    11797   0.074%  99.866% \n(       6,      10 ]    17185   0.107%  99.973% \n(      10,      15 ]     2106   0.013%  99.986% \n(      15,      22 ]     2069   0.013%  99.999% \n(      22,      34 ]      104   0.001% 100.000% \n(      34,      51 ]       24   0.000% 100.000% \n(      51,      76 ]        8   0.000% 100.000% \n(      76,     110 ]        3   0.000% 100.000% \n(     170,     250 ]        3   0.000% 100.000% \n(     250,     380 ]        4   0.000% 100.000% \n(     380,     580 ]        4   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\n"
+        },
+        "copy-audit": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=100000",
+            "--num=1111111",
+            "--seed=64007",
+            "--paper_read_seed=74011",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=3 hash=3597254401533830230\npoint_audit tid=3 found=89942 reads=100000 bytes=10073504\nrequest_digest tid=6 hash=13594593885620990125\npoint_audit tid=6 found=89973 reads=100000 bytes=10076976\nrequest_digest tid=1 hash=274531764563528215\npoint_audit tid=1 found=89889 reads=100000 bytes=10067568\nrequest_digest tid=5 hash=17500628851180052669\npoint_audit tid=5 found=90080 reads=100000 bytes=10088960\nrequest_digest tid=0 hash=7740108017392901334\npoint_audit tid=0 found=90149 reads=100000 bytes=10096688\nrequest_digest tid=7 hash=73967233736009551\npoint_audit tid=7 found=90005 reads=100000 bytes=10080560\nrequest_digest tid=4 hash=15193796300588470536\npoint_audit tid=4 found=90106 reads=100000 bytes=10091872\nrequest_digest tid=2 hash=5707464064636199247\npoint_audit tid=2 found=90157 reads=100000 bytes=10097584\nreadrandom   :       1.846 micros/op 3727205 ops/sec 0.215 seconds 800000 operations;  358.4 MB/s (90149 of 100000 found)\n\nMicroseconds per read:\nCount: 800000 Average: 1.8529  StdDev: 8.15\nMin: 0  Median: 1.3771  Max: 6014\nPercentiles: P50: 1.38 P75: 1.81 P99: 3.20 P99.9: 8.48 P99.99: 17.66\n------------------------------------------------------\n[       0,       1 ]   224220  28.027%  28.027% ######\n(       1,       2 ]   466139  58.267%  86.295% ############\n(       2,       3 ]   100302  12.538%  98.833% ###\n(       3,       4 ]     6535   0.817%  99.650% \n(       4,       6 ]     1227   0.153%  99.803% \n(       6,      10 ]     1252   0.157%  99.959% \n(      10,      15 ]      210   0.026%  99.986% \n(      15,      22 ]       92   0.011%  99.997% \n(      22,      34 ]        8   0.001%  99.998% \n(      34,      51 ]        2   0.000%  99.998% \n(      51,      76 ]        3   0.000%  99.999% \n(     170,     250 ]        1   0.000%  99.999% \n(     250,     380 ]        3   0.000%  99.999% \n(     380,     580 ]        3   0.000% 100.000% \n(    1900,    2900 ]        1   0.000% 100.000% \n(    2900,    4400 ]        1   0.000% 100.000% \n(    4400,    6600 ]        1   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nFRAME_CENSUS total=1720302 bytes=7192190564 mapped=1720302 mapped_bytes=7192190564 borrowed=0 borrowed_bytes=0 verify=1720302\n"
+        },
+        "borrow-audit": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=100000",
+            "--num=1111111",
+            "--seed=64007",
+            "--paper_read_seed=74011",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=2 hash=5707464064636199247\npoint_audit tid=2 found=90157 reads=100000 bytes=10097584\nrequest_digest tid=6 hash=13594593885620990125\npoint_audit tid=6 found=89973 reads=100000 bytes=10076976\nrequest_digest tid=3 hash=3597254401533830230\npoint_audit tid=3 found=89942 reads=100000 bytes=10073504\nrequest_digest tid=1 hash=274531764563528215\npoint_audit tid=1 found=89889 reads=100000 bytes=10067568\nrequest_digest tid=5 hash=17500628851180052669\npoint_audit tid=5 found=90080 reads=100000 bytes=10088960\nrequest_digest tid=0 hash=7740108017392901334\npoint_audit tid=0 found=90149 reads=100000 bytes=10096688\nrequest_digest tid=4 hash=15193796300588470536\npoint_audit tid=4 found=90106 reads=100000 bytes=10091872\nrequest_digest tid=7 hash=73967233736009551\npoint_audit tid=7 found=90005 reads=100000 bytes=10080560\nreadrandom   :       1.914 micros/op 3530185 ops/sec 0.227 seconds 800000 operations;  339.5 MB/s (90149 of 100000 found)\n\nMicroseconds per read:\nCount: 800000 Average: 1.9166  StdDev: 1.35\nMin: 0  Median: 1.4453  Max: 481\nPercentiles: P50: 1.45 P75: 1.86 P99: 3.22 P99.9: 8.76 P99.99: 18.24\n------------------------------------------------------\n[       0,       1 ]   186746  23.343%  23.343% #####\n(       1,       2 ]   478911  59.864%  83.207% ############\n(       2,       3 ]   124852  15.607%  98.814% ###\n(       3,       4 ]     6766   0.846%  99.659% \n(       4,       6 ]      965   0.121%  99.780% \n(       6,      10 ]     1391   0.174%  99.954% \n(      10,      15 ]      245   0.031%  99.984% \n(      15,      22 ]       95   0.012%  99.996% \n(      22,      34 ]       15   0.002%  99.998% \n(      34,      51 ]        6   0.001%  99.999% \n(     170,     250 ]        2   0.000%  99.999% \n(     250,     380 ]        4   0.001% 100.000% \n(     380,     580 ]        2   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nFRAME_CENSUS total=1720302 bytes=7192190564 mapped=1720302 mapped_bytes=7192190564 borrowed=1712902 borrowed_bytes=7161262310 verify=1720302\n"
+        }
+      },
+      "inventory": {
+        "000084.sst": {
+          "bytes": 3621576,
+          "sha256": "f7c72bc0135d2e3f181ea820299c6d71ba1ff5b5b3a15603639af95ae8dbab0f"
+        },
+        "000085.sst": {
+          "bytes": 3629949,
+          "sha256": "a3df1b92ff0a3f478a238d4a2ca61fa194ae1da143184510291587c7f7396b09"
+        },
+        "000086.sst": {
+          "bytes": 3620682,
+          "sha256": "58df46cb89b458ee6eaa41fe04f4733c2c8bc283d6b4efc5bbea495be4f34875"
+        },
+        "000087.sst": {
+          "bytes": 3648497,
+          "sha256": "a21b90a6048b43b551e7bb65358b22ee1fa695eec67c5b8bdf95ad39c0f068d2"
+        },
+        "000088.sst": {
+          "bytes": 3592938,
+          "sha256": "edbb23c3eb78337263b9556b091aba6db4f4c75de8adaf8ffc392c34c81e4590"
+        },
+        "000089.sst": {
+          "bytes": 3630612,
+          "sha256": "22acb352492bdca9376120ab9514c90cf7842bb5a323449398d50a2eb1b17dc0"
+        },
+        "000090.sst": {
+          "bytes": 3628933,
+          "sha256": "bf5d15804701f1ddda95ee8f7f9c54cc2ca2c9b049dc1004144ce5230fa16225"
+        },
+        "000091.sst": {
+          "bytes": 3622402,
+          "sha256": "117e399c97407f9ae060435731584d12be08eb0111b198ab3b85acb14b98c92a"
+        },
+        "000102.sst": {
+          "bytes": 3622317,
+          "sha256": "42b65e95bba25f841f05f52d57c365bc05aeda670eced80d97a264579d4aa2a4"
+        },
+        "000103.sst": {
+          "bytes": 3627868,
+          "sha256": "827c93d77c300350d8e3f4970b562ab3694670c45a9abc34835f012fed18dbbc"
+        },
+        "000104.sst": {
+          "bytes": 3614696,
+          "sha256": "bdb4a5eb4b181026eb6c3c922a750604e4d1ba2790b85f75f3b8e39320020a95"
+        },
+        "000105.sst": {
+          "bytes": 3615989,
+          "sha256": "1de5a83dbe47d750f6b40f6b591aa1e8fcea21f6be80cc785be6c90696f88105"
+        },
+        "000108.sst": {
+          "bytes": 3611420,
+          "sha256": "44e90e566e95cf863ec43ab3b02c4efe4e2b1456a03eff92ef8c2bbb77814453"
+        },
+        "000109.sst": {
+          "bytes": 3642372,
+          "sha256": "492cdc0c670e544b55084dd41699144a1af6d2671aee1745b4b6f58fde3263cf"
+        },
+        "000110.sst": {
+          "bytes": 3654576,
+          "sha256": "6013f3d09d70fa1b0148e654757a460754b4b5979b02ac802a2ae2b1ec63b9d3"
+        },
+        "000111.sst": {
+          "bytes": 3604715,
+          "sha256": "d9151cdb45c79a143358039ab45f2cfd083b3b835dbf411b8f4ae2c35402af3c"
+        },
+        "000164.sst": {
+          "bytes": 3634356,
+          "sha256": "8b3cacd87806de4a92355b8d0f118a3b2b3aab41fda5521183ec4e35acde602c"
+        },
+        "000165.sst": {
+          "bytes": 3601677,
+          "sha256": "2428d7749b560db62985285c97e8d95357295848856839f740705bd3b86f532d"
+        },
+        "000166.sst": {
+          "bytes": 3636147,
+          "sha256": "e3e1d499db6c9a6c9d25aa05cce505fc16df84b27e4a34dc5382207104774960"
+        },
+        "000167.sst": {
+          "bytes": 3614273,
+          "sha256": "8652c501a0515dc56e9c5ae5d77099c8c50bbe77f23e912d670825f44f318497"
+        },
+        "000168.sst": {
+          "bytes": 3648868,
+          "sha256": "a8fe02cc52eeba38e7820b96063ec553af786a34445ac6aa2c6cae0f9c53273d"
+        },
+        "000169.sst": {
+          "bytes": 3620239,
+          "sha256": "b0dd6c61709e9da82f34c762c7eb83886214f896a2d321c094781e41bd913454"
+        },
+        "000170.sst": {
+          "bytes": 3616043,
+          "sha256": "8349cc50b57da6e080a2fce974b01942df30e0beea0c7ca7aefa5d4c7fbcb5ca"
+        },
+        "000171.sst": {
+          "bytes": 3626788,
+          "sha256": "70abbb52387eebb9f2d7acbbeb7a878b4e6de2fe4ad3c92f292cb06481bff9c1"
+        },
+        "000174.sst": {
+          "bytes": 3627767,
+          "sha256": "4b96c4824d1c10efcd1dc2a5674f4da72e3c5f17aed269de2c2a07e8c84cc5ad"
+        },
+        "000175.sst": {
+          "bytes": 3624556,
+          "sha256": "e23ff5ef8a379e4f591ad2453ed5202e4abf739590ec3a5647fb039789a86f73"
+        },
+        "000176.sst": {
+          "bytes": 3627651,
+          "sha256": "4445298cf9a9c801fe669980b13aebead148a0d29af55d12e36ede12bb328296"
+        },
+        "000177.sst": {
+          "bytes": 3628184,
+          "sha256": "3c90a028919f970976a30abb73f661ee011de0b1ce888c2d00302afe5a9ef339"
+        },
+        "000178.sst": {
+          "bytes": 3627033,
+          "sha256": "dfdc170e71bd60b957c45593c1ac734bc2afcdf995538f1e6d3e887011a4f645"
+        },
+        "000179.sst": {
+          "bytes": 3606527,
+          "sha256": "7cebac1c1e52d41760f28e7f42caaba1f5f6117f147ed7de944ffb42a6f28f7c"
+        },
+        "000180.sst": {
+          "bytes": 3618213,
+          "sha256": "8d724ee116286ab9241e62ae8bfc2063a4be970cc266a66d623d4187a292a9e1"
+        },
+        "000181.sst": {
+          "bytes": 3629296,
+          "sha256": "caff27ced288561b633bef1fe1651d0ee809e7940cf049378aa79e7fee58df22"
+        },
+        "000182.sst": {
+          "bytes": 3346749,
+          "sha256": "a2bcb9ef8134f4bd864cdc1f6fad36652085dcc2a85030152fb5053ff4b0aef9"
+        },
+        "000183.sst": {
+          "bytes": 3359031,
+          "sha256": "81fa8f9c8ca244ee55961718ce127f95f64e9f1fa3a06574dc4e1856910a80fe"
+        },
+        "000184.sst": {
+          "bytes": 3357041,
+          "sha256": "aa4f9c6a83cf4b2bf1a38feac4e0db77bda41f498f84c8993aaa1a38fb6b2d85"
+        },
+        "000185.sst": {
+          "bytes": 3351809,
+          "sha256": "722e3c178d2e61dfe8e1122f416f080e58f95db09c560312dd1aaca83dc51f87"
+        }
+      },
+      "results": [
+        {
+          "variant": "copy",
+          "data": {
+            "ops": 16000000,
+            "found": 14401435,
+            "qps": 4709803,
+            "seconds": 3.397,
+            "p99_us": 2.84,
+            "worker_hashes": "7258192510350946847 4341688116309949830 10731709431262526620 12312998383341294362 17182581746050794490 4965501851339680571 1216316872244841519 9031193623375488714"
+          },
+          "oracle": [
+            1799309,
+            1799711,
+            1801485,
+            1800403,
+            1800396,
+            1800487,
+            1800615,
+            1799029
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 268435456,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 7,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "91c8a2ce7d9ba335e5aa2a7ff99d2c8fcf53acd1bc2996f525a3753466a333e4",
+          "swap": 0
+        },
+        {
+          "variant": "borrow",
+          "data": {
+            "ops": 16000000,
+            "found": 14401435,
+            "qps": 4773498,
+            "seconds": 3.352,
+            "p99_us": 2.87,
+            "worker_hashes": "7258192510350946847 4341688116309949830 10731709431262526620 12312998383341294362 17182581746050794490 4965501851339680571 1216316872244841519 9031193623375488714"
+          },
+          "oracle": [
+            1799309,
+            1799711,
+            1801485,
+            1800403,
+            1800396,
+            1800487,
+            1800615,
+            1799029
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 268435456,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 7,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "91c8a2ce7d9ba335e5aa2a7ff99d2c8fcf53acd1bc2996f525a3753466a333e4",
+          "swap": 0
+        },
+        {
+          "variant": "copy-audit",
+          "data": {
+            "ops": 800000,
+            "found": 720301,
+            "qps": 3727205,
+            "seconds": 0.215,
+            "p99_us": 3.2,
+            "worker_hashes": "7740108017392901334 274531764563528215 5707464064636199247 3597254401533830230 15193796300588470536 17500628851180052669 13594593885620990125 73967233736009551"
+          },
+          "oracle": [
+            90149,
+            89889,
+            90157,
+            89942,
+            90106,
+            90080,
+            89973,
+            90005
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 268435456,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 7,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "91c8a2ce7d9ba335e5aa2a7ff99d2c8fcf53acd1bc2996f525a3753466a333e4",
+          "swap": 0,
+          "frames": {
+            "total": 1720302,
+            "bytes": 7192190564,
+            "mapped": 1720302,
+            "mapped_bytes": 7192190564,
+            "borrowed": 0,
+            "borrowed_bytes": 0,
+            "verify": 1720302
+          }
+        },
+        {
+          "variant": "borrow-audit",
+          "data": {
+            "ops": 800000,
+            "found": 720301,
+            "qps": 3530185,
+            "seconds": 0.227,
+            "p99_us": 3.22,
+            "worker_hashes": "7740108017392901334 274531764563528215 5707464064636199247 3597254401533830230 15193796300588470536 17500628851180052669 13594593885620990125 73967233736009551"
+          },
+          "oracle": [
+            90149,
+            89889,
+            90157,
+            89942,
+            90106,
+            90080,
+            89973,
+            90005
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 268435456,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 7,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "91c8a2ce7d9ba335e5aa2a7ff99d2c8fcf53acd1bc2996f525a3753466a333e4",
+          "swap": 0,
+          "frames": {
+            "total": 1720302,
+            "bytes": 7192190564,
+            "mapped": 1720302,
+            "mapped_bytes": 7192190564,
+            "borrowed": 1712902,
+            "borrowed_bytes": 7161262310,
+            "verify": 1720302
+          }
+        }
+      ]
+    },
+    "64109": {
+      "steps": {
+        "load": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_load",
+            "load",
+            "{db}",
+            "1000000",
+            "64109"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "load_ok n=1000000 seed=64109\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\n"
+        },
+        "copy": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=2000000",
+            "--num=1111111",
+            "--seed=64109",
+            "--paper_read_seed=74131",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=3 hash=10813506473104881658\npoint_audit tid=3 found=1799977 reads=2000000 bytes=201597424\nrequest_digest tid=0 hash=9526404055928422816\npoint_audit tid=0 found=1800287 reads=2000000 bytes=201632144\nrequest_digest tid=4 hash=10252401390691249031\npoint_audit tid=4 found=1799514 reads=2000000 bytes=201545568\nrequest_digest tid=5 hash=6142509009285917634\npoint_audit tid=5 found=1799309 reads=2000000 bytes=201522608\nrequest_digest tid=2 hash=4721179785527045641\npoint_audit tid=2 found=1800580 reads=2000000 bytes=201664960\nrequest_digest tid=1 hash=357262669738541133\npoint_audit tid=1 found=1799557 reads=2000000 bytes=201550384\nrequest_digest tid=6 hash=4168546702962722062\npoint_audit tid=6 found=1800165 reads=2000000 bytes=201618480\nrequest_digest tid=7 hash=418786274704994792\npoint_audit tid=7 found=1800345 reads=2000000 bytes=201638640\nreadrandom   :       1.845 micros/op 4233750 ops/sec 3.779 seconds 16000000 operations;  407.0 MB/s (1800287 of 2000000 found)\n\nMicroseconds per read:\nCount: 16000000 Average: 1.8451  StdDev: 0.88\nMin: 0  Median: 1.4039  Max: 708\nPercentiles: P50: 1.40 P75: 1.78 P99: 2.97 P99.9: 8.43 P99.99: 19.64\n------------------------------------------------------\n[       0,       1 ]  3733000  23.331%  23.331% #####\n(       1,       2 ] 10564165  66.026%  89.357% #############\n(       2,       3 ]  1591571   9.947%  99.305% ##\n(       3,       4 ]    69712   0.436%  99.740% \n(       4,       6 ]    12628   0.079%  99.819% \n(       6,      10 ]    21264   0.133%  99.952% \n(      10,      15 ]     3402   0.021%  99.973% \n(      15,      22 ]     4014   0.025%  99.998% \n(      22,      34 ]      160   0.001%  99.999% \n(      34,      51 ]       49   0.000% 100.000% \n(      51,      76 ]       13   0.000% 100.000% \n(      76,     110 ]        3   0.000% 100.000% \n(     110,     170 ]        3   0.000% 100.000% \n(     170,     250 ]        7   0.000% 100.000% \n(     250,     380 ]        4   0.000% 100.000% \n(     380,     580 ]        3   0.000% 100.000% \n(     580,     870 ]        2   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\n"
+        },
+        "borrow": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=2000000",
+            "--num=1111111",
+            "--seed=64109",
+            "--paper_read_seed=74131",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=6 hash=4168546702962722062\npoint_audit tid=6 found=1800165 reads=2000000 bytes=201618480\nrequest_digest tid=1 hash=357262669738541133\npoint_audit tid=1 found=1799557 reads=2000000 bytes=201550384\nrequest_digest tid=2 hash=4721179785527045641\npoint_audit tid=2 found=1800580 reads=2000000 bytes=201664960\nrequest_digest tid=3 hash=10813506473104881658\npoint_audit tid=3 found=1799977 reads=2000000 bytes=201597424\nrequest_digest tid=4 hash=10252401390691249031\npoint_audit tid=4 found=1799514 reads=2000000 bytes=201545568\nrequest_digest tid=5 hash=6142509009285917634\npoint_audit tid=5 found=1799309 reads=2000000 bytes=201522608\nrequest_digest tid=0 hash=9526404055928422816\npoint_audit tid=0 found=1800287 reads=2000000 bytes=201632144\nrequest_digest tid=7 hash=418786274704994792\npoint_audit tid=7 found=1800345 reads=2000000 bytes=201638640\nreadrandom   :       1.922 micros/op 4112498 ops/sec 3.891 seconds 16000000 operations;  395.3 MB/s (1800287 of 2000000 found)\n\nMicroseconds per read:\nCount: 16000000 Average: 1.9224  StdDev: 0.90\nMin: 0  Median: 1.4581  Max: 655\nPercentiles: P50: 1.46 P75: 1.85 P99: 3.02 P99.9: 8.66 P99.99: 19.52\n------------------------------------------------------\n[       0,       1 ]  3325750  20.786%  20.786% ####\n(       1,       2 ] 10203858  63.774%  84.560% #############\n(       2,       3 ]  2308051  14.425%  98.985% ###\n(       3,       4 ]   116546   0.728%  99.714% \n(       4,       6 ]    13653   0.085%  99.799% \n(       6,      10 ]    24311   0.152%  99.951% \n(      10,      15 ]     3705   0.023%  99.974% \n(      15,      22 ]     3915   0.024%  99.999% \n(      22,      34 ]      138   0.001% 100.000% \n(      34,      51 ]       36   0.000% 100.000% \n(      51,      76 ]       16   0.000% 100.000% \n(      76,     110 ]        4   0.000% 100.000% \n(     110,     170 ]        1   0.000% 100.000% \n(     170,     250 ]        4   0.000% 100.000% \n(     250,     380 ]        8   0.000% 100.000% \n(     380,     580 ]        3   0.000% 100.000% \n(     580,     870 ]        1   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\n"
+        },
+        "copy-audit": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=100000",
+            "--num=1111111",
+            "--seed=64109",
+            "--paper_read_seed=74131",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=0 hash=4992225581794568385\npoint_audit tid=0 found=90046 reads=100000 bytes=10085152\nrequest_digest tid=1 hash=8691829514795467364\npoint_audit tid=1 found=89851 reads=100000 bytes=10063312\nrequest_digest tid=3 hash=3085688957061049962\npoint_audit tid=3 found=90138 reads=100000 bytes=10095456\nrequest_digest tid=5 hash=6239333183487760581\npoint_audit tid=5 found=89890 reads=100000 bytes=10067680\nrequest_digest tid=6 hash=12081886837532216471\npoint_audit tid=6 found=90068 reads=100000 bytes=10087616\nrequest_digest tid=7 hash=6508699274237931404\npoint_audit tid=7 found=89998 reads=100000 bytes=10079776\nrequest_digest tid=4 hash=6893455844132975407\npoint_audit tid=4 found=89949 reads=100000 bytes=10074288\nrequest_digest tid=2 hash=462978208303138654\npoint_audit tid=2 found=90247 reads=100000 bytes=10107664\nreadrandom   :       1.932 micros/op 3687978 ops/sec 0.217 seconds 800000 operations;  354.6 MB/s (90046 of 100000 found)\n\nMicroseconds per read:\nCount: 800000 Average: 1.9396  StdDev: 13.34\nMin: 0  Median: 1.4307  Max: 6017\nPercentiles: P50: 1.43 P75: 1.82 P99: 3.00 P99.9: 8.35 P99.99: 18.24\n------------------------------------------------------\n[       0,       1 ]   176871  22.109%  22.109% ####\n(       1,       2 ]   518106  64.763%  86.872% #############\n(       2,       3 ]    97377  12.172%  99.044% ##\n(       3,       4 ]     4610   0.576%  99.621% \n(       4,       6 ]     1526   0.191%  99.811% \n(       6,      10 ]     1209   0.151%  99.962% \n(      10,      15 ]      177   0.022%  99.984% \n(      15,      22 ]       95   0.012%  99.996% \n(      22,      34 ]        9   0.001%  99.998% \n(     250,     380 ]        3   0.000%  99.998% \n(     380,     580 ]        3   0.000%  99.998% \n(     580,     870 ]        1   0.000%  99.998% \n(     870,    1300 ]        1   0.000%  99.999% \n(    2900,    4400 ]       11   0.001% 100.000% \n(    4400,    6600 ]        1   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nFRAME_CENSUS total=1720189 bytes=7191680020 mapped=1720189 mapped_bytes=7191680020 borrowed=0 borrowed_bytes=0 verify=1720189\n"
+        },
+        "borrow-audit": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=100000",
+            "--num=1111111",
+            "--seed=64109",
+            "--paper_read_seed=74131",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=1 hash=8691829514795467364\npoint_audit tid=1 found=89851 reads=100000 bytes=10063312\nrequest_digest tid=3 hash=3085688957061049962\npoint_audit tid=3 found=90138 reads=100000 bytes=10095456\nrequest_digest tid=6 hash=12081886837532216471\npoint_audit tid=6 found=90068 reads=100000 bytes=10087616\nrequest_digest tid=2 hash=462978208303138654\npoint_audit tid=2 found=90247 reads=100000 bytes=10107664\nrequest_digest tid=0 hash=4992225581794568385\npoint_audit tid=0 found=90046 reads=100000 bytes=10085152\nrequest_digest tid=5 hash=6239333183487760581\npoint_audit tid=5 found=89890 reads=100000 bytes=10067680\nrequest_digest tid=7 hash=6508699274237931404\npoint_audit tid=7 found=89998 reads=100000 bytes=10079776\nrequest_digest tid=4 hash=6893455844132975407\npoint_audit tid=4 found=89949 reads=100000 bytes=10074288\nreadrandom   :       2.115 micros/op 3233969 ops/sec 0.247 seconds 800000 operations;  311.0 MB/s (90046 of 100000 found)\n\nMicroseconds per read:\nCount: 800000 Average: 2.1225  StdDev: 20.62\nMin: 0  Median: 1.5069  Max: 6018\nPercentiles: P50: 1.51 P75: 1.91 P99: 3.19 P99.9: 8.92 P99.99: 20.64\n------------------------------------------------------\n[       0,       1 ]   149088  18.636%  18.636% ####\n(       1,       2 ]   495017  61.877%  80.513% ############\n(       2,       3 ]   146635  18.329%  98.843% ####\n(       3,       4 ]     6560   0.820%  99.663% \n(       4,       6 ]      837   0.105%  99.767% \n(       6,      10 ]     1457   0.182%  99.949% \n(      10,      15 ]      210   0.026%  99.975% \n(      15,      22 ]      144   0.018%  99.993% \n(      22,      34 ]        5   0.001%  99.994% \n(      34,      51 ]        2   0.000%  99.994% \n(      51,      76 ]        3   0.000%  99.995% \n(     250,     380 ]        4   0.001%  99.995% \n(     380,     580 ]        3   0.000%  99.996% \n(     870,    1300 ]        1   0.000%  99.996% \n(    2900,    4400 ]       33   0.004% 100.000% \n(    4400,    6600 ]        1   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nFRAME_CENSUS total=1720189 bytes=7191680020 mapped=1720189 mapped_bytes=7191680020 borrowed=1712720 borrowed_bytes=7160461993 verify=1720189\n"
+        }
+      },
+      "inventory": {
+        "000080.sst": {
+          "bytes": 3609423,
+          "sha256": "5796a1f49ae4e0a296f8181042dbd3599f6e351cbaf1fa3e1aee3db9b4b6b06c"
+        },
+        "000081.sst": {
+          "bytes": 3620651,
+          "sha256": "0024e2f1712afc4d14c9dbd2ca8cbf10ba7b2c3ba2337c7309a1a8495e91a753"
+        },
+        "000082.sst": {
+          "bytes": 3628606,
+          "sha256": "f8fef6e04f8803de4403160f14077364ae9381610c6c72e8240acc34a478dd95"
+        },
+        "000083.sst": {
+          "bytes": 3605296,
+          "sha256": "5c44d24f58ea1b0f3d12495c0ee247092538d30870416e7e79d7c7fcbda0d583"
+        },
+        "000084.sst": {
+          "bytes": 3636617,
+          "sha256": "c7400125f79e71b5428e8f5458ded6d066cb3468d517da710eaf238fd397060c"
+        },
+        "000085.sst": {
+          "bytes": 3630193,
+          "sha256": "907d7a84c72891b0b3f56530c18338fa28c99e28f9f02cc6f8a7e5a44860a9e6"
+        },
+        "000086.sst": {
+          "bytes": 3627265,
+          "sha256": "8cb4c09090cf3e40d5107d5181e4f24f6b1e1431c3907de88813385cff3ac78c"
+        },
+        "000087.sst": {
+          "bytes": 3598926,
+          "sha256": "325923dd714ab9bed374352c3d9cc8417230e63d0773c35ea622955e71556c93"
+        },
+        "000091.sst": {
+          "bytes": 3648570,
+          "sha256": "497ad0277f95fd844ec9dd9c1c4bcd8f2a76955aba7c9affe584082bec2f0ab6"
+        },
+        "000092.sst": {
+          "bytes": 3623779,
+          "sha256": "d11ec6aa5ef1a8fcc445cb8d5ed5587b969ee12aaca6744f01c60b9698314581"
+        },
+        "000093.sst": {
+          "bytes": 3649503,
+          "sha256": "030d7726900732c71e48365f22b15ae258c19f0e68acdb9351fd665b51d8e907"
+        },
+        "000094.sst": {
+          "bytes": 3607432,
+          "sha256": "259e602587990691f39e504757063f6ca148c0dcce9a8bee9ada29c57645b602"
+        },
+        "000095.sst": {
+          "bytes": 3602974,
+          "sha256": "dfcc711251397aa988ca9da4c10ef4eb54ca127c332375662ab5348f3edf6b31"
+        },
+        "000096.sst": {
+          "bytes": 3632957,
+          "sha256": "07e8151cf29882f4ad7406395800a865cc4ef04b24481fcf7dd90f1e1e1165f4"
+        },
+        "000097.sst": {
+          "bytes": 3643145,
+          "sha256": "6422e22c95d6bb113506e5c3cc08567c19a42481eb7fc6d45025218fe3c57802"
+        },
+        "000098.sst": {
+          "bytes": 3623686,
+          "sha256": "05e0b94d919dd12676a380c277de33a5d7b20280149ffcbfe1da12174914ba5a"
+        },
+        "000157.sst": {
+          "bytes": 3633628,
+          "sha256": "bc769377c3cea79688307966838c5b6ddd85339d82274d2de108e7031fa3bbd2"
+        },
+        "000158.sst": {
+          "bytes": 3646990,
+          "sha256": "37e9286f89fafa99ac5784dbc883c9fb115fa2f25463b96b4fdb51ea0b31e41f"
+        },
+        "000159.sst": {
+          "bytes": 3604251,
+          "sha256": "736c0b5425e821028f12a6ff3b4a9304d207a39bbefed959c35037899a02fdc2"
+        },
+        "000160.sst": {
+          "bytes": 3634566,
+          "sha256": "94648d92f16c5a857e81fb56af6552cd074636b81c8819a21151f1c684192298"
+        },
+        "000161.sst": {
+          "bytes": 3614475,
+          "sha256": "8fffebfb9f74e46d289e995e2d8841f5f965de919d54c1ecf0ed9a9442fba66f"
+        },
+        "000162.sst": {
+          "bytes": 3608408,
+          "sha256": "e8a4fcbc2c551fc1d477834edbf721026c739b7b34da7453477b3ca4e7e82cbe"
+        },
+        "000163.sst": {
+          "bytes": 3618631,
+          "sha256": "2fbbc6cd8e770bb5ac88030db0aaaf79393bf128797e1c1a3cc2827cc741ce48"
+        },
+        "000164.sst": {
+          "bytes": 3645592,
+          "sha256": "332ddb8e6eb974f6c08792e1b49fc2a3b780f2a4b29b97d2005fa664bf2532b1"
+        },
+        "000168.sst": {
+          "bytes": 3606263,
+          "sha256": "d1fb0f1c80def6973fbc7325002e3bbd29d69bcb8a7508e933e0fe4ec47b8872"
+        },
+        "000169.sst": {
+          "bytes": 3619652,
+          "sha256": "ba1e52f5dcf81f2aab120fc93dc92fb44492c08527f3e29d79cfacaab5cdb4d2"
+        },
+        "000170.sst": {
+          "bytes": 3614034,
+          "sha256": "893cda813c181619dd8b3942d19171a1bbf555f75eb2c885be464a74cb652049"
+        },
+        "000171.sst": {
+          "bytes": 3643269,
+          "sha256": "969ee57de52f1e1cdd1ac37603d914a44928ee437d88f342ec7ff0698a5d97bf"
+        },
+        "000175.sst": {
+          "bytes": 3661559,
+          "sha256": "6cdc97deaa92ef4bbb667aff7f9179a799f8da00271d24582b8c80169f592c35"
+        },
+        "000176.sst": {
+          "bytes": 3602401,
+          "sha256": "75f98f2aa6e2ef56080dd2e9cc15fe322a11034e0fa0c8d1460c76ec5d7a3690"
+        },
+        "000177.sst": {
+          "bytes": 3614022,
+          "sha256": "f38a5d78d8987272291be6cc9783e9f45f7a6a07548503aaa2fb866cdb95db68"
+        },
+        "000178.sst": {
+          "bytes": 3621022,
+          "sha256": "e7fe80d8a32d6a901c8fd25ae9f35feed750a1500e8eecfb3bb2e628eb2f5607"
+        },
+        "000182.sst": {
+          "bytes": 3370888,
+          "sha256": "87dc1e113e456ddf0237116355ed295b660e88e3036c7492384389ca5c8d8df1"
+        },
+        "000183.sst": {
+          "bytes": 3365741,
+          "sha256": "2ab81cac3f7d5a0677cbb34f640280aea1299b6426ad9ddb55321ef0a2428d57"
+        },
+        "000184.sst": {
+          "bytes": 3333074,
+          "sha256": "793d15f049ba6ef25d0f00ad5622ed3b1e3edb13c55546ba9095fbda40fb04dd"
+        },
+        "000185.sst": {
+          "bytes": 3343951,
+          "sha256": "610ee34e799420a64ad4539e81121a043338ebd7e116fd382d2b017cf4c040fc"
+        }
+      },
+      "results": [
+        {
+          "variant": "borrow",
+          "data": {
+            "ops": 16000000,
+            "found": 14399734,
+            "qps": 4112498,
+            "seconds": 3.891,
+            "p99_us": 3.02,
+            "worker_hashes": "9526404055928422816 357262669738541133 4721179785527045641 10813506473104881658 10252401390691249031 6142509009285917634 4168546702962722062 418786274704994792"
+          },
+          "oracle": [
+            1800287,
+            1799557,
+            1800580,
+            1799977,
+            1799514,
+            1799309,
+            1800165,
+            1800345
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 257388544,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "f36b7314fea1bad9efda90331bd8afc6b5d52fd974ab7b23eec43df77ee0a713",
+          "swap": 0
+        },
+        {
+          "variant": "copy",
+          "data": {
+            "ops": 16000000,
+            "found": 14399734,
+            "qps": 4233750,
+            "seconds": 3.779,
+            "p99_us": 2.97,
+            "worker_hashes": "9526404055928422816 357262669738541133 4721179785527045641 10813506473104881658 10252401390691249031 6142509009285917634 4168546702962722062 418786274704994792"
+          },
+          "oracle": [
+            1800287,
+            1799557,
+            1800580,
+            1799977,
+            1799514,
+            1799309,
+            1800165,
+            1800345
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 257388544,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "f36b7314fea1bad9efda90331bd8afc6b5d52fd974ab7b23eec43df77ee0a713",
+          "swap": 0
+        },
+        {
+          "variant": "borrow-audit",
+          "data": {
+            "ops": 800000,
+            "found": 720187,
+            "qps": 3233969,
+            "seconds": 0.247,
+            "p99_us": 3.19,
+            "worker_hashes": "4992225581794568385 8691829514795467364 462978208303138654 3085688957061049962 6893455844132975407 6239333183487760581 12081886837532216471 6508699274237931404"
+          },
+          "oracle": [
+            90046,
+            89851,
+            90247,
+            90138,
+            89949,
+            89890,
+            90068,
+            89998
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 257388544,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "f36b7314fea1bad9efda90331bd8afc6b5d52fd974ab7b23eec43df77ee0a713",
+          "swap": 0,
+          "frames": {
+            "total": 1720189,
+            "bytes": 7191680020,
+            "mapped": 1720189,
+            "mapped_bytes": 7191680020,
+            "borrowed": 1712720,
+            "borrowed_bytes": 7160461993,
+            "verify": 1720189
+          }
+        },
+        {
+          "variant": "copy-audit",
+          "data": {
+            "ops": 800000,
+            "found": 720187,
+            "qps": 3687978,
+            "seconds": 0.217,
+            "p99_us": 3.0,
+            "worker_hashes": "4992225581794568385 8691829514795467364 462978208303138654 3085688957061049962 6893455844132975407 6239333183487760581 12081886837532216471 6508699274237931404"
+          },
+          "oracle": [
+            90046,
+            89851,
+            90247,
+            90138,
+            89949,
+            89890,
+            90068,
+            89998
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 257388544,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "f36b7314fea1bad9efda90331bd8afc6b5d52fd974ab7b23eec43df77ee0a713",
+          "swap": 0,
+          "frames": {
+            "total": 1720189,
+            "bytes": 7191680020,
+            "mapped": 1720189,
+            "mapped_bytes": 7191680020,
+            "borrowed": 0,
+            "borrowed_bytes": 0,
+            "verify": 1720189
+          }
+        }
+      ]
+    },
+    "64217": {
+      "steps": {
+        "load": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_load",
+            "load",
+            "{db}",
+            "1000000",
+            "64217"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "load_ok n=1000000 seed=64217\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\n"
+        },
+        "copy": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=2000000",
+            "--num=1111111",
+            "--seed=64217",
+            "--paper_read_seed=74243",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=1 hash=1753304335147750520\npoint_audit tid=1 found=1799964 reads=2000000 bytes=201595968\nrequest_digest tid=2 hash=8514782892202760943\npoint_audit tid=2 found=1799294 reads=2000000 bytes=201520928\nrequest_digest tid=6 hash=10931509922586110728\npoint_audit tid=6 found=1799385 reads=2000000 bytes=201531120\nrequest_digest tid=4 hash=6211519373326691759\npoint_audit tid=4 found=1799028 reads=2000000 bytes=201491136\nrequest_digest tid=3 hash=11985056738719127382\npoint_audit tid=3 found=1800186 reads=2000000 bytes=201620832\nrequest_digest tid=5 hash=3866892646780845649\npoint_audit tid=5 found=1799165 reads=2000000 bytes=201506480\nrequest_digest tid=0 hash=10097557638487602864\npoint_audit tid=0 found=1799709 reads=2000000 bytes=201567408\nrequest_digest tid=7 hash=16779756388530343314\npoint_audit tid=7 found=1800107 reads=2000000 bytes=201611984\nreadrandom   :       1.607 micros/op 4833122 ops/sec 3.310 seconds 16000000 operations;  464.5 MB/s (1799709 of 2000000 found)\n\nMicroseconds per read:\nCount: 16000000 Average: 1.6075  StdDev: 0.80\nMin: 0  Median: 1.1936  Max: 477\nPercentiles: P50: 1.19 P75: 1.62 P99: 2.77 P99.9: 7.74 P99.99: 18.57\n------------------------------------------------------\n[       0,       1 ]  6203324  38.771%  38.771% ########\n(       1,       2 ]  9279034  57.994%  96.765% ############\n(       2,       3 ]   463644   2.898%  99.663% #\n(       3,       4 ]    19203   0.120%  99.783% \n(       4,       6 ]    11291   0.071%  99.853% \n(       6,      10 ]    17275   0.108%  99.961% \n(      10,      15 ]     3219   0.020%  99.981% \n(      15,      22 ]     2768   0.017%  99.998% \n(      22,      34 ]      177   0.001% 100.000% \n(      34,      51 ]       34   0.000% 100.000% \n(      51,      76 ]        7   0.000% 100.000% \n(      76,     110 ]       10   0.000% 100.000% \n(     110,     170 ]        2   0.000% 100.000% \n(     170,     250 ]        4   0.000% 100.000% \n(     250,     380 ]        4   0.000% 100.000% \n(     380,     580 ]        4   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\n"
+        },
+        "borrow": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=2000000",
+            "--num=1111111",
+            "--seed=64217",
+            "--paper_read_seed=74243",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=4 hash=6211519373326691759\npoint_audit tid=4 found=1799028 reads=2000000 bytes=201491136\nrequest_digest tid=0 hash=10097557638487602864\npoint_audit tid=0 found=1799709 reads=2000000 bytes=201567408\nrequest_digest tid=2 hash=8514782892202760943\npoint_audit tid=2 found=1799294 reads=2000000 bytes=201520928\nrequest_digest tid=5 hash=3866892646780845649\npoint_audit tid=5 found=1799165 reads=2000000 bytes=201506480\nrequest_digest tid=7 hash=16779756388530343314\npoint_audit tid=7 found=1800107 reads=2000000 bytes=201611984\nrequest_digest tid=6 hash=10931509922586110728\npoint_audit tid=6 found=1799385 reads=2000000 bytes=201531120\nrequest_digest tid=3 hash=11985056738719127382\npoint_audit tid=3 found=1800186 reads=2000000 bytes=201620832\nrequest_digest tid=1 hash=1753304335147750520\npoint_audit tid=1 found=1799964 reads=2000000 bytes=201595968\nreadrandom   :       1.601 micros/op 4730188 ops/sec 3.383 seconds 16000000 operations;  454.6 MB/s (1799709 of 2000000 found)\n\nMicroseconds per read:\nCount: 16000000 Average: 1.6009  StdDev: 8.93\nMin: 0  Median: 1.1543  Max: 6016\nPercentiles: P50: 1.15 P75: 1.61 P99: 2.76 P99.9: 6.76 P99.99: 17.14\n------------------------------------------------------\n[       0,       1 ]  6636268  41.477%  41.477% ########\n(       1,       2 ]  8837521  55.235%  96.711% ###########\n(       2,       3 ]   478902   2.993%  99.704% #\n(       3,       4 ]    16012   0.100%  99.804% \n(       4,       6 ]    12552   0.078%  99.883% \n(       6,      10 ]    14531   0.091%  99.974% \n(      10,      15 ]     2038   0.013%  99.986% \n(      15,      22 ]     1888   0.012%  99.998% \n(      22,      34 ]      103   0.001%  99.999% \n(      34,      51 ]       22   0.000%  99.999% \n(      51,      76 ]        9   0.000%  99.999% \n(      76,     110 ]        6   0.000%  99.999% \n(     110,     170 ]        2   0.000%  99.999% \n(     170,     250 ]        3   0.000%  99.999% \n(     250,     380 ]        4   0.000%  99.999% \n(     380,     580 ]        3   0.000%  99.999% \n(    1900,    2900 ]        1   0.000%  99.999% \n(    2900,    4400 ]      134   0.001% 100.000% \n(    4400,    6600 ]        1   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\n"
+        },
+        "copy-audit": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=100000",
+            "--num=1111111",
+            "--seed=64217",
+            "--paper_read_seed=74243",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=0 hash=7100161057050355094\npoint_audit tid=0 found=89914 reads=100000 bytes=10070368\nrequest_digest tid=3 hash=12805482958016725416\npoint_audit tid=3 found=90045 reads=100000 bytes=10085040\nrequest_digest tid=6 hash=8517179411758956930\npoint_audit tid=6 found=90130 reads=100000 bytes=10094560\nrequest_digest tid=5 hash=9156373860373354782\npoint_audit tid=5 found=90027 reads=100000 bytes=10083024\nrequest_digest tid=1 hash=10829998020886735230\npoint_audit tid=1 found=89882 reads=100000 bytes=10066784\nrequest_digest tid=2 hash=14798688210746751471\npoint_audit tid=2 found=90075 reads=100000 bytes=10088400\nrequest_digest tid=4 hash=16378102557584060959\npoint_audit tid=4 found=89967 reads=100000 bytes=10076304\nrequest_digest tid=7 hash=1980857690377444204\npoint_audit tid=7 found=89980 reads=100000 bytes=10077760\nreadrandom   :       1.633 micros/op 3608040 ops/sec 0.222 seconds 800000 operations;  346.9 MB/s (89914 of 100000 found)\n\nMicroseconds per read:\nCount: 800000 Average: 1.6359  StdDev: 1.22\nMin: 0  Median: 1.2060  Max: 408\nPercentiles: P50: 1.21 P75: 1.65 P99: 2.91 P99.9: 6.98 P99.99: 14.53\n------------------------------------------------------\n[       0,       1 ]   307769  38.471%  38.471% ########\n(       1,       2 ]   447708  55.964%  94.435% ###########\n(       2,       3 ]    40200   5.025%  99.460% #\n(       3,       4 ]     2501   0.313%  99.772% \n(       4,       6 ]      822   0.103%  99.875% \n(       6,      10 ]      814   0.102%  99.977% \n(      10,      15 ]      117   0.015%  99.991% \n(      15,      22 ]       54   0.007%  99.998% \n(      22,      34 ]        6   0.001%  99.999% \n(      34,      51 ]        1   0.000%  99.999% \n(     170,     250 ]        4   0.001%  99.999% \n(     250,     380 ]        2   0.000% 100.000% \n(     380,     580 ]        2   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nFRAME_CENSUS total=1720020 bytes=7190940648 mapped=1720020 mapped_bytes=7190940648 borrowed=0 borrowed_bytes=0 verify=1720020\n"
+        },
+        "borrow-audit": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=100000",
+            "--num=1111111",
+            "--seed=64217",
+            "--paper_read_seed=74243",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=6 hash=8517179411758956930\npoint_audit tid=6 found=90130 reads=100000 bytes=10094560\nrequest_digest tid=4 hash=16378102557584060959\npoint_audit tid=4 found=89967 reads=100000 bytes=10076304\nrequest_digest tid=1 hash=10829998020886735230\npoint_audit tid=1 found=89882 reads=100000 bytes=10066784\nrequest_digest tid=3 hash=12805482958016725416\npoint_audit tid=3 found=90045 reads=100000 bytes=10085040\nrequest_digest tid=7 hash=1980857690377444204\npoint_audit tid=7 found=89980 reads=100000 bytes=10077760\nrequest_digest tid=2 hash=14798688210746751471\npoint_audit tid=2 found=90075 reads=100000 bytes=10088400\nrequest_digest tid=0 hash=7100161057050355094\npoint_audit tid=0 found=89914 reads=100000 bytes=10070368\nrequest_digest tid=5 hash=9156373860373354782\npoint_audit tid=5 found=90027 reads=100000 bytes=10083024\nreadrandom   :       1.844 micros/op 3765414 ops/sec 0.212 seconds 800000 operations;  362.0 MB/s (89914 of 100000 found)\n\nMicroseconds per read:\nCount: 800000 Average: 1.8465  StdDev: 1.32\nMin: 0  Median: 1.4013  Max: 416\nPercentiles: P50: 1.40 P75: 1.78 P99: 2.98 P99.9: 8.97 P99.99: 19.40\n------------------------------------------------------\n[       0,       1 ]   186536  23.317%  23.317% #####\n(       1,       2 ]   531935  66.492%  89.809% #############\n(       2,       3 ]    74981   9.373%  99.181% ##\n(       3,       4 ]     3796   0.475%  99.656% \n(       4,       6 ]     1003   0.125%  99.781% \n(       6,      10 ]     1279   0.160%  99.941% \n(      10,      15 ]      307   0.038%  99.980% \n(      15,      22 ]      132   0.017%  99.996% \n(      22,      34 ]       20   0.003%  99.999% \n(      34,      51 ]        1   0.000%  99.999% \n(      51,      76 ]        1   0.000%  99.999% \n(     110,     170 ]        1   0.000%  99.999% \n(     170,     250 ]        2   0.000%  99.999% \n(     250,     380 ]        3   0.000% 100.000% \n(     380,     580 ]        3   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nFRAME_CENSUS total=1720020 bytes=7190940648 mapped=1720020 mapped_bytes=7190940648 borrowed=1712488 borrowed_bytes=7159462633 verify=1720020\n"
+        }
+      },
+      "inventory": {
+        "000080.sst": {
+          "bytes": 3620817,
+          "sha256": "782036a26d1a4d36df00371b3e6b42bd47c3ed18c500e86774c50b63250a1b59"
+        },
+        "000081.sst": {
+          "bytes": 3612856,
+          "sha256": "a8e964cc2356a0361f047c59a420f12a4bd0e012b1263c5b804a59cfec70fb8f"
+        },
+        "000082.sst": {
+          "bytes": 3601562,
+          "sha256": "f6b52d292e7139554738b639e80846c8cde06ac68bc1aab9b9a75d06c0e86385"
+        },
+        "000083.sst": {
+          "bytes": 3609124,
+          "sha256": "b899fbaf2900b007e6ef11af2e4d0d73457bd604b54138bf7f112ddbf096cbc9"
+        },
+        "000084.sst": {
+          "bytes": 3626511,
+          "sha256": "710a1d06f71ad1516675ca269b24a9f9382a613fa14eefb7486b10bc80ae274b"
+        },
+        "000085.sst": {
+          "bytes": 3629177,
+          "sha256": "80afdf24d0bda2b1a33db58e82ce55cb4e3af73b63a020742fb70841db20317c"
+        },
+        "000086.sst": {
+          "bytes": 3624488,
+          "sha256": "5cee0b3c4f59e40aa300fc7bf52f299a29c96e5eb33dbe1067e323fa4c29b4d6"
+        },
+        "000087.sst": {
+          "bytes": 3617816,
+          "sha256": "57d1cbda04e891159d9adb6a2c7e9cb4c250eb1b92fbdabdf54c7efcdcdf89af"
+        },
+        "000091.sst": {
+          "bytes": 3643136,
+          "sha256": "d55c19a2b081cb93cd1f837796218f6bf7b9a88bf6dcf206ff6b09bf69ec2a34"
+        },
+        "000092.sst": {
+          "bytes": 3623475,
+          "sha256": "16f64ff71c4c26d842ccdd57cb0936aaf001b225518f8bff7f9cc0c13958f47e"
+        },
+        "000093.sst": {
+          "bytes": 3636783,
+          "sha256": "7cea49a510038de81117efa6425b3fc0063a68c0f3bf6db40f5989f7abb845ec"
+        },
+        "000094.sst": {
+          "bytes": 3620273,
+          "sha256": "5dc92c85c7d68197120f428b2c19b1e33887825891e20bc279f38c9a73d3e45e"
+        },
+        "000095.sst": {
+          "bytes": 3630234,
+          "sha256": "5118d39effd41cfe601e8cc4ff0cdc474b423114a39897a9c3337469395f14d5"
+        },
+        "000096.sst": {
+          "bytes": 3643574,
+          "sha256": "ea47f686adb04fde9d4ea3841ee49eb434f6268a6bf1ccec166a36f0fcff804f"
+        },
+        "000097.sst": {
+          "bytes": 3639440,
+          "sha256": "bf3fdca45fe6665d7744b571a803a6d0fe00dff3bc95d3b6f2ed9b5c800f2051"
+        },
+        "000098.sst": {
+          "bytes": 3613430,
+          "sha256": "6c86eec2f35ad63570b370e54f2ab581acb2fb8512d3ae4fdb8b8def2102b3fb"
+        },
+        "000160.sst": {
+          "bytes": 3621410,
+          "sha256": "a3b5e6b007f45833fb1a052c5b7c0af4c79077cd120a2c4f84e223afad120640"
+        },
+        "000161.sst": {
+          "bytes": 3629444,
+          "sha256": "21c604648dfe3fed7ab947839b2e6b34dd2ec0040237230b81cd8fad5060137d"
+        },
+        "000162.sst": {
+          "bytes": 3656866,
+          "sha256": "f5458d5e299466764ce2afa57a78268252967fee9d185c95cd54a456ea75ffa7"
+        },
+        "000163.sst": {
+          "bytes": 3645807,
+          "sha256": "7af55df0ec22d0c1e427f36cf6753f69a72c580c6d29862950833ee0f5c26a4c"
+        },
+        "000164.sst": {
+          "bytes": 3617034,
+          "sha256": "f9b38a91a93a229e19a91212ba8bfbe646aa780ab9f1ac0c39a0641bf161b9c5"
+        },
+        "000165.sst": {
+          "bytes": 3606529,
+          "sha256": "b832475a4f9a4701a0fc629344309c997d862ab06dcf51e638e73ba5ae64a23a"
+        },
+        "000166.sst": {
+          "bytes": 3607871,
+          "sha256": "1be91898173052afd14d470fe80ab6e6dc93fba379af06132482b3a4938d6a1a"
+        },
+        "000167.sst": {
+          "bytes": 3626503,
+          "sha256": "3d7107d64893098c6a12a90cc1f23b3bc6c51c5fc24533bfa5d0f0c03ca61c33"
+        },
+        "000174.sst": {
+          "bytes": 3612153,
+          "sha256": "522f36d46f3e378e4ccc5ab5916f6a331a0cbbd1872dc3a24ad40d964b28a6e1"
+        },
+        "000175.sst": {
+          "bytes": 3627892,
+          "sha256": "75e86200f7633d0051376789633753438cfd840beef4494fc757292e8d80bfa9"
+        },
+        "000176.sst": {
+          "bytes": 3603591,
+          "sha256": "9f51271a4739fb9a10569030b024be4cd0adc9018d2d056baf4d87d2a37a6a58"
+        },
+        "000177.sst": {
+          "bytes": 3634185,
+          "sha256": "d3ad4193874edcdcff5bddcabf891171e343966aa7cc23198eef7e7b26c57e63"
+        },
+        "000178.sst": {
+          "bytes": 3356425,
+          "sha256": "72e43fe29055759fa4e9db46e7aeb8bec718607392ca08bcbbcafb3088473576"
+        },
+        "000179.sst": {
+          "bytes": 3390211,
+          "sha256": "53be2719432384f43c846e66a60a17e44b59cfae76a99a2630e8ec889e2800c7"
+        },
+        "000180.sst": {
+          "bytes": 3344252,
+          "sha256": "351fa5382da01e038dcc610a1f833ecc5b1e41c3f1e9b06c18ccc904dda04479"
+        },
+        "000181.sst": {
+          "bytes": 3318396,
+          "sha256": "21937a081061ffc18aa355ec0fc66e5af8a5bcacbb7ff5129915ff43262806eb"
+        },
+        "000182.sst": {
+          "bytes": 3619095,
+          "sha256": "4edcad750340acbdedbdbf47868b3dbede74bbb5e49d41b3c9f89bea6205b7a7"
+        },
+        "000183.sst": {
+          "bytes": 3633610,
+          "sha256": "933ceef14581f62a0792240ecf41abadb1da218d8b55991ccfb697bf1c01b019"
+        },
+        "000184.sst": {
+          "bytes": 3611282,
+          "sha256": "7b7c35490807ac6806ff41d8f7fe73f7a07ad85dd7c3ae1e7614921001ff680f"
+        },
+        "000185.sst": {
+          "bytes": 3636613,
+          "sha256": "285e4ce0420ba2a75e5b29082a0d9fcb1dc6213db36b8950038aa79a89d49438"
+        }
+      },
+      "results": [
+        {
+          "variant": "copy",
+          "data": {
+            "ops": 16000000,
+            "found": 14396838,
+            "qps": 4833122,
+            "seconds": 3.31,
+            "p99_us": 2.77,
+            "worker_hashes": "10097557638487602864 1753304335147750520 8514782892202760943 11985056738719127382 6211519373326691759 3866892646780845649 10931509922586110728 16779756388530343314"
+          },
+          "oracle": [
+            1799709,
+            1799964,
+            1799294,
+            1800186,
+            1799028,
+            1799165,
+            1799385,
+            1800107
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 248655872,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "0f138f543c8c158090f93897e450423cb30c8b732f30b2e01c32ab2f8eb1e61a",
+          "swap": 0
+        },
+        {
+          "variant": "borrow",
+          "data": {
+            "ops": 16000000,
+            "found": 14396838,
+            "qps": 4730188,
+            "seconds": 3.383,
+            "p99_us": 2.76,
+            "worker_hashes": "10097557638487602864 1753304335147750520 8514782892202760943 11985056738719127382 6211519373326691759 3866892646780845649 10931509922586110728 16779756388530343314"
+          },
+          "oracle": [
+            1799709,
+            1799964,
+            1799294,
+            1800186,
+            1799028,
+            1799165,
+            1799385,
+            1800107
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 248655872,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "0f138f543c8c158090f93897e450423cb30c8b732f30b2e01c32ab2f8eb1e61a",
+          "swap": 0
+        },
+        {
+          "variant": "copy-audit",
+          "data": {
+            "ops": 800000,
+            "found": 720020,
+            "qps": 3608040,
+            "seconds": 0.222,
+            "p99_us": 2.91,
+            "worker_hashes": "7100161057050355094 10829998020886735230 14798688210746751471 12805482958016725416 16378102557584060959 9156373860373354782 8517179411758956930 1980857690377444204"
+          },
+          "oracle": [
+            89914,
+            89882,
+            90075,
+            90045,
+            89967,
+            90027,
+            90130,
+            89980
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 248655872,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "0f138f543c8c158090f93897e450423cb30c8b732f30b2e01c32ab2f8eb1e61a",
+          "swap": 0,
+          "frames": {
+            "total": 1720020,
+            "bytes": 7190940648,
+            "mapped": 1720020,
+            "mapped_bytes": 7190940648,
+            "borrowed": 0,
+            "borrowed_bytes": 0,
+            "verify": 1720020
+          }
+        },
+        {
+          "variant": "borrow-audit",
+          "data": {
+            "ops": 800000,
+            "found": 720020,
+            "qps": 3765414,
+            "seconds": 0.212,
+            "p99_us": 2.98,
+            "worker_hashes": "7100161057050355094 10829998020886735230 14798688210746751471 12805482958016725416 16378102557584060959 9156373860373354782 8517179411758956930 1980857690377444204"
+          },
+          "oracle": [
+            89914,
+            89882,
+            90075,
+            90045,
+            89967,
+            90027,
+            90130,
+            89980
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 248655872,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "0f138f543c8c158090f93897e450423cb30c8b732f30b2e01c32ab2f8eb1e61a",
+          "swap": 0,
+          "frames": {
+            "total": 1720020,
+            "bytes": 7190940648,
+            "mapped": 1720020,
+            "mapped_bytes": 7190940648,
+            "borrowed": 1712488,
+            "borrowed_bytes": 7159462633,
+            "verify": 1720020
+          }
+        }
+      ]
+    },
+    "64333": {
+      "steps": {
+        "load": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_load",
+            "load",
+            "{db}",
+            "1000000",
+            "64333"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "load_ok n=1000000 seed=64333\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\n"
+        },
+        "copy": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=2000000",
+            "--num=1111111",
+            "--seed=64333",
+            "--paper_read_seed=74353",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=0 hash=4065079885606089545\npoint_audit tid=0 found=1800056 reads=2000000 bytes=201606272\nrequest_digest tid=5 hash=8073625629313115344\npoint_audit tid=5 found=1799369 reads=2000000 bytes=201529328\nrequest_digest tid=4 hash=14069600418250471038\npoint_audit tid=4 found=1800283 reads=2000000 bytes=201631696\nrequest_digest tid=1 hash=15401203397199105800\npoint_audit tid=1 found=1799249 reads=2000000 bytes=201515888\nrequest_digest tid=2 hash=11256422086837773473\npoint_audit tid=2 found=1800676 reads=2000000 bytes=201675712\nrequest_digest tid=6 hash=12033552520005603804\npoint_audit tid=6 found=1800366 reads=2000000 bytes=201640992\nrequest_digest tid=7 hash=7039158367362880453\npoint_audit tid=7 found=1800115 reads=2000000 bytes=201612880\nrequest_digest tid=3 hash=16191563541207530582\npoint_audit tid=3 found=1800223 reads=2000000 bytes=201624976\nreadrandom   :       1.543 micros/op 4956042 ops/sec 3.228 seconds 16000000 operations;  476.4 MB/s (1800056 of 2000000 found)\n\nMicroseconds per read:\nCount: 16000000 Average: 1.5427  StdDev: 0.76\nMin: 0  Median: 1.1131  Max: 485\nPercentiles: P50: 1.11 P75: 1.58 P99: 2.66 P99.9: 6.77 P99.99: 16.77\n------------------------------------------------------\n[       0,       1 ]  7029910  43.937%  43.937% #########\n(       1,       2 ]  8578535  53.616%  97.553% ###########\n(       2,       3 ]   349450   2.184%  99.737% \n(       3,       4 ]    11208   0.070%  99.807% \n(       4,       6 ]    12072   0.075%  99.882% \n(       6,      10 ]    14692   0.092%  99.974% \n(      10,      15 ]     2040   0.013%  99.987% \n(      15,      22 ]     1952   0.012%  99.999% \n(      22,      34 ]       98   0.001% 100.000% \n(      34,      51 ]       15   0.000% 100.000% \n(      51,      76 ]       14   0.000% 100.000% \n(      76,     110 ]        1   0.000% 100.000% \n(     110,     170 ]        2   0.000% 100.000% \n(     170,     250 ]        3   0.000% 100.000% \n(     250,     380 ]        6   0.000% 100.000% \n(     380,     580 ]        2   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\n"
+        },
+        "borrow": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=2000000",
+            "--num=1111111",
+            "--seed=64333",
+            "--paper_read_seed=74353",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=2 hash=11256422086837773473\npoint_audit tid=2 found=1800676 reads=2000000 bytes=201675712\nrequest_digest tid=3 hash=16191563541207530582\npoint_audit tid=3 found=1800223 reads=2000000 bytes=201624976\nrequest_digest tid=6 hash=12033552520005603804\npoint_audit tid=6 found=1800366 reads=2000000 bytes=201640992\nrequest_digest tid=1 hash=15401203397199105800\npoint_audit tid=1 found=1799249 reads=2000000 bytes=201515888\nrequest_digest tid=5 hash=8073625629313115344\npoint_audit tid=5 found=1799369 reads=2000000 bytes=201529328\nrequest_digest tid=4 hash=14069600418250471038\npoint_audit tid=4 found=1800283 reads=2000000 bytes=201631696\nrequest_digest tid=0 hash=4065079885606089545\npoint_audit tid=0 found=1800056 reads=2000000 bytes=201606272\nrequest_digest tid=7 hash=7039158367362880453\npoint_audit tid=7 found=1800115 reads=2000000 bytes=201612880\nreadrandom   :       1.590 micros/op 4931372 ops/sec 3.245 seconds 16000000 operations;  474.1 MB/s (1800056 of 2000000 found)\n\nMicroseconds per read:\nCount: 16000000 Average: 1.5901  StdDev: 6.11\nMin: 0  Median: 1.1630  Max: 6012\nPercentiles: P50: 1.16 P75: 1.61 P99: 2.73 P99.9: 6.55 P99.99: 17.24\n------------------------------------------------------\n[       0,       1 ]  6532083  40.826%  40.826% ########\n(       1,       2 ]  9005588  56.285%  97.110% ###########\n(       2,       3 ]   415491   2.597%  99.707% #\n(       3,       4 ]    15149   0.095%  99.802% \n(       4,       6 ]    13862   0.087%  99.889% \n(       6,      10 ]    13359   0.083%  99.972% \n(      10,      15 ]     2228   0.014%  99.986% \n(      15,      22 ]     1996   0.012%  99.998% \n(      22,      34 ]      133   0.001%  99.999% \n(      34,      51 ]       29   0.000%  99.999% \n(      51,      76 ]        4   0.000% 100.000% \n(      76,     110 ]        3   0.000% 100.000% \n(     110,     170 ]        1   0.000% 100.000% \n(     170,     250 ]        5   0.000% 100.000% \n(     250,     380 ]        6   0.000% 100.000% \n(     380,     580 ]        1   0.000% 100.000% \n(     870,    1300 ]        1   0.000% 100.000% \n(    1900,    2900 ]        1   0.000% 100.000% \n(    2900,    4400 ]       59   0.000% 100.000% \n(    4400,    6600 ]        1   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\n"
+        },
+        "copy-audit": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=100000",
+            "--num=1111111",
+            "--seed=64333",
+            "--paper_read_seed=74353",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=1 hash=5825488673300754348\npoint_audit tid=1 found=89995 reads=100000 bytes=10079440\nrequest_digest tid=2 hash=2529283679596822371\npoint_audit tid=2 found=89930 reads=100000 bytes=10072160\nrequest_digest tid=0 hash=8616507914087244798\npoint_audit tid=0 found=90081 reads=100000 bytes=10089072\nrequest_digest tid=6 hash=8968384635063638657\npoint_audit tid=6 found=90023 reads=100000 bytes=10082576\nrequest_digest tid=3 hash=12664132016611066915\npoint_audit tid=3 found=90079 reads=100000 bytes=10088848\nrequest_digest tid=5 hash=4913513140266106346\npoint_audit tid=5 found=90009 reads=100000 bytes=10081008\nrequest_digest tid=4 hash=11124482785171808653\npoint_audit tid=4 found=89984 reads=100000 bytes=10078208\nrequest_digest tid=7 hash=10700290220500317283\npoint_audit tid=7 found=89974 reads=100000 bytes=10077088\nreadrandom   :       1.632 micros/op 3588473 ops/sec 0.223 seconds 800000 operations;  345.0 MB/s (90081 of 100000 found)\n\nMicroseconds per read:\nCount: 800000 Average: 1.6347  StdDev: 1.33\nMin: 0  Median: 1.1970  Max: 485\nPercentiles: P50: 1.20 P75: 1.65 P99: 2.93 P99.9: 7.19 P99.99: 14.93\n------------------------------------------------------\n[       0,       1 ]   313379  39.172%  39.172% ########\n(       1,       2 ]   439668  54.959%  94.131% ###########\n(       2,       3 ]    41891   5.236%  99.367% #\n(       3,       4 ]     2677   0.335%  99.702% \n(       4,       6 ]     1340   0.168%  99.869% \n(       6,      10 ]      821   0.103%  99.972% \n(      10,      15 ]      146   0.018%  99.990% \n(      15,      22 ]       62   0.008%  99.998% \n(      22,      34 ]        6   0.001%  99.999% \n(      34,      51 ]        1   0.000%  99.999% \n(      51,      76 ]        1   0.000%  99.999% \n(     170,     250 ]        1   0.000%  99.999% \n(     250,     380 ]        5   0.001% 100.000% \n(     380,     580 ]        2   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nFRAME_CENSUS total=1720075 bytes=7191390684 mapped=1720075 mapped_bytes=7191390684 borrowed=0 borrowed_bytes=0 verify=1720075\n"
+        },
+        "borrow-audit": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_read",
+            "--db={db}",
+            "--benchmarks=readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=100000",
+            "--num=1111111",
+            "--seed=64333",
+            "--paper_read_seed=74353",
+            "--key_size=32",
+            "--value_size=80",
+            "--histogram=1",
+            "--progress_reports=0",
+            "--compression_type=none",
+            "--reverse_key_bytes=1",
+            "--cache_size=0",
+            "--gaussdb_num_tables=0"
+          ],
+          "environment": {
+            "E2_DISCO_CACHE": "0",
+            "REMIX_CACHE_MIB": "0",
+            "E2_DISCO_BLOOM": "0",
+            "PEER_RECORDS": "1000000"
+          },
+          "stdout": "verified_warm=1000000\nrequest_digest tid=3 hash=12664132016611066915\npoint_audit tid=3 found=90079 reads=100000 bytes=10088848\nrequest_digest tid=7 hash=10700290220500317283\npoint_audit tid=7 found=89974 reads=100000 bytes=10077088\nrequest_digest tid=0 hash=8616507914087244798\npoint_audit tid=0 found=90081 reads=100000 bytes=10089072\nrequest_digest tid=1 hash=5825488673300754348\npoint_audit tid=1 found=89995 reads=100000 bytes=10079440\nrequest_digest tid=2 hash=2529283679596822371\npoint_audit tid=2 found=89930 reads=100000 bytes=10072160\nrequest_digest tid=4 hash=11124482785171808653\npoint_audit tid=4 found=89984 reads=100000 bytes=10078208\nrequest_digest tid=6 hash=8968384635063638657\npoint_audit tid=6 found=90023 reads=100000 bytes=10082576\nrequest_digest tid=5 hash=4913513140266106346\npoint_audit tid=5 found=90009 reads=100000 bytes=10081008\nreadrandom   :       1.650 micros/op 4778316 ops/sec 0.167 seconds 800000 operations;  459.4 MB/s (90081 of 100000 found)\n\nMicroseconds per read:\nCount: 800000 Average: 1.6530  StdDev: 1.28\nMin: 0  Median: 1.2573  Max: 480\nPercentiles: P50: 1.26 P75: 1.66 P99: 2.76 P99.9: 6.63 P99.99: 13.22\n------------------------------------------------------\n[       0,       1 ]   270731  33.841%  33.841% #######\n(       1,       2 ]   502488  62.811%  96.652% #############\n(       2,       3 ]    24727   3.091%  99.743% #\n(       3,       4 ]      485   0.061%  99.804% \n(       4,       6 ]      646   0.081%  99.885% \n(       6,      10 ]      778   0.097%  99.982% \n(      10,      15 ]      101   0.013%  99.995% \n(      15,      22 ]       32   0.004%  99.999% \n(      22,      34 ]        1   0.000%  99.999% \n(      34,      51 ]        2   0.000%  99.999% \n(      51,      76 ]        1   0.000%  99.999% \n(     170,     250 ]        1   0.000%  99.999% \n(     250,     380 ]        5   0.001% 100.000% \n(     380,     580 ]        2   0.000% 100.000% \n\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nFRAME_CENSUS total=1720075 bytes=7191390684 mapped=1720075 mapped_bytes=7191390684 borrowed=1712542 borrowed_bytes=7159901762 verify=1720075\n"
+        }
+      },
+      "inventory": {
+        "000080.sst": {
+          "bytes": 3610996,
+          "sha256": "11ed1ff73b9b2f45acbd4076f1e3ed2880dc23011595a16985b7914b2929003e"
+        },
+        "000081.sst": {
+          "bytes": 3628821,
+          "sha256": "3d243009cf9718d1e67a906894f1298747a51f97aed695f4ac4d2452ef542456"
+        },
+        "000082.sst": {
+          "bytes": 3628396,
+          "sha256": "861a68891c74d9d7f5c693283249917976cd8150e8b1b984b8e85c98c280550c"
+        },
+        "000083.sst": {
+          "bytes": 3643693,
+          "sha256": "5e9ba11d16d7047daf23a07e2ccef7e89f689c9272d0d4e58251ff71a5dbbaa7"
+        },
+        "000084.sst": {
+          "bytes": 3611871,
+          "sha256": "b49719ce54e44eeefd637501914da91e734d5d21bbc40138f895b1c1db2770ad"
+        },
+        "000085.sst": {
+          "bytes": 3619747,
+          "sha256": "d63ae8a39b8a4b492cfb58377235d91dea1c0ba69238e43b997909dbd67329cd"
+        },
+        "000086.sst": {
+          "bytes": 3619652,
+          "sha256": "c6b30474e8a843c8b35172c935978151d884a34af64ed5d1aa37341af9211d8c"
+        },
+        "000087.sst": {
+          "bytes": 3625739,
+          "sha256": "4e5397465ce4afa715d90ac444cc26356963c9e05a3467417a7dd046dc989ed2"
+        },
+        "000094.sst": {
+          "bytes": 3629388,
+          "sha256": "659bcd86bbb8a68c626465f77dfd1b82635fd11b4f869cf32fb29ba0cf96fc6a"
+        },
+        "000095.sst": {
+          "bytes": 3649152,
+          "sha256": "09c5defc735a36b30f56690ea2ba00d187d67b1ff7dc1764ca62f6405dc401cf"
+        },
+        "000096.sst": {
+          "bytes": 3626903,
+          "sha256": "1c8b908c8a796338c49e667088858cfba9fa108ddcb3fd5e033c78efbee362cb"
+        },
+        "000097.sst": {
+          "bytes": 3589938,
+          "sha256": "73c6b9600f78ce40a9cecebdae8866d566de9335355f344779efdf949b02fd7a"
+        },
+        "000098.sst": {
+          "bytes": 3629885,
+          "sha256": "fdfa57f94d026225ecd7b90847f12701f426f6310b27f39eeef716cb8fb62ff0"
+        },
+        "000099.sst": {
+          "bytes": 3630262,
+          "sha256": "71bfffbedb3853ee8127d93a066b60049c6c5e5067e14060b92de0bb8334e792"
+        },
+        "000100.sst": {
+          "bytes": 3627509,
+          "sha256": "1164969fa085854a3324373bc3714113978eb2aacdef3f2d81354f6972098f09"
+        },
+        "000101.sst": {
+          "bytes": 3617211,
+          "sha256": "e3fe2b649aa6b4e6c5ceb76134fcca88a1136a8764592c65a281eec08e9eb162"
+        },
+        "000160.sst": {
+          "bytes": 3637430,
+          "sha256": "dad4ecca3a478906553a67d9381ef5339d02e415a7a995839f549bbb577e3b0f"
+        },
+        "000161.sst": {
+          "bytes": 3622125,
+          "sha256": "90b6e9c49a9373caf1fb5d74506e3b6b5971d3e4edff6e29526304069622881b"
+        },
+        "000162.sst": {
+          "bytes": 3622382,
+          "sha256": "a7383f88cb2715b54c728863dd71e4fa5822cd066534e7930ba9b2a84ed8ee50"
+        },
+        "000163.sst": {
+          "bytes": 3606259,
+          "sha256": "d2d75233088c9d49137d6fe6f150332897dc4d892d34faf5a50fe72b3babba90"
+        },
+        "000164.sst": {
+          "bytes": 3635374,
+          "sha256": "48199e613ccda67cbbdd67a97fa307c10a1e5adc47e9dcf3758251b52c93ab48"
+        },
+        "000165.sst": {
+          "bytes": 3630622,
+          "sha256": "7ada56aeed78629ff30c09f190788a13930489440d48e71cb5a6345bf8f53863"
+        },
+        "000166.sst": {
+          "bytes": 3619910,
+          "sha256": "e482ffea74f1ccb9e7f3ff25fc32cf46151856f05d475bdd89ae65b7ab226d34"
+        },
+        "000167.sst": {
+          "bytes": 3633321,
+          "sha256": "bd529939ae793b8b3c2171a38af255bea1f1ad225af7906cfc95168d4c9103aa"
+        },
+        "000172.sst": {
+          "bytes": 3618375,
+          "sha256": "1647ced057e5f1d8de6aa359c3cdb1b7bc32b29c27cf183e591263ce1062479a"
+        },
+        "000173.sst": {
+          "bytes": 3618985,
+          "sha256": "9cea63fef5f8c066a015e6a33fb7a7546fe77a533d43da924320f02b5b8827f1"
+        },
+        "000174.sst": {
+          "bytes": 3633533,
+          "sha256": "d367730fbd04f09121533ecbf8427f0e8526c822caffa5d2b2f4697cfd072db8"
+        },
+        "000175.sst": {
+          "bytes": 3645832,
+          "sha256": "376c34e9d4efc89d476723f0c7159a69e4aa70017eb16f5454f83fc6ad2b71db"
+        },
+        "000176.sst": {
+          "bytes": 3620770,
+          "sha256": "1b7bd7cbb59fc415c69f963c5d4e62178b0f2ef0eb5002d8dadb4b1c549db956"
+        },
+        "000177.sst": {
+          "bytes": 3609289,
+          "sha256": "4aa0fea22192bb879a72001af9e6a5cb28c0728ed70786a3b360a3e5cf0513c3"
+        },
+        "000178.sst": {
+          "bytes": 3627388,
+          "sha256": "3eb537c9682772c5669c762a807fc1de76d562030d99cbb234d15c6b4ed539a0"
+        },
+        "000179.sst": {
+          "bytes": 3604243,
+          "sha256": "191165ad9829d77efad4ba1a7cccbf2db11c6d82df3631a0acbc645818129694"
+        },
+        "000182.sst": {
+          "bytes": 3354336,
+          "sha256": "4e48181dc2739b2b85a2fd7da4e68797ceec07784a40f4392155b408650f789e"
+        },
+        "000183.sst": {
+          "bytes": 3349162,
+          "sha256": "92e7e738aea4d87df78913e905fef8af9318ccc975e48d4e15fc09bba937da36"
+        },
+        "000184.sst": {
+          "bytes": 3333549,
+          "sha256": "88f839f98ec68c1c53a65edd493c9342509245fa1318488a9089f593972a473e"
+        },
+        "000185.sst": {
+          "bytes": 3379033,
+          "sha256": "7b4d7f494bcc416c3b37d602272572d0102f82de13894cc7c39251ecada49ed2"
+        }
+      },
+      "results": [
+        {
+          "variant": "borrow",
+          "data": {
+            "ops": 16000000,
+            "found": 14400337,
+            "qps": 4931372,
+            "seconds": 3.245,
+            "p99_us": 2.73,
+            "worker_hashes": "4065079885606089545 15401203397199105800 11256422086837773473 16191563541207530582 14069600418250471038 8073625629313115344 12033552520005603804 7039158367362880453"
+          },
+          "oracle": [
+            1800056,
+            1799249,
+            1800676,
+            1800223,
+            1800283,
+            1799369,
+            1800366,
+            1800115
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 263262208,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "e124aba2c1056b73ef9b36c317b1e6d034d944444967be73c018c9019d7341b0",
+          "swap": 0
+        },
+        {
+          "variant": "copy",
+          "data": {
+            "ops": 16000000,
+            "found": 14400337,
+            "qps": 4956042,
+            "seconds": 3.228,
+            "p99_us": 2.66,
+            "worker_hashes": "4065079885606089545 15401203397199105800 11256422086837773473 16191563541207530582 14069600418250471038 8073625629313115344 12033552520005603804 7039158367362880453"
+          },
+          "oracle": [
+            1800056,
+            1799249,
+            1800676,
+            1800223,
+            1800283,
+            1799369,
+            1800366,
+            1800115
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 263262208,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "e124aba2c1056b73ef9b36c317b1e6d034d944444967be73c018c9019d7341b0",
+          "swap": 0
+        },
+        {
+          "variant": "borrow-audit",
+          "data": {
+            "ops": 800000,
+            "found": 720075,
+            "qps": 4778316,
+            "seconds": 0.167,
+            "p99_us": 2.76,
+            "worker_hashes": "8616507914087244798 5825488673300754348 2529283679596822371 12664132016611066915 11124482785171808653 4913513140266106346 8968384635063638657 10700290220500317283"
+          },
+          "oracle": [
+            90081,
+            89995,
+            89930,
+            90079,
+            89984,
+            90009,
+            90023,
+            89974
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 263262208,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "e124aba2c1056b73ef9b36c317b1e6d034d944444967be73c018c9019d7341b0",
+          "swap": 0,
+          "frames": {
+            "total": 1720075,
+            "bytes": 7191390684,
+            "mapped": 1720075,
+            "mapped_bytes": 7191390684,
+            "borrowed": 1712542,
+            "borrowed_bytes": 7159901762,
+            "verify": 1720075
+          }
+        },
+        {
+          "variant": "copy-audit",
+          "data": {
+            "ops": 800000,
+            "found": 720075,
+            "qps": 3588473,
+            "seconds": 0.223,
+            "p99_us": 2.93,
+            "worker_hashes": "8616507914087244798 5825488673300754348 2529283679596822371 12664132016611066915 11124482785171808653 4913513140266106346 8968384635063638657 10700290220500317283"
+          },
+          "oracle": [
+            90081,
+            89995,
+            89930,
+            90079,
+            89984,
+            90009,
+            90023,
+            89974
+          ],
+          "settings": [
+            "allow_mmap_reads=true",
+            "use_direct_reads=false",
+            "manual_wal_flush=false",
+            "block_restart_interval=4",
+            "block_size=4096"
+          ],
+          "peak": 263262208,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0
+          },
+          "inventory": "e124aba2c1056b73ef9b36c317b1e6d034d944444967be73c018c9019d7341b0",
+          "swap": 0,
+          "frames": {
+            "total": 1720075,
+            "bytes": 7191390684,
+            "mapped": 1720075,
+            "mapped_bytes": 7191390684,
+            "borrowed": 0,
+            "borrowed_bytes": 0,
+            "verify": 1720075
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,103 @@
+{
+  "seeds": [
+    [
+      9929,
+      10037
+    ],
+    [
+      9941,
+      10039
+    ],
+    [
+      9973,
+      10061
+    ]
+  ],
+  "records": 10000000,
+  "gets": 3200000,
+  "value_bytes": 256,
+  "key_bytes": 32,
+  "workers": 8,
+  "memory_mib": 1024,
+  "swap_mib": 0,
+  "engines": {
+    "route": {
+      "binary": "build/route-restart-candidate/db_bench_audit",
+      "sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586",
+      "flags": {
+        "key_size": "32",
+        "value_size": "256",
+        "value_size_distribution_type": "fixed",
+        "compression_type": "none",
+        "disable_wal": "0",
+        "sync": "0",
+        "cache_size": "0",
+        "cache_index_and_filter_blocks": "0",
+        "open_files": "-1",
+        "verify_checksum": "1",
+        "histogram": "1",
+        "statistics": "0",
+        "preload_table_readers": "1",
+        "read_random_exp_range": "0",
+        "reverse_key_bytes": "1",
+        "gaussdb_num_tables": "0",
+        "epoch_slab": "1",
+        "route_read_table": "1",
+        "bloom_bits": "0",
+        "epoch_non_bottom_stages": "3",
+        "block_size": "4096",
+        "write_buffer_size": "4194304",
+        "target_file_size_base": "4194304",
+        "target_file_size_multiplier": "1",
+        "max_bytes_for_level_base": "16777216",
+        "max_bytes_for_level_multiplier": "4",
+        "level_compaction_dynamic_level_bytes": "0",
+        "max_write_buffer_number": "8",
+        "max_background_jobs": "8",
+        "max_background_compactions": "8",
+        "max_background_flushes": "4",
+        "block_restart_interval": "4",
+        "mmap_read": "1"
+      }
+    },
+    "upstream": {
+      "binary": "build/route-size-nov30/tools/upstream/db_bench_audit",
+      "sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1",
+      "flags": {
+        "key_size": "32",
+        "value_size": "256",
+        "value_size_distribution_type": "fixed",
+        "compression_type": "none",
+        "disable_wal": "0",
+        "sync": "0",
+        "cache_size": "0",
+        "cache_index_and_filter_blocks": "0",
+        "open_files": "-1",
+        "verify_checksum": "1",
+        "histogram": "1",
+        "statistics": "0",
+        "read_random_exp_range": "0",
+        "reverse_key_bytes": "1",
+        "bloom_bits": "10",
+        "block_size": "4096",
+        "write_buffer_size": "4194304",
+        "target_file_size_base": "4194304",
+        "target_file_size_multiplier": "1",
+        "max_bytes_for_level_base": "16777216",
+        "max_bytes_for_level_multiplier": "4",
+        "level_compaction_dynamic_level_bytes": "0",
+        "max_write_buffer_number": "8",
+        "max_background_jobs": "8",
+        "max_background_compactions": "8",
+        "max_background_flushes": "4",
+        "block_restart_interval": "16",
+        "mmap_read": "1"
+      }
+    }
+  },
+  "distribution": "uniform, all hits",
+  "warmup": "readtocache visits every record before timed readrandom",
+  "load": "single writer, filluniquerandom, flush, waitforcompaction, levelstats",
+  "pairing": "Independent load per engine/seed, engine order alternates.",
+  "measured_driver_sha256": "3b1fc8510fc20662db50e1e7fafbac08d5b631966ee087fc4f1e5e8d37bbe6d7"
+}

@@ -1,0 +1,25 @@
+--- a/db/flush_job.cc
++++ b/db/flush_job.cc
+@@ -1036,11 +1036,17 @@
+           db_options_.info_log,
+           "[%s] [JOB %d] Flushing memtable with next log file: %" PRIu64 "\n",
+           cfd_->GetName().c_str(), job_context_->job_id, m->GetNextLogNumber());
+-      memtables.push_back(m->NewIterator(ro, &arena));
+-      auto* range_del_iter = m->NewRangeTombstoneIterator(
+-          ro, kMaxSequenceNumber, true /* immutable_memtable */);
+-      if (range_del_iter != nullptr) {
+-        range_del_iters.emplace_back(range_del_iter);
++      // BuildAndStage opens its own point and range iterators. Only the
++      // native SST builder consumes and destroys these arena iterators.
++      // Constructing them here for an epoch flush would also materialize a
++      // second ordered view of each hash memtable.
++      if (epoch_ctx_ == nullptr) {
++        memtables.push_back(m->NewIterator(ro, &arena));
++        auto* range_del_iter = m->NewRangeTombstoneIterator(
++            ro, kMaxSequenceNumber, true /* immutable_memtable */);
++        if (range_del_iter != nullptr) {
++          range_del_iters.emplace_back(range_del_iter);
++        }
+       }
+       total_num_entries += m->num_entries();
+       total_num_deletes += m->num_deletes();

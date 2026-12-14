@@ -1,0 +1,67 @@
+{
+  "study": "directory",
+  "ops": 8388608,
+  "stride": 1,
+  "reference": {
+    "buffer_mib": 4,
+    "buckets": 32768,
+    "manual": 0,
+    "block": 1024,
+    "restart": 4,
+    "filter": 1
+  },
+  "seeds": [
+    [
+      90403,
+      100403
+    ],
+    [
+      90437,
+      100417
+    ],
+    [
+      90449,
+      100447
+    ],
+    [
+      90469,
+      100469
+    ],
+    [
+      90481,
+      100483
+    ],
+    [
+      90511,
+      100501
+    ]
+  ],
+  "arms": {
+    "rebuilt": {
+      "binary": "rebuilt"
+    },
+    "packed": {
+      "binary": "packed"
+    },
+    "buffered": {
+      "binary": "rebuilt",
+      "manual": 1
+    },
+    "both": {
+      "binary": "packed",
+      "manual": 1
+    }
+  },
+  "contrasts": {
+    "packed": [
+      "rebuilt"
+    ],
+    "both": [
+      "buffered",
+      "packed"
+    ],
+    "buffered": [
+      "rebuilt"
+    ]
+  }
+}

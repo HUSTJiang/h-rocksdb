@@ -1,0 +1,34 @@
+{
+  "adapter": "70f4ac831bcfd4a76f8ec126bababdee32eb96e094a3c3a1eefa844216dabfcc",
+  "library": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024",
+  "program": "3dcf3d85868145544f8c9797a8525b9700ba6e3a15da32cc3fdba9744fe11042",
+  "source": "d940c3d2fde678cd602a1ee94fbfe31a243d1aac77f8246c6f5d519e2acd38e3",
+  "header": "5c0a97781e6621c05ef9e08806710622f67f48a1dbf830f038485a6696cdce33",
+  "flags": "591775ae5c6c2a4f8ea2d45cae7d675e9d88d7f7951a7cd748503626f8221f23",
+  "arms": [
+    {
+      "policy": "base",
+      "status": 0,
+      "stdout": "PASS puts=2348 deletes=583 snapshots=2 gets=17808 snapshot_gets=10464 scans=34 rows=14197 drains=6 opens=4\n",
+      "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=base concurrent=1 yield=100\nrepresentation=SkipListFactory whole_transform=0\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=base concurrent=1 yield=100\nrepresentation=SkipListFactory whole_transform=0\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=base concurrent=1 yield=100\nrepresentation=SkipListFactory whole_transform=0\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=base concurrent=1 yield=100\nrepresentation=SkipListFactory whole_transform=0\n"
+    },
+    {
+      "policy": "serial",
+      "status": 0,
+      "stdout": "PASS puts=2348 deletes=583 snapshots=2 gets=17808 snapshot_gets=10464 scans=34 rows=14197 drains=6 opens=4\n",
+      "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=serial concurrent=0 yield=100\nrepresentation=SkipListFactory whole_transform=0\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=serial concurrent=0 yield=100\nrepresentation=SkipListFactory whole_transform=0\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=serial concurrent=0 yield=100\nrepresentation=SkipListFactory whole_transform=0\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=serial concurrent=0 yield=100\nrepresentation=SkipListFactory whole_transform=0\n"
+    },
+    {
+      "policy": "identity",
+      "status": 0,
+      "stdout": "PASS puts=2348 deletes=583 snapshots=2 gets=17808 snapshot_gets=10464 scans=34 rows=14197 drains=6 opens=4\n",
+      "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=identity concurrent=0 yield=100\nrepresentation=SkipListFactory whole_transform=1\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=identity concurrent=0 yield=100\nrepresentation=SkipListFactory whole_transform=1\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=identity concurrent=0 yield=100\nrepresentation=SkipListFactory whole_transform=1\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=identity concurrent=0 yield=100\nrepresentation=SkipListFactory whole_transform=1\n"
+    },
+    {
+      "policy": "hash",
+      "status": 0,
+      "stdout": "PASS puts=2348 deletes=583 snapshots=2 gets=17808 snapshot_gets=10464 scans=34 rows=14197 drains=6 opens=4\n",
+      "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=hash concurrent=0 yield=100\nrepresentation=HashLinkListRepFactory whole_transform=1\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=hash concurrent=0 yield=100\nrepresentation=HashLinkListRepFactory whole_transform=1\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=hash concurrent=0 yield=100\nrepresentation=HashLinkListRepFactory whole_transform=1\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=hash concurrent=0 yield=100\nrepresentation=HashLinkListRepFactory whole_transform=1\n"
+    }
+  ]
+}

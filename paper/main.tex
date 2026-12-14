@@ -1,0 +1,1328 @@
+% RouteLSM research manuscript. English text is typeset.
+\documentclass[sigconf, nonacm]{acmart}
+
+%%% do not modify the following VLDB block %%
+%%% VLDB block start %%%
+\usepackage{pvldb}
+%%% VLDB block end %%%
+
+\usepackage{amsmath}
+\usepackage[english]{babel}
+\usepackage{booktabs,array}
+\usepackage{graphicx}
+\usepackage{xspace}
+\hyphenation{SSTs hits still}
+\newcommand{\sys}{\mbox{RouteLSM}\xspace}
+\newcommand{\proven}{\textsc{Proven}\xspace}
+\newcommand{\cleanmiss}{\textsc{CleanMiss}\xspace}
+\newcommand{\fallback}{\textsc{Fallback}\xspace}
+\newcommand{\marker}{\textsc{Marker}\xspace}
+\newcommand{\code}[1]{\textnormal{\texttt{#1}}}
+\renewcommand\vldbdoi{XX.XX/XXX.XX}
+\renewcommand\vldbpages{XXX-XXX}
+\renewcommand\vldbavailabilityurl{}
+
+\begin{document}
+\title{RouteLSM: A Compact Index for Overlapping SSTables}
+
+% AUTHOR TODO: replace with real authors, affiliations, and email addresses.
+% PVLDB 2027 uses single-blind reviewing.
+\author{Author information to be completed}
+\affiliation{
+  \institution{Affiliation to be completed}
+  \city{City to be completed}
+  \country{Country to be completed}
+}
+\renewcommand{\shortauthors}{Author information to be completed}
+
+\begin{abstract}
+Log-structured merge trees turn random writes into sorted
+files. When successive files cover the same key range, a
+point lookup can probe several filters to find a single value.
+Even perfect filters leave this cost in place.
+
+We present \sys, a key-value store that shares a starting
+file among keys with the same short hash. Within a partition,
+the index records the first overlapping file that contains
+any member of each group. A lookup can skip every earlier
+file. A collision can send it to a file too early but cannot
+hide a newer version.
+
+Maintaining this bound requires knowing which entries a
+compaction can safely change. Each file lists the hashes it
+contributes. When compaction replaces a subset of files,
+\sys updates only entries still pointing to those files.
+This preserves entries installed by concurrent flushes.
+
+On three overlapping files, the index reduces filter probes
+per successful uniform lookup from 2.35 to 1.01. With a million
+80-byte values, 256\,MiB of memory and eight readers, our
+RocksDB-based prototype outperforms tuned RocksDB by 46.1\%
+on uniform random reads and 55.2\% on single-field YCSB~C.
+
+\end{abstract}
+
+\maketitle
+
+%%% do not modify the following VLDB block %%
+%%% VLDB block start %%%
+\vldbtopmatter
+%%% VLDB block end %%%
+
+\section{Introduction}
+\label{sec:intro}
+
+Many storage services use log-structured merge (LSM) trees to
+absorb writes while serving point queries~\cite{oneil1996lsm,cao2020workloads,dong2021rocksdb}.
+An LSM-tree buffers updates in memory and writes them out in
+sorted batches. Each flush is sequential, but it can create a
+new file whose key range overlaps those of earlier files.
+Waiting longer to merge the files saves work on the write path
+at the expense of more places to search on a read.
+
+Consider a Get that finds its key in the third of three overlapping
+files. The first two Bloom filters both answer correctly. The reader
+fetches just one data block, yet it has located and queried three
+filters. Even perfect filters would leave the first two probes in
+place. This case is common in our measurements. Across three loads
+of one million keys, 89.9\% of sampled uniform hits first matched
+in the second or third file. A hit required 2.35 filter probes on
+average in the median load, yet usually only one data block (Figure~\ref{fig:natural-paths}).
+When the files fit in the page cache, reducing these probes saves
+CPU time even if both readers fetch exactly the same data.
+
+Shared indexes offer a way around these probes. SlimDB stores
+full keys for conflicting fingerprints~\cite{ren2017slimdb}.
+Chucky maps versions to runs and GRF encodes run locations
+using the shape of the tree~\cite{dayan2021chucky,wang2024grf}.
+REMIX and Disco index the relative order of keys across
+runs~\cite{zhong2021remix,zhong2025disco}. A point lookup needs
+only the first visible answer. Can it benefit from a smaller
+piece of information, even if that information is shared among
+many keys? And can we maintain it when compaction replaces only
+some of the files?
+
+Our insight is that a lower bound on the position of the first
+matching file suffices to choose where to start. Suppose two
+keys share an index entry. If the entry names the first file
+containing either key, a reader looking for either one can safely
+start there. If the file holds only the other key, the
+reader can continue in order. The collision cannot hide a newer
+version in an earlier file. When no file contains a member of
+the group, the reader can
+skip all covered files.
+
+Keeping this bound valid is harder than computing it once. A
+compaction can move the first key to the bottom of the tree while
+leaving the second key in an upper file. Erasing the shared entry
+would hide the second key. Conversely, a flush can add a newer
+version while the compaction runs. Unconditionally replacing the
+entry at installation would undo the flush.
+
+We build \sys around these two cases. It maintains a compact
+\emph{source projection} for each partition of overlapping files.
+We make three contributions.
+\begin{itemize}
+\item \textbf{One starting file per hash class.}
+We derive a bound on where to start a Get and encode each
+class partly in its bucket position. With 300,000 distinct keys
+in three files, the directory uses 1.626 bytes per key and
+identifies the exact first file for 97.67\% of keys.
+\item \textbf{Preserving the bound during compaction.}
+A file carries the identities needed to enumerate its classes.
+The writer checks the current owner before replacing it, so a
+concurrent flush keeps its claim. When compaction consumes the
+oldest files, we show how the same check can prove that an
+entire class has left the upper files.
+\item \textbf{An implementation and a controlled evaluation.}
+We integrate the projection into RocksDB and separate its benefit
+from that of the in-file reader on identical SSTables. With the
+same reader, navigation reduces filter probes per uniform hit to
+1.01 and raises throughput by 40.6\% on a stream with 90\% misses.
+We compare complete engines with
+RocksDB, RemixDB and DiscoDB.
+At ten million keys with 2\,GiB of memory and 4\,MiB write
+buffers, \sys outperforms the fastest of RocksDB, RemixDB
+and DiscoDB on each load.
+Median gains are 31.0\% at 10\% misses, 22.6\% on YCSB~C
+and 31.4\% on YCSB~B.
+\end{itemize}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=.94\textwidth]{figures/natural_paths.pdf}
+\caption{Where a lookup finishes and how many filters it probes.
+(a) First matching file or miss. (b) Filter probes with navigation
+off and on, holding the in-file shortcut on. Each workload contributes 2,048 requests per load.
+Bars pool three loads. Points and whiskers give the median and range.}
+\Description{Only about one in ten successful Gets finds its key in the
+first file. Navigation reduces filter probes on both successful and
+mostly missing request streams.}
+\label{fig:natural-paths}
+\end{figure*}
+
+\section{Background and Motivation}
+\label{sec:background}
+\label{sec:motivation}
+
+\subsection{How a Point Read Chooses a File}
+
+An LSM-tree buffers writes in a \emph{memtable}. A flush turns a frozen memtable into one or more
+immutable sorted files (SSTables). A newer file may contain a
+new version of a key in an older file, including a deletion that
+makes the older version invisible. A point lookup must therefore
+respect the engine's search order. We call each independently
+probed SSTable a \emph{source}. A sorted run can span multiple
+sources.
+
+Key ranges suffice when the files in a level are disjoint. A
+binary search on their boundaries selects at most one file. The
+situation changes for overlapping ranges. Each matching range
+admits another file, which the reader can often dismiss by
+consulting a filter in memory~\cite{bloom1970,dillinger2022ribbon}.
+A positive answer leads to a search inside the file.
+Tuning the filters reduces false positives~\cite{dayan2017monkey}.
+A correct negative answer still rules out just one file.
+
+\subsection{The Cost of Repeated Filter Probes}
+
+\paragraph{Successful lookups often reach a late file.}
+We sample lookups on three independently loaded databases per
+workload, each with one million records and three overlapping
+upper files per lookup (Figure~\ref{fig:natural-paths}). Among
+6,144 uniform hits, the first file answers 620 and the third
+answers 2,774. Zipfian reads show a similar distribution.
+The median number of file-filter probes per uniform hit falls
+from 2.349 to 1.010 when we direct the reader to a starting
+file. Logical data-block requests stay close to one. Thus most
+of the probes we eliminate would have been correct rejections.
+
+\paragraph{An absent key can pay for every filter.}
+To isolate that cost, we place 64,000 distinct keys in eight
+overlapping SSTables above 192,000 bottom keys and issue warm
+negative Gets. Keys and values occupy 16 and 256 bytes.
+With file filters alone, a Get tries all eight upper files yet
+requests just 0.0027 data blocks. Adding navigation cuts the
+number of upper files tried to 0.108 and reader CPU time by
+53.9\% (Figure~\ref{fig:motivation}a). Block requests remain
+rare at 0.0022 per Get. We count logical block requests in a
+separate replay, including any served from cache.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/motivation_cost.pdf}
+\caption{Cost and precision of upper-file selection. (a) Warm
+negative lookups with eight candidate files, normalized to the same
+reader with navigation disabled. (b) Space per distinct upper key
+and exact first-file accuracy for 300,000 keys in three sources.
+Memory includes the local table and catalog. The full-key structures
+are static references. Points are three-seed medians.}
+\Description{The left panel compares file attempts, reader CPU and data
+block requests. The right panel plots first-file accuracy against
+bytes per upper key for four class widths and two full-key representations.}
+\label{fig:motivation}
+\end{figure*}
+
+These measurements suggest two requirements. On a hit, the
+reader should be able to start late in the file order. On a
+miss, it should be able to rule out all overlapping files
+with a single lookup.
+
+\subsection{Sharing an Entry Across Keys}
+
+An exact directory could associate each key with its first file.
+In a static layout with 300,000 distinct keys in three upper files,
+a sorted array of 16-byte keys and four-byte file identifiers
+costs 20.003 bytes per key. Can one directory entry serve several
+keys? We group keys by a short hash and assign each group to the
+first file containing any member. We then score the assignment
+against the exact first file of every key.
+
+Figure~\ref{fig:motivation}b shows the tradeoff. An 18-bit hash
+class gives 71.66\% exact assignments at 0.867 bytes per key.
+At 22 bits the share reaches 97.67\% at 1.626 bytes per key.
+Two more bits raise it to 99.41\% at 1.943 bytes. These sizes
+include the class table and its catalog. They exclude file filters,
+readers and on-disk metadata. We use 22 bits by default. The
+remaining assignments illustrate the central challenge. An
+imprecise location must cost only extra work, even when one
+member of a group moves during compaction.
+
+\section{Design}
+\label{sec:design}
+
+\subsection{System Overview}
+
+\sys separates two decisions in a point lookup. A range directory
+identifies the partition of the key space, which we call a
+\emph{route}. A source projection then tells the reader where it
+can begin searching the overlapping files along that route.
+The bottom files have disjoint ranges, so they need only a range
+directory. Figure~\ref{fig:architecture} follows a request through
+both decisions.
+
+\paragraph{File layout.}
+The upper files form a tree with fanout \(f\) and \(H\) stages.
+All routes share the root. Lower stages divide its range into
+successively smaller intervals, yielding \(f^{H-1}\) routes.
+An upper compaction redistributes records to child partitions.
+A bottom compaction merges its inputs with the bottom files
+overlapping their interval. An upper file may cover several
+routes. Its keys contribute to the corresponding projections.
+
+\paragraph{Read and update paths.}
+The reader consults a projection only after the memtables. It
+can proceed directly to the bottom, try one upper file first or
+use the original file order. Each upper file carries a compact
+list of hash identities. A flush uses the list to introduce new
+owners. A compaction uses the lists of the files it replaces to
+find the entries it may have to revise. Readers see the resulting
+projection and file set together.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/design_overview.pdf}
+\caption{A collision in a pinned view. (a) Two routes share \(N,U\).
+The notation \(x@5\) means key \(x\) at sequence 5.
+(b) In route 0, \(x\) and \(y\) share class \(c\), so the owner is
+\(N\). (c) A Get for \(x\) finds no match there. It resumes in order
+at \(U\) and finds \(x\) in \(P\).}
+\Description{The reader checks the full key and rejects an early
+candidate caused by a hash collision. A covered absent class can
+skip all upper files. A marker requires ordinary search.}
+\label{fig:architecture}
+\end{figure*}
+
+\subsection{A Safe Starting File}
+\label{sec:bound}
+
+A latest-value Get pins a file view \(V\) for its duration.
+Within the route selected for the key, write \(\mathcal U_V=(S_0,\ldots,S_{m-1})\) for the
+upper files from shallow to deep and, within each partition, from
+newest to oldest. This is the \emph{canonical order}. Let
+\begin{equation}
+ h_V(k)=\min\{i \mid S_i\text{ contains a point record for }k\}
+ \label{eq:first}
+\end{equation}
+when the set is nonempty. Point records include values and
+point tombstones. A point record establishes a location. Sequence
+visibility, merge state, and covering range tombstones still govern
+what the caller sees. An explicit historical read uses the engine's
+historical lookup path. Pinning \(V\) during a latest read only fixes
+the files and metadata used to process that request.
+
+\paragraph{Grouping keys.}
+
+The writer and reader hash the full user key with the same persisted
+parameters to obtain a 32-bit identity. Mixing and truncating the identity
+produces a \(b\)-bit class \(c_b(k)\), with \(b=22\) by default.
+Different keys can collide at either step. For a class present in
+the upper files, define
+\begin{align}
+ g_V(c)&=\min\{i \mid S_i\text{ contains a point record of class }c\},
+ \label{eq:classfirst}\\
+ g_V(c_b(k))&\le h_V(k) \qquad\text{whenever }h_V(k)\text{ exists}.
+ \label{eq:conservative}
+\end{align}
+The inequality follows because the record in \(S_{h_V(k)}\) belongs
+to \(c_b(k)\). It explains why a collision can waste a probe without
+passing over a newer record of the requested key. After a file replacement, a reader may no longer know the bound.
+It must be able to distinguish this case from a known starting file
+and from a group known to be absent.
+
+\paragraph{Two keys sharing one entry.}
+In Figure~\ref{fig:architecture}, route 0 searches \(N,U,P,Q\)
+in that order. File \(N\) contains \(y\), and \(P\) contains \(x\).
+The two keys share class \(c\), so \(g_V(c)=0\) even though
+\(h_V(x)=2\). We call \(N\) the \emph{owner} of \(c\).
+It is the exact starting file for \(y\) and a conservative one
+for \(x\). The reader must be able to continue after trying \(N\).
+
+\paragraph{How often is the owner too early?}
+Suppose distinct keys choose independent, uniform \(b\)-bit
+classes. Let \(n_i\) count the distinct keys in files preceding
+\(S_i\). For a key first present in \(S_i\), the owner is exact
+if none of those keys share its class. In a complete projection,
+\begin{equation}
+ \Pr[g_V(c_b(k))=i\mid h_V(k)=i]=(1-2^{-b})^{n_i}.
+ \label{eq:precision}
+\end{equation}
+For three disjoint key sets of 100,000 keys each, \(n_i\) is
+0, 100,000 and 200,000. Averaging over members at \(b=22\)
+predicts 97.66\% exact starts, close to the 97.67\% in
+Figure~\ref{fig:motivation}. More versions of an earlier key
+do not add collision opportunities. The hash assumption affects
+this estimate. Equation~\ref{eq:conservative} holds for any hash.
+
+\subsection{Using the Projection on a Get}
+\label{sec:read-path}
+
+A latest Get first searches the mutable and immutable memtables.
+It checks the dedicated range-deletion files and retains the
+newest covering deletion sequence seen so far. The projection
+covers point records, including point deletions. A reader uses
+it only after accounting for range deletions in any files it
+might skip. Three outcomes govern the remaining work.
+
+\paragraph{The class is absent.}
+A complete projection with no entry for the requested class
+rules out every covered upper file. The reader consults the
+bottom range directory directly. This is the only outcome that
+dismisses all upper files without a probe.
+
+\paragraph{The class has a known first file.}
+The reader tries its owner. A file filter can reject the key.
+Otherwise the block directory locates the start of the key's
+version chain and the reader checks the complete key, record
+type and visibility. A visible value or a terminal deletion
+settles the request. Otherwise the reader can resume at the
+next file. All earlier files are free of the class, even when
+the owner contains only a colliding key.
+In the example, a Get for \(x\) finds no match in
+\(N\), checks \(U\), and returns \(x@5\) from \(P\).
+
+\paragraph{The starting file is unknown.}
+An unresolved entry, incomplete coverage or an owner whose order
+cannot be established directs the reader to the canonical path.
+Reads at explicit snapshots also use this path. The engine
+thus needs a reliable way to express uncertainty during a file
+change.
+
+\subsection{Maintaining Owners as Files Change}
+\label{sec:updates}
+
+The writer must learn which classes a file contributes and
+whether that file still owns them. The first question depends
+only on file contents. The second depends on the view current
+when the writer installs the change.
+
+\paragraph{Per-file evidence.}
+Each upper SSTable contains a \emph{capsule} of 32-bit point
+identities grouped by the part of the tree they cover. The capsule records the file
+identity, hash parameters, format generation and coverage.
+It lets a writer enumerate classes without reading values.
+Retaining identities also lets the writer change class width
+when rebuilding a projection. A truncated class alone could
+not recover the discarded bits.
+
+\paragraph{Flush.}
+A flush adds files ahead of older files. For each class in the
+new files, the first such file in search order takes ownership.
+This requires no change to classes absent from the flush. When
+only one upper file exists, its identity suffices as a starting
+point for every lookup. On the transition to several files the
+writer reads that file's capsule as well.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/ownership_example.pdf}
+\caption{How the view in Figure~\ref{fig:architecture}
+changes. A compaction selects the last two files, \(P,Q\), before
+a flush adds \(N\). At installation, \(N\) still owns \(c\).
+Class \(d\) has left the upper files. Its former owner \(Q\)
+was its first occurrence and no later file survives.}
+\Description{New file N claims class c between planning and
+installation. The merge moves x and z to the bottom.
+The reader can skip the remaining upper files for z.}
+\label{fig:ownership}
+\end{figure}
+
+\paragraph{Partial compaction.}
+In Figure~\ref{fig:ownership}, compaction selects \(P,Q\) to
+merge into the bottom. A flush publishes \(N\) before the merge
+finishes. The new file takes ownership of \(c\) from \(P\).
+Overwriting this entry would hide \(y\). What can the writer
+conclude about \(d\) when its owner \(Q\) disappears?
+
+Let \(I\) be the input handles, \(p(c)\) the current owner of a
+represented class and \(q(c)\) the first upper output containing
+it, if one exists. The writer reads the upper output capsules in
+the new search order, replacing a handle only if it still belongs
+to \(I\). Thus the first replacement survives later outputs, as
+does a newer owner installed by a flush. A second pass over the
+input capsules finds the entries that still point into \(I\).
+
+\paragraph{When can we erase an entry?}
+In general, another upper file may still contain a key of the
+same class. A \emph{marker} forces an ordered search in this
+case. But suppose the inputs form a suffix of the current order
+and their owners are certified first occurrences. An entry that
+still points into the suffix has no member in the retained
+prefix, by definition of its owner. It has no member in an
+upper output, by the first pass. These exhaust the new upper
+files. The writer can clear the entry, even if the class
+contains several distinct keys.
+
+Write \(E\) for this suffix test. We require complete point
+coverage, a clean table and unchanged order of retained files,
+with the outputs replacing the input interval in place. The two
+passes implement
+\begin{equation}
+ p'(c) =
+ \begin{cases}
+ p(c) & p(c)\notin I,\\
+ q(c) & p(c)\in I \text{ and }q(c)\text{ exists},\\
+ \varnothing & p(c)\in I,\ q(c)\text{ absent and } E,\\
+ \textsc{Marker} & \text{otherwise}.
+ \end{cases}
+ \label{eq:owner}
+\end{equation}
+The test uses the current file order and existing handles,
+without inspecting retained files or storing another position.
+In the example, \(d\) passes the test. A Get for \(z\) goes
+directly to the bottom. A Get for \(x\) still tries \(N\) and
+\(U\) first. A reader holding the earlier view can still find
+\(x\) in \(P\).
+
+\paragraph{Preserving search order.}
+For a contiguous interval replaced in place, an earlier owner
+remains first. If the interval contains the first occurrence,
+the first output containing the class precedes any later
+copy. If the interval or ordering check fails, the writer
+disables direct selection. Missing input evidence prevents it
+from clearing stale references, so it discards the projection
+before reusing handles.
+
+\subsection{Publishing a Consistent View}
+\label{sec:publish}
+
+To construct a new view, the writer copies the current catalog of
+file handles but shares the class table in chunks of at most
+1\,KiB. It copies a chunk on its first edit. Resizing the
+table or widening handles can also move entries. \sys publishes
+file placement and projection through the same RocksDB
+SuperVersion. A reader that pinned the previous view continues
+to resolve its handles against the previous catalog.
+
+\paragraph{Why lookup results are preserved.}
+Fix a view \(V\). If a point record for \(k\) exists in any
+covered file, its identity contributes to \(c_b(k)\). Complete
+evidence of absence therefore rules out both a value and a
+point deletion. If an authorized owner \(S_j\) contains \(k\),
+then \(h_V(k)\le j\) by definition. Equation~\ref{eq:conservative}
+gives \(j\le h_V(k)\), so the owner is exactly the first file
+that the ordinary search would use. A single upper file satisfies
+this condition trivially. The reader applies the same visibility
+tests to that file and continues in order on an inconclusive
+probe. The installation checks either preserve these premises
+or withdraw the corresponding shortcut before publication.
+
+\section{Implementation}
+\label{sec:implementation}
+
+We implement \sys in RocksDB 8.1.1. The modified column family
+uses a partitioned flush and compaction path, a table format
+that carries the per-file evidence, and a point reader that
+consults the projection. Ordinary column families retain the
+standard RocksDB path.
+
+\paragraph{Route boundaries.}
+By default, \sys uses the first eight bytes of a user key,
+zero-padded for short keys. With 16 equal intervals, the high
+four bits of the first byte select the route. The class hash
+uses the entire key. For key spaces with a common prefix, we
+also evaluate a layout with explicit ordered split keys. The
+engine fixes these boundaries at creation and uses them for
+point routing and compaction. It rejects an incompatible
+configuration on reopen.
+
+\paragraph{Encoding the class in its location.}
+Storing a 22-bit class in every slot would cost 2.75 bytes
+before adding an owner. We use quotienting and two-choice
+placement~\cite{bender2012quotient,fan2014cuckoo}. Consider a
+table with \(2P\) buckets of four slots each. For class \(c\),
+store only the quotient \(t=\lfloor c/P\rfloor\) and a local
+owner handle. Hash \(t\) to a pivot in the first \(P\) buckets.
+The two candidate buckets lie \(d=1+(c\bmod P)\) steps to
+either side of the pivot on a circle of size \(2P\).
+The shorter distance back to the pivot recovers \(d\), even
+when both choices coincide at \(d=P\). Either bucket and the
+tag therefore recover \(c=tP+d-1\) exactly. Relocation and
+resizing need no access to user keys.
+
+In the three-file example of Figure~\ref{fig:motivation}b,
+\(P\) is about 41,667. Seven bits suffice for the quotient.
+Three bits distinguish the files, an empty slot and a marker.
+Including one uncertainty bit per bucket, the packed table
+takes about 427\,kB. Allocation overhead and the file catalog
+bring the measured total to 488\,kB. A small overlay absorbs
+recent changes. If bounded relocation and a stash both fail,
+the writer marks both candidate buckets uncertain. A lookup
+touching either must use ordered search.
+
+\paragraph{Within a file.}
+The file filter uses Ribbon retrieval~\cite{dillinger2022ribbon}
+with 14 solution columns for upper files and nine for bottom
+files. These widths tune membership independently of the
+22-bit source class. For an authorized upper file or the unique
+bottom candidate, a second optimization avoids general reader
+setup. Pending merge operands, a covering tombstone or a hidden
+head version can require the full reader. Section~\ref{sec:natural-ablation}
+isolates this shortcut from source navigation.
+
+\paragraph{Recovery.}
+The manifest records the committed file placement. Recovery
+uses the corresponding capsules to rebuild the projection.
+Without usable optional evidence the reader searches in order.
+Corruption of required placement or record metadata returns an
+error. Several flushes during WAL replay can contribute to one
+manifest batch. Each flush retains its own placement edit until
+that batch commits.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=.985\textwidth]{figures/dbbench_native.pdf}
+\caption{Native \code{db\_bench} with eight readers. Panel (a) shows the
+median paired throughput ratio. Panels (b) and (c) show engine medians
+on log scales. Whiskers span five pairs for A--B (80\,B values) and
+three for C--E (256\,B). C and D use independent loads. D and E
+($\dagger$) alone share seeds across budgets.}
+\Description{Three bar charts compare five settings. RouteLSM leads
+on both one-million-key workloads. At ten million keys it trails
+RocksDB in both one-GiB trials and leads at four GiB. P99 also
+falls at four GiB.}
+\label{fig:standard}
+\end{figure*}
+
+\section{Evaluation}
+\label{sec:eval}
+
+How much does skipping earlier files save on uniform and
+skewed reads? We compare complete engines in
+Sections~\ref{sec:standard} and~\ref{sec:ycsb}, then switch
+navigation on and off on the same files in
+Section~\ref{sec:natural-ablation}. We examine what limits
+these gains as the write fraction, key format and memory
+budget change. Finally, we measure the cost of maintaining
+the index under partial compaction.
+
+\subsection{Experimental Setup}
+\label{sec:method}
+
+\paragraph{Platform and data.}
+We serialize timed runs on a shared dual-socket Xeon Gold
+5218R server with a KIOXIA EXCERIA PRO NVMe SSD, ext4 and
+Linux 6.8.
+Unless stated otherwise, eight workers on one socket access
+one million 32-byte keys with 80-byte values. A cgroup limits
+each run to 256\,MiB from the first insert, including the client
+and charged file pages, with swap disabled. A single writer
+loads each database. We drain background work, reopen the
+database and warm it before timing requests.
+
+\paragraph{Systems.}
+We compare \sys with its base engine, RocksDB 8.1.1, and
+two research systems. RemixDB and DiscoDB index order
+across runs~\cite{zhong2021remix,zhong2025disco}. We use
+both modes of the Disco authors' code (\code{a2c6e0f}).
+
+\paragraph{Configurations.}
+The native comparisons use 4\,KiB blocks and skip lists.
+In an initial test with one load per setting, \sys led on
+hits and YCSB~C at all 32 combinations of data size, memory
+and reader count. We tuned RocksDB on three settings, chose
+the one that
+maximized the smaller of the two speedups and tested it on
+five fresh seed pairs (supplement, page~14). This choice
+favors \sys.
+
+For the full-value comparisons we disable data-block caching
+and compression. A star denotes the same changes to \sys and
+RocksDB 8.1.1 across all workloads in Figures~\ref{fig:peer-db} and~\ref{fig:peer-ycsb}. Both use 1\,KiB blocks,
+restart interval four and a 4\,MiB hash memtable with 32,768
+buckets, serial insertion and a whole-key Bloom filter using
+2\% of the buffer. \sys uses 16 routes. RemixDB and DiscoDB use 4\,MiB
+memtables and an 8\,MiB log budget.
+
+\paragraph{Measurement.}
+We match loads and request streams. Six loads rotate the original and starred configurations
+with the two ordered indexes (supplement, page~8). Bars report median
+rates. We take the median of within-load ratios for speedups.
+Brackets and whiskers span loads. We disable synchronous writes
+and report rates before and after drain. Log submission differs
+by engine (Section~\ref{sec:ack-point}). The main comparisons
+use markers on retirement and restart inconclusive searches,
+skipping the owner already probed. We isolate both refinements
+on fixed files in Sections~\ref{sec:natural-ablation}
+and~\ref{sec:position-comparison}.
+
+\subsection{Point Lookups with \code{db\_bench}}
+\label{sec:standard}
+
+\paragraph{Native drivers.}
+With one million keys the gain grows as more lookups can
+dismiss all upper files (Figure~\ref{fig:standard}, A--B).
+Throughput rises by a factor of $1.46\times$ on hits and
+$2.27\times$ at 90\% misses. Read P99 falls from 3.89 to
+2.73\,$\mu$s and from 2.99 to 1.85\,$\mu$s, respectively.
+With ten million keys (C--E), the ranking depends on the
+memory budget (Section~\ref{sec:boundary}).
+
+One writer loads a random permutation of keys with little-endian
+IDs. Each reopened process scans the database before running
+\code{readrandom}. We check per-worker hit and byte counts.
+Expanding the uniform request domain tenfold produces the
+miss-heavy workload. Of its absent keys 99.9756\% lie inside
+their route's loaded range. The fastest RocksDB settings use
+restart interval four and block caches of zero and 64\,MiB,
+respectively. In both \code{db\_bench} protocols, P99 comes
+from microsecond histograms of worker completion intervals.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=.985\textwidth]{figures/dbbench_matched.pdf}
+\caption{Full-value \code{db\_bench} as the miss fraction increases.
+Bars show medians of six loads and whiskers span them. Ratios
+compare RouteLSM* with the fastest peer in each load of 16 million
+Gets.}
+\Description{Separate panels show throughput and read P99 for four
+configurations as the fraction of absent keys rises from zero to
+ninety percent.}
+\label{fig:peer-db}
+\end{figure*}
+
+\paragraph{Full-value comparison.}
+\label{sec:disco}
+At 10\% misses RouteLSM* serves 5.792 million Gets/s
+(Figure~\ref{fig:peer-db}). Its paired throughput ratios to
+RocksDB*, RemixDB and DiscoDB are 1.577, 1.442 and 1.224.
+Read P99 is 2.58\,$\mu$s for RouteLSM*, 3.08\,$\mu$s
+for RocksDB* and 2.475\,$\mu$s for DiscoDB.
+
+As the miss fraction rises, the projection rules out more
+upper files without fetching a block. We divide RouteLSM*'s
+rate by the fastest competing rate on each load.
+The median ratios are 1.122 on hits, 1.224 at 10\% misses,
+1.619 at 50\% and 1.831 at 90\%. On the same streams,
+the change from the original to the starred settings moves
+the all-hit ratio to DiscoDB from 0.849 to 1.122
+(supplement, page~8).
+
+The adapters retain the \code{readrandom} generator, timer
+and histogram. A common loader shuffles IDs. Each worker
+checks every byte of every returned value. We replay the
+draws, match worker digests and rotate the four miss
+fractions on the same files.
+
+\subsection{YCSB Transactions}
+\label{sec:ycsb}
+Uniform misses stress the ability to rule out files. YCSB also
+exercises repeated reads of the same keys and changes to their
+latest versions. We use the C++ client and CoreWorkload with
+scrambled Zipfian requests ($\theta=0.99$). We first measure requests to existing keys.
+Workloads C, B and A issue 0\%, 5\% and 50\% updates,
+respectively~\cite{cooper2010ycsb}. Request generation and binding
+calls count toward foreground throughput. The inclusive rate also
+charges the final flush and wait for background work. The client
+rounds operation latencies up into microsecond bins.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=.985\textwidth]{figures/ycsb_matched.pdf}
+\caption{Single-field YCSB under 256\,MiB. The update share appears
+in parentheses. Bars show medians, whiskers span six loads, and
+black ticks include final flush and drain. Ratios compare RouteLSM*
+with each load's fastest peer before drain. Read P99 uses a log scale.}
+\Description{Four configurations process YCSB C, B and A. Three
+panels separate foreground throughput, read P99 and update P99.}
+\label{fig:peer-ycsb}
+\end{figure*}
+
+\paragraph{Single-field transactions.}
+The compact binding uses an 80-byte field and a 32-byte binary key
+starting with a hashed ID. An update replaces the entire field.
+After 1,048,576 warm reads, the five-load confirmation on C reaches
+4.325 versus 2.636 million transactions/s with read P99s of 3 and
+5\,$\mu$s. The paired ratio is 1.552 [1.426, 1.684]. Both readers
+use restart interval four and zero block cache. These reads check
+length and status and a separate pass checks the database digest.
+
+\paragraph{How updates change the ranking.}
+Figure~\ref{fig:peer-ycsb} compares full-value requests.
+On C, RouteLSM* serves 5.284 million transactions/s, with
+paired ratios of 1.606, 1.349 and 1.137 to RocksDB*, RemixDB
+and DiscoDB. In the original configuration, the ratio to
+DiscoDB was 0.914.
+
+With 5\% updates on B the read P99s of RouteLSM* and
+DiscoDB are 3 and 3\,$\mu$s, but their update P99s
+are 23.5 and 6\,$\mu$s. RouteLSM* achieves
+$1.240\times$ RocksDB*'s foreground rate. Relative to RemixDB
+and DiscoDB its ratios are 0.769 and 0.753 before drain,
+0.788 and 0.877 after charging drain. On A, the foreground
+ratio to the fastest peer is 0.765. Section~\ref{sec:target}
+examines the remaining costs of updates.
+
+We load hashed keys in ID order and run 16.0, 8.4 and
+4.2 million transactions on C, B and A. A striped lock
+orders writes to a key. We check values against completed
+writes. Reads overlapping a write to the same key check
+format and length (at most 1.27\% of reads on B and 3.68\%
+on A). We verify every final value after reopen.
+
+\paragraph{Inserts, scans and read--modify--write.}
+One client fixes operation order on a million rows after
+262,144 warm reads. D and E insert on 5\% of requests.
+D otherwise reads recently inserted IDs with high probability.
+E scans 1--100 rows, checking order, values and the end of
+the database. F splits requests evenly between reads and
+non-atomic Get--Put pairs on one key. D, E and F run
+2,097,152, 65,536 and 1,048,576 transactions, respectively.
+
+\begin{table}[t]
+\centering\small
+\caption{Single-client YCSB with one 80-byte field. Foreground
+rates are thousands of transactions/s. U, M, D and R stand for
+RocksDB, RemixDB, DiscoDB and \sys. The last column gives
+the median and range of four paired throughput ratios.}
+\label{tab:extended}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrl@{}}
+\toprule
+Mix & U & M & D & R & R/D [range]\\
+\midrule
+D & 511.3 & 846.0 & 1143.4 & 628.9 & 0.534 [0.482, 0.674]\\
+E & 41.5 & 69.5 & 71.3 & 18.9 & 0.265 [0.265, 0.275]\\
+F & 233.1 & 570.1 & 596.0 & 271.4 & 0.444 [0.396, 0.482]\\
+\bottomrule
+\end{tabular*}
+\end{table}
+On D, a median of 76.19\% of reads target keys inserted during
+the run. \sys beats RocksDB on D and F but trails both research
+systems (Table~\ref{tab:extended}). On E it trails all three,
+with a scan P99 of 84.5\,$\mu$s against 29\,$\mu$s for DiscoDB.
+The projection cannot enumerate successors. The scan specifies a
+row count without an upper key bound, so the iterator cannot
+restrict its merge to one route.
+
+In four fresh E trials we place files with disjoint key spans
+behind a common iterator. Files that share a key retain their
+relative search order. Opening a new cursor per scan, grouping
+changes throughput by a factor of 1.652 [1.565, 1.769] and scan P99 from
+74 to 50.5\,$\mu$s. Reusing that cursor until the
+next insert gives 0.533 of DiscoDB's rate under the same
+reuse policy (supplement, page~9).
+
+\subsection{How Much Does Navigation Contribute?}
+\label{sec:natural-ablation}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=.99\textwidth]{figures/navigation.pdf}
+\caption{Speedup from switching on navigation, holding files
+fixed. (a) Each pair of points reports $T_{10}/T_{00}$ and
+$T_{11}/T_{01}$, with ranges over three loads. (b--c) With the
+in-file shortcut off, we vary the first matching file and the
+miss fraction. In (c), five of nine hits reach the bottom and
+only the 10\% mix is periodic. Lines join three-layout medians.
+Dashed horizontal lines mark parity.}
+\Description{Navigation helps most on absent keys and with more
+overlap. A hit in the first file saves no probes.}
+\label{fig:candidates}
+\end{figure*}
+
+The end-to-end comparison changes the table format, file layout
+and reader together. To measure the benefit of choosing a
+starting file, we use the same reader and files in all four
+conditions. Let $T_{sd}$ denote throughput on the same \sys files with source
+navigation $s$ and the in-file reader shortcut $d$ independently
+enabled or bypassed. All four combinations retain the projection in
+memory. We rotate their order and rewarm between measurements on three
+freshly loaded databases per workload. The 36 timed windows contain
+3.22 billion requests. Separate instrumented replays record actual
+filter probes and logical requests for data blocks.
+
+\paragraph{Interaction with the in-file shortcut.}
+On uniform hits, navigation alone achieves $0.993\times$
+[0.978, 1.002] the original throughput
+(Figure~\ref{fig:candidates}a). It eliminates probes, but a
+successful read still pays for the general table reader. With
+the shortcut enabled, navigation lets 6,109 of 6,144 sampled
+uniform hits finish in the direct upper reader, up from zero.
+It cuts filter probes from 2.349 to 1.010 on uniform hits and
+from 2.379 to 1.021 on YCSB~C. Both still request about one
+data block per Get. Throughput rises by 6.3\% and 10.1\%,
+respectively.
+
+At 90\% misses, 5,394 of 5,469 sampled absent keys skip
+every upper file. Filter probes fall from 2.932 to 0.152 per
+Get and logical data-block requests stay at 0.100.
+Navigation improves throughput by 31.7\% with the shortcut
+off and 40.6\% with it on. Enabling both mechanisms together
+($T_{11}/T_{00}$) gives $1.064\times$ on uniform hits,
+$1.122\times$ on C and $1.354\times$ at 90\% misses.
+
+\paragraph{Overlap and hit position.}
+\label{sec:candidates}
+One reader probes 64,000 upper and 192,000 bottom keys with
+the shortcut off (Figure~\ref{fig:candidates}b--c). At eight files,
+navigation cuts upper attempts on misses from 8.000 to 0.108
+and CPU by 53.9\%, yielding $2.162\times$ throughput. The oldest
+file hit gains $1.217\times$ but the newest saves no probes
+($0.967\times$). With eight files, raising the miss fraction from
+0\% to 90\% raises speedup from $1.142\times$ to $1.689\times$.
+With one file, throughput stays within 1.2\% of parity.
+
+\paragraph{Where should a search resume?}
+When the owner holds only a colliding key, we can skip all
+earlier files even after the owner fails to answer. On eight
+files with 90\% misses, continuing at the next file reduces
+upper probes by 36.1\% at 22 bits and 33.9\% at 18 bits.
+The paired throughput ratios are 1.016 and 1.220, respectively
+(supplement, page~13).
+
+\subsection{Which Costs Remain on Updates?}
+\label{sec:target}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=.982\textwidth]{figures/block_size.pdf}
+\caption{Effect of the data block target. Only \sys changes its
+block size. Each panel uses four new load and request pairs.
+Bars give median foreground throughput and whiskers span the
+four runs. Ratios compare 1\,KiB with 4\,KiB within each pair
+before taking the median.}
+\Description{The 1 KiB bars lead all three alternatives for
+read-only requests. DiscoDB and RemixDB lead on YCSB B.}
+\label{fig:blocks}
+\end{figure*}
+
+\paragraph{Configuring the reader.}
+Smaller blocks leave less data to checksum per hit (Figure~\ref{fig:blocks}). At restart
+interval four, reducing the block target from 4 to 1\,KiB
+raises throughput by 26.2\% at 10\% misses and 26.1\% on C.
+Immutable bytes grow by 1.6\% in the first test. On B,
+combining small blocks with a memtable Bloom filter gives a
+21.0\% gain. Switching to hash buckets and serial insertion
+then cuts mean Get and Put times by 23.7\% and 4.6\%.
+Each comparison uses four fresh loads (supplement, pages~2--3).
+
+\paragraph{Ordering the frozen memtable.}
+A hash memtable defers sorting until flush. We found that
+the partitioned writer built an ordered iterator twice,
+discarding the first. Removing it halves the number of entries
+visited across 68 flush jobs. On four new B loads this reduces
+flush CPU by 19.5\%. The foreground rate changes by a factor of
+1.039 [0.898, 1.112]. The starred profile builds one temporary
+skip list. Sorting an array of pointers to all revisions gives
+0.997 [0.898, 1.138] of its rate over 33.6 million transactions
+(supplement, page~3).
+
+\paragraph{Ordering distinct keys.}
+Repeated updates to the same key need only one place in
+the sort. We link its versions in sequence order, newest first.
+A frozen iterator sorts one head per distinct key and emits
+each chain in full. We first partition heads on the high bits
+that vary among their leading eight bytes. If the first word
+is constant we use the next one. The internal comparator
+resolves ties. This design requires bytewise ordering and
+serialized insertion.
+
+We replay 49,152 updates drawn from B. The median stream
+contains 20,911 distinct keys. Building and walking the ordered
+iterator costs 14.190\,ms of thread CPU with a temporary
+skip list, 3.320\,ms with a comparison sort of heads and
+2.728\,ms after partitioning. Giving every key the same
+eight-byte prefix raises the comparison sort to 8.827\,ms.
+Partitioning on the next word takes 2.903\,ms. These times
+exclude SSTable construction and I/O.
+
+To include interference with background work, we also run B
+with a 4\,MiB write buffer in both settings. Replacing the
+temporary skip list with a comparison sort of distinct heads
+changes flush CPU by a factor of 0.679 and foreground throughput
+by 1.013 [0.960, 1.044]. Only part of the flush lies on the foreground path.
+
+Streaming revisions from sorted heads and prefetching eight
+heads ahead saves a 384\,KiB pointer array on this input.
+Relative to materializing the array, ordering takes 0.703 of
+the CPU time. With file construction and I/O included, the
+paired elapsed-time ratio for a blocking \code{Flush} in \sys
+is 0.860 [0.579, 1.622]. The improvement in ordering does not consistently
+shorten the entire flush (supplement, page~11).
+
+\paragraph{When can a Put return?}
+\label{sec:ack-point}
+In four instrumented runs with small blocks and a filtered skip
+list, the mean Put costs 9.61\,$\mu$s. Joining a write group
+accounts for 4.08\,$\mu$s and the WAL path for 2.22\,$\mu$s.
+Groups average 1.45 Puts. Keeping log bytes in a userspace buffer
+can shorten this path. In a separate process-exit test with
+1 to 130,001 Puts, both RocksDB variants lose a suffix at all
+seven cut points with manual WAL submission. We therefore exclude
+that setting from the main comparison.
+
+RemixDB and DiscoDB have different completion semantics.
+Their default calls also leave a missing suffix at all seven
+exit points. Calling \code{remixdb\_sync} once before exit
+recovers every write. Our throughput results compare the
+default APIs with synchronous writes disabled. They do not
+establish equivalent durability.
+
+We also test a memory-mapped WAL with automatic submission.
+Compared with regular writes, the paired median throughput
+ratio on B is 0.966 [0.698, 1.308] over six loads. On A, where
+one in two transactions writes, it reaches 1.489 [1.137, 1.878]
+over four loads. We retain the regular WAL for the cross-engine
+comparisons.
+
+\subsection{When the Prefix Does Not Partition the Keys}
+\label{sec:wide}
+\paragraph{A different record format.}
+We use the native YCSB keys and ten named fields of 100 bytes
+each. A read returns all fields. An update changes one field by
+reading and rewriting the row under the same striped lock in both
+bindings. Both engines receive 2\,GiB for one million rows and
+eight clients. We match operation, key, field and payload streams
+per worker and verify every row after drain and reopen. The
+32-byte key encodes a hashed unsigned ID in padded decimal after
+\code{user}. The common prefix sends the entire load to one
+of the 16 routes.
+
+\paragraph{Why buffer size alone falls short.}
+On B, extending the window to 67,108,864 transactions exposes
+multiple rounds of bottom compaction. Increasing the buffer
+from 4 to 16\,MiB in both systems reduces median \sys
+compaction input from 18.57 to 6.69\,GiB and drain time from
+108.37 to 2.55 seconds. In three matched sets its paired rate
+relative to RocksDB rises from 0.189 to 0.617 through drain.
+Changing the buffer also changes the number of edits per flush.
+This comparison leaves the concentration of keys unchanged.
+
+\paragraph{Changing only the boundaries.}
+We divide the unsigned 64-bit ID domain into 16 equal intervals
+and encode each split point using the native key format.
+Bytewise comparisons against these fixed boundaries preserve
+key order. The splits require no observations of the workload.
+The loaded routes now contain 62,312--62,652 keys apiece.
+For each of four fresh sets we compare the two layouts and
+RocksDB with 16 and 64\,MiB write buffers. We keep the bytes,
+4\,MiB file target and zero block cache fixed, with restart
+interval four for \sys and 16 for RocksDB on B and A.
+C uses interval four and a 16\,MiB buffer in both engines.
+
+On B with a 16\,MiB buffer, the split layout delivers
+$1.865\times$ the prefix layout's foreground rate. Charging
+drain reduces the ratio to 1.688. Relative to RocksDB the
+two ratios are 1.148 and 0.943. On A, splitting lowers
+read P99 from 743 to 25\,$\mu$s and median drain time
+from 28.534 to 2.548\,s. The inclusive speedup
+over RocksDB is 1.184 [1.009, 1.380]. On C the change from prefix to
+splits has a smaller effect (1.046 [0.953, 1.102]). Both layouts serve all
+reads without processing updates.
+Supplementary page~7 reports the complete capacity comparison.
+
+\subsection{Concurrency, Memory and Key Representation}
+\label{sec:boundary}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=.99\textwidth]{figures/read_resources.pdf}
+\caption{Native \code{db\_bench} uniform hits. (a) Eighty-byte values and
+16 million Gets per thread count. (b,c) One fixed set of SSTs per
+engine and seed, 256-byte values and 1.6 million Gets per memory limit.
+Process storage reads exclude file priming and database open. Markers
+and whiskers give medians and ranges over three load pairs.}
+\Description{Thread scaling and sensitivity to the read-time
+memory limit for RouteLSM and RocksDB.}
+\label{fig:resources}
+\end{figure*}
+
+\paragraph{Read concurrency.}
+We vary thread count in shuffled order on three further pairs of
+databases (Figure~\ref{fig:resources}a). Each count uses 16 million
+uniform hits, restart interval four and zero block cache in both
+engines. At 1, 4, 8 and 16 readers,
+paired throughput ratios are 1.267, 1.344, 1.399 and 1.505.
+At 16 threads \sys serves 7.487 million Gets/s at a read P99 of
+2.99\,$\mu$s. RocksDB serves 5.060 million at 4.81\,$\mu$s.
+
+\paragraph{When reads reach storage.}
+At 256\,MiB we vary key count, value size and locality.
+The same files serve uniform and skewed requests. With
+two million 80-byte values both engines read less than one
+storage byte per uniform Get and \sys achieves $1.679\times$
+RocksDB's throughput. With three million, SSTables occupy
+362 and 354\,MiB and physical reads rise to 2,947 and 2,716
+bytes/Get, respectively. Read P99 exceeds 200\,$\mu$s in both.
+The ratio falls to 0.965 [0.924, 0.975]. Skew cuts storage
+reads to 359 and 334 bytes/Get and the ratio recovers to
+1.053 [1.026, 1.076]. The budget can also constrain loading.
+\sys exceeds it on one of three loads of four million
+256-byte values and on a load of eight million 80-byte
+values. RocksDB completes these loads.
+
+\paragraph{Ten million records.}
+Each engine stores 2.8\,GiB and uses no block cache.
+After a full scan, we time 3.2 million uniform hits with
+restart intervals four (\sys) and 16 (RocksDB).
+RocksDB wins all six pairs at 1\,GiB
+(Figure~\ref{fig:standard}, C--D). The ratio is $0.66\times$
+on the original loads and $0.99\times$ on the repeat.
+Raising the budget to 4\,GiB from the first write reverses
+all three matched pairs ($1.34\times$).
+
+\paragraph{Fixed files.}
+To isolate residency we reopen the six 4\,GiB databases
+in fresh cgroups. We charge file pages by reading and
+hashing the SSTables before open. Each window then issues
+1.6 million uniform Gets. At 2\,GiB, \sys uses less CPU
+(12.53 versus 14.16\,$\mu$s/Get) but reads more data
+(2.53 versus 2.40\,KiB/Get) and loses all three pairs
+(Figure~\ref{fig:resources}b--c). At 3 and 4\,GiB, median
+storage reads fall to zero for both engines. The ratios
+reach 1.407 and 1.341, with \sys ahead on all six pairs.
+
+\paragraph{Key representation.}
+Encoding a million IDs little-endian fills 16 routes. Big-endian
+IDs and tenant-prefixed keys each fill just one. Both average
+1.12 upper probes per hit yet yield $1.637\times$ and
+$1.021\times$ RocksDB's rate. Encoding also affects compression.
+We replay Twitter GET addresses~\cite{yang2020twitter} in order
+after preloading all requested keys. Cluster 017 has one upper
+candidate and saves no probes. With two candidates, cluster
+052 saves one on 49.2\% of reads (supplement, page~6).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=.985\textwidth]{figures/scale_ycsb.pdf}
+\caption{Ten million keys under 2\,GiB. YCSB C and B use the
+same profiles and update shares as Figure~\ref{fig:peer-ycsb}.
+Whiskers span four loads. Ratios use the fastest peer per
+load. Horizontal marks on B charge the final drain.}
+\Description{On the larger database RouteLSM* leads in C and
+B throughput. Both ordered indexes retain shorter update tails.}
+\label{fig:large}
+\end{figure*}
+
+\paragraph{Scaling full-value requests.}
+We repeat the four-engine comparison on ten million 80-byte
+values and four new loads per workload. The budget rises to
+2\,GiB, giving 20\% less memory per record. With 10\% misses
+RouteLSM* serves 4.188 million Gets/s (supplement, page~10).
+On C and B it reaches 4.396 and 3.649 million transactions/s
+(Figure~\ref{fig:large}). Relative to each load's fastest peer,
+the paired foreground ratios are 1.226 and 1.314.
+Including drain on B gives 1.483.
+
+The ranking on B changes with scale. At the fixed 4\,MiB
+write buffer, the two ordered indexes rewrite more data in
+compaction. Their updates still have lower P99. The two
+database sizes use different loads and memory per record,
+so this comparison cannot isolate the effect of key count.
+
+\subsection{Space, Maintenance and Recovery}
+\label{sec:position-comparison}
+
+\paragraph{Static accuracy at equal space.}
+We implement a four-slot cuckoo directory with Chucky's sorted
+source codes~\cite{dayan2021chucky}. Each directory and catalog
+gets 488,000 bytes including padding and overflow. Across three
+new seeds with three files and 300,000 distinct keys, 11-bit
+fingerprints locate 99.88\% of first occurrences versus
+97.65\% for \sys. On 65,536 absent keys per seed, false
+candidate rates are 0.38\% and 6.84\%.
+
+Keeping 300,000 records, we repeat 50,000 keys in all three
+files, with 10,000 newest tombstones. Our cuckoo placement
+requires 9,017--9,388 overflow slots against a budget of 512.
+Nine-bit fingerprints allow 10,240 slots and still lead
+(99.69\% versus 98.51\%). This comparison excludes updates
+to the directory.
+
+\paragraph{Predicting collisions.}
+In the latter layout the three files contain the first occurrences
+of 100,000, 50,000 and 50,000 keys. Equation~\ref{eq:precision}
+predicts 98.53\% exact starts. An absent key collides with
+one of \(n\) members with probability \(1-(1-2^{-b})^n\).
+At \(n=200{,}000\), this gives 4.66\% versus 4.60\% observed.
+Across both layouts and 18--24 bits, predicted and median
+exact-start rates differ by less than 0.05 percentage points
+in each of two three-seed groups.
+
+\begin{table}[t]
+\centering\small
+\caption{Space and CPU for a single owner with markers (M), an
+owner with the suffix test (S), and a mask of all positions (P).
+Each entry is a median over six loads. Reads use one fixed
+post-compaction view per load and schedule.}
+\label{tab:ownership}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{Eager} & \multicolumn{3}{c}{Interleaved}\\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+Measure & M & S & P & M & S & P\\
+\midrule
+Peak (KiB) & 110.5 & 110.5 & 202.6 & 150.3 & 150.3 & 202.8\\
+Edit CPU (ms) & 47.90 & 47.77 & 21.48 & 37.18 & 37.52 & 24.31\\
+\midrule
+\multicolumn{7}{@{}l}{Mean upper files probed per Get}\\
+Upper hit & 1.000 & 1.000 & 1.000 & 1.003 & 1.003 & 1.003\\
+Bottom hit & 0.0020 & 0.0020 & 0.0020 & 3.0000 & 0.0007 & 0.0007\\
+Deleted & 0.504 & 0.504 & 0.504 & 1.402 & 0.801 & 0.801\\
+Never present & 0.002 & 0.002 & 0.002 & 0.008 & 0.007 & 0.007\\
+\midrule
+Bottom (ns) & 2433 & 2442 & 2402 & 2570 & 2270 & 2223\\
+\bottomrule
+\end{tabular*}
+\end{table}
+\paragraph{Is the first occurrence enough after compaction?}
+We compare three policies on the same files. Our original
+implementation leaves a marker when the owner disappears
+without a replacement. The second uses the suffix test
+(Section~\ref{sec:updates}). The third records all upper
+positions in a 16-bit mask per class, using 64 sorted
+copy-on-write shards. The mask can also tell a reader
+which files it can skip after probing the first one.
+
+We run two cycles of updates and deletions on 32,000 keys in
+four routes, with 16-byte keys and 256-byte values. At each of
+51 checkpoints we compare all three policies with the physical
+locations of 34,048 keys. Each edit consumes the same capsule
+views. We measure peak index allocation and editor CPU,
+excluding shared file I/O and SST construction. For the reader
+comparison we vary the index in the same Get path, with the
+in-file shortcut off.
+
+With eager compaction, the suffix rule clears no entries
+(Table~\ref{tab:ownership}). Interleaving flushes with
+compaction gives ten eligible edits per load. Clearing
+18,380--18,512 entries cuts upper probes per bottom hit from
+3.000 to 0.0007. The corresponding reader CPU time is
+88.0\% of the cost with markers.
+The suffix rule matches the mask's probe count in all four
+query pools on both schedules. This equivalence need not
+hold if an older file survives.
+
+Relative to the mask, a single owner with the suffix test
+saves 45.5\% and 25.9\% of peak space on the two
+schedules. It costs $2.39\times$ and $1.60\times$
+as much CPU time to maintain. The compact representation
+trades more expensive edits for a smaller resident index.
+
+\paragraph{Maintenance costs.}
+To include projection maintenance we enable or disable it
+from the start of a one-million-key load. Both configurations
+write capsules and use the in-file shortcut. Over three paired
+runs of 44.89 million single-field B transactions, the on/off
+throughput ratio is 1.024 [0.979, 1.080], or 1.026 [0.983, 1.085] with drain.
+The peak projection arena is 7.96\,MiB in the median run.
+
+With a fixed stream of 16,000 writes/s for 120 seconds,
+\sys serves 323.4 thousand reads/s versus 260.2 for
+RocksDB, but produces 2,422 versus 1,714\,MiB of
+compaction output. In a separate eight-cycle update and
+delete test, enabling the projection adds 7.45\% to workflow
+CPU and raises warm reopen time from 9.0 to 20.5\,ms
+(supplement, page~12).
+
+\paragraph{Visibility and recovery.}
+\label{sec:correctness}
+Our 169 release and 185 debug tests cover snapshots, deletions,
+visibility callbacks, pinned views and handle reuse. We also
+check eight dual-output compactions. On three databases with
+retired owners, we terminate the process before or after
+manifest installation with a synchronized WAL. Recovery selects
+the old 24-file or new 19-file view according to the commit
+point. Across two reopens and both navigation modes,
+433,152 Gets agree with the reference.
+
+These checks exposed two errors. A snapshot Get or MultiGet
+could miss a covering range deletion in memory and return an
+older value on disk. The six-load comparisons preserve the
+covering sequence across this transition. During recovery,
+later flushes could overwrite earlier routing edits. Retaining
+every edit in one manifest batch restores all submitted writes
+at seven process-exit points with either automatic WAL mode.
+The timed runs reopen normally and use no explicit snapshots.
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Membership and location.}
+Bloom and Ribbon filters can rule out a file with one
+membership test~\cite{bloom1970,dillinger2022ribbon}.
+Monkey and Mnemosyne allocate filter resources across levels
+or adapt them to the workload~\cite{dayan2017monkey,zhu2025mnemosyne}.
+\sys can skip several tests even when all filters answer
+correctly.
+
+SlimDB resolves conflicting fingerprints in a secondary
+table of full keys~\cite{ren2017slimdb}. Chucky maps flushed
+versions to runs and updates those mappings as compaction
+moves or drops records~\cite{dayan2021chucky}. GRF combines
+ordered fingerprints and tree shape to recover run identifiers
+and support range queries~\cite{wang2024grf}. \sys lets distinct
+keys and their versions share one file handle. A collision can
+require an extra probe. Retiring the owner can leave the
+starting file unknown. For a suffix, the first occurrence
+alone can establish absence (Section~\ref{sec:updates}).
+
+\paragraph{Cross-run order.}
+REMIX~\cite{zhong2021remix} indexes the merged sequence
+of keys across runs. Disco~\cite{zhong2025disco} uses
+discriminative bits for point queries and seeks.
+A shared starting file gives no successor key.
+Section~\ref{sec:ycsb} quantifies the cost of recovering
+that order on scans.
+
+\paragraph{File layout.}
+LSM-trie~\cite{wu2015lsmtrie} partitions keys by hash.
+MirrorKV splits metadata to defer data movement and caches
+keys and values separately~\cite{wang2023mirrorkv}.
+RocksDB can hash keys within a data
+block~\cite{dong2021rocksdb,wu2018blockhash}. We isolate
+file selection by fixing both file contents and the reader.
+
+\paragraph{Compaction and scheduling.}
+Dostoevsky varies merge policy by level. EcoTune weighs
+merge costs against future query savings. ArceKV selects
+compactions by workload and run layout~\cite{dayan2018dostoevsky,wang2025ecotune,liu2026arcekv}.
+SILK and HATS address interference from background
+work~\cite{balmau2019silk,ren2026hats}. The projection
+targets the search cost of the remaining runs.
+
+\paragraph{Ordering writes.}
+FloDB batches transfers from a hash table to a skip
+list~\cite{balmau2017flodb}. Bucket metadata can increase
+flush frequency~\cite{chen2026mind}. We measure this cost
+for a memtable that sorts one head per key and streams its
+revisions. The projection also works with skip lists.
+
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{When to rebuild.}
+Two workloads with the same hit rate can demand different
+index maintenance. A hit in the newest file saves no probes.
+For bottom hits, unresolved classes can force a search of
+every upper file. The value of rebuilding depends on how many
+probes readers could skip before the next change of view.
+A suffix replacement can recover this benefit during the edit
+itself (Section~\ref{sec:position-comparison}).
+
+\paragraph{Where costs move.}
+Navigation cannot avoid fetching an uncached value. Nor can
+it prevent repeated compactions of a hot interval. The bottom
+scheduler takes the oldest four files in a route's last upper
+stage. Larger batches could reduce rewrites at the cost of
+leaving more files to search. Production key layouts also
+vary~\cite{cao2020workloads}. Fixed splits can balance keys
+while concentrating updates. Changing a live split would
+require migrating files and preserving older views. Our
+boundaries stay fixed for the database lifetime.
+
+\section{Conclusion}
+
+A point lookup needs a safe starting file even when the
+index cannot distinguish two keys. \sys shares one such file
+per hash class. Checking ownership at compaction preserves
+concurrent flushes and can prove absence after a suffix
+replacement. With three overlapping files the directory
+identifies 97.67\% of first occurrences at 1.626 bytes per
+distinct key. On identical SSTables, navigation raises
+throughput by 6.3\% on uniform hits, 10.1\% on YCSB~C and
+40.6\% at 90\% misses.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{route_lsm}
+\end{document}

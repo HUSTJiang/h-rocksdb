@@ -1,0 +1,42 @@
+--- a/tools/db_bench_tool.cc
++++ b/tools/db_bench_tool.cc
+@@ -288,6 +288,8 @@
+              "Seed base for random number generators. "
+              "When 0 it is derived from the current time.");
+ static int64_t seed_base;
++DEFINE_bool(reverse_key_bytes,false,"Encode ID least-significant-byte first.");
++DEFINE_int64(paper_read_seed,-1,"ReadRandom thread zero seed.");
+ 
+ DEFINE_int32(threads, 1, "Number of concurrent threads to run.");
+ 
+@@ -3203,7 +3205,9 @@
+     }
+ 
+     int bytes_to_fill = std::min(key_size_ - static_cast<int>(pos - start), 8);
+-    if (port::kLittleEndian) {
++    if (FLAGS_reverse_key_bytes) {
++      for (int i=0; i<bytes_to_fill; ++i) pos[i]=(v >> (i << 3)) & 0xff;
++    } else if (port::kLittleEndian) {
+       for (int i = 0; i < bytes_to_fill; ++i) {
+         pos[i] = (v >> ((bytes_to_fill - i - 1) << 3)) & 0xFF;
+       }
+@@ -3859,7 +3863,10 @@
+       arg[i].method = method;
+       arg[i].shared = &shared;
+       total_thread_count_++;
+-      arg[i].thread = new ThreadState(i, total_thread_count_);
++      int64_t thread_seed=total_thread_count_;
++      if(method==&Benchmark::ReadRandom && FLAGS_paper_read_seed>=0)
++        thread_seed=static_cast<int64_t>(i)+FLAGS_paper_read_seed-seed_base;
++      arg[i].thread = new ThreadState(i, static_cast<int>(thread_seed));
+       arg[i].thread->stats.SetReporterAgent(reporter_agent.get());
+       arg[i].thread->shared = &shared;
+       FLAGS_env->StartThread(ThreadBody, &arg[i]);
+@@ -6000,6 +6007,7 @@
+     snprintf(msg, sizeof(msg), "(%" PRIu64 " of %" PRIu64 " found)\n", found,
+              read);
+ 
++    fprintf(stdout, "point_audit tid=%d found=%llu reads=%llu bytes=%llu\n",thread->tid,(unsigned long long)found,(unsigned long long)read,(unsigned long long)bytes);
+     thread->stats.AddBytes(bytes);
+     thread->stats.AddMessage(msg);
+   }

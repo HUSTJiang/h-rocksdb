@@ -1,0 +1,85 @@
+{
+  "study": "layout",
+  "ops": 8388608,
+  "stride": 2,
+  "reference": {
+    "buffer_mib": 4,
+    "buckets": 32768,
+    "manual": 0,
+    "block": 1024,
+    "restart": 4,
+    "filter": 1
+  },
+  "seeds": [
+    [
+      90313,
+      100313
+    ],
+    [
+      90337,
+      100333
+    ],
+    [
+      90353,
+      100357
+    ],
+    [
+      90379,
+      100379
+    ]
+  ],
+  "arms": {
+    "base": {},
+    "restart1": {
+      "restart": 1
+    },
+    "unfiltered": {
+      "filter": 0
+    },
+    "quarterBuckets": {
+      "buckets": 8192
+    },
+    "medium": {
+      "buffer_mib": 8,
+      "buckets": 65536
+    },
+    "many": {
+      "buffer_mib": 8,
+      "buckets": 131072
+    },
+    "large": {
+      "buffer_mib": 16,
+      "buckets": 131072
+    },
+    "buffered8": {
+      "buffer_mib": 8,
+      "buckets": 65536,
+      "manual": 1
+    }
+  },
+  "contrasts": {
+    "restart1": [
+      "base"
+    ],
+    "unfiltered": [
+      "base"
+    ],
+    "quarterBuckets": [
+      "base"
+    ],
+    "medium": [
+      "base"
+    ],
+    "many": [
+      "medium"
+    ],
+    "large": [
+      "base",
+      "medium"
+    ],
+    "buffered8": [
+      "medium",
+      "base"
+    ]
+  }
+}

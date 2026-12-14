@@ -1,0 +1,14 @@
+--- a/db/epoch/epoch_engine.cc
++++ b/db/epoch/epoch_engine.cc
+@@ -2517,7 +2517,10 @@
+       merged->Next();
+       continue;
+     }
+-    SequenceNumber covering = 0;
++    // A visible range tombstone in a mutable or immutable memtable can
++    // cover an older point in an SST even when both point lookups miss.
++    // Retain that watermark while checking persisted tombstones.
++    SequenceNumber covering = max_covering;
+     for (const auto& t : tombs) {
+       if (t.seq <= snapshot && t.seq >= ikey.sequence &&
+           ucmp->Compare(key, t.start) >= 0 && ucmp->Compare(key, t.end) < 0 &&

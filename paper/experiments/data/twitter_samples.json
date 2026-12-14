@@ -1,0 +1,43 @@
+[
+  {
+    "cluster": "017",
+    "source": "https://raw.githubusercontent.com/twitter/cache-trace/1c503676d6972d4394a360e09162149a6c00f516/samples/2020Mar/cluster017",
+    "sha256": "a7f0377b9e35af8ed72fb74df79408cae85700138e289f277d63e9bacc771ae1",
+    "operations": {
+      "get": 995844,
+      "gets": 926,
+      "cas": 863,
+      "add": 960,
+      "set": 1407
+    },
+    "requests": 996770,
+    "distinct": 99997,
+    "key_min": 7,
+    "key_max": 57,
+    "first": 0,
+    "last": 1384,
+    "time_inversions": 9,
+    "top1": 0.5240757647200458
+  },
+  {
+    "cluster": "052",
+    "source": "https://raw.githubusercontent.com/twitter/cache-trace/1c503676d6972d4394a360e09162149a6c00f516/samples/2020Mar/cluster052",
+    "sha256": "f3f47903f0aad7a83260f5df63910c694da94ec7eee91bbde98cc34d46dabfe6",
+    "operations": {
+      "get": 892847,
+      "add": 44794,
+      "gets": 28696,
+      "cas": 25213,
+      "delete": 8338,
+      "set": 112
+    },
+    "requests": 921543,
+    "distinct": 246291,
+    "key_min": 11,
+    "key_max": 69,
+    "first": 0,
+    "last": 58,
+    "time_inversions": 92,
+    "top1": 0.40140177940692945
+  }
+]

@@ -1,0 +1,61 @@
+--- a/table/epoch_slab/read_source_projection.cc
++++ b/table/epoch_slab/read_source_projection.cc
+@@ -368,18 +368,49 @@
+   if (dirty_buckets_ && (IsDirty(first) || IsDirty(second)))
+     return {ProbeKind::kDirty, 0};
+   const uint32_t tag = class_id / options_.half_buckets;
++  const uint8_t width = slot_bits();
+   const uint64_t handle_mask = Mask(options_.handle_bits);
++  const uint64_t slot_mask = Mask(width);
++  const uint64_t match = uint64_t{tag} << options_.handle_bits;
++  auto find_pair = [&](uint64_t word) -> uint32_t {
++    for (unsigned i = 0; i < 2; ++i) {
++      const uint64_t slot = word & slot_mask;
++      if ((slot & ~handle_mask) == match && (slot & handle_mask))
++        return static_cast<uint32_t>(slot & handle_mask);
++      word >>= width;
++    }
++    return 0;
++  };
+   for (uint32_t bucket : {first, second}) {
+-    const bool packed_bucket = slot_bits() <= 16;
+-    uint64_t packed = packed_bucket ? ReadBits(4ULL * bucket * slot_bits(),
+-                                               4 * slot_bits()) : 0;
+-    for (uint32_t slot = 0; slot < 4; ++slot) {
+-      const uint64_t value = packed_bucket ? packed & Mask(slot_bits()) :
+-                                             ReadSlot(bucket, slot);
+-      if (packed_bucket) packed >>= slot_bits();
+-      const uint32_t handle = static_cast<uint32_t>(value & handle_mask);
+-      if (handle && value >> options_.handle_bits == tag)
++    // Each bucket starts on a byte or half-byte boundary. Four slots
++    // of <=16 bits fit in one word (a 16-bit slot is byte aligned).
++    // For 17..30 bits, decode two slots at a time: the second pair
++    // starts at an even bit offset, and 2*width + shift <= 64.
++    const uint64_t offset = 4ULL * bucket * width;
++    const uint64_t byte = offset / 8;
++    const auto& chunk = chunks_[byte / kChunkBytes];
++    const size_t within = byte % kChunkBytes;
++    const bool narrow = width <= 16;
++    if (width <= 30 && chunk->bytes - within >= (narrow ? 8U : 16U)) {
++      const char* p = chunk->data + within;
++      const unsigned shift = offset % 8;
++      const uint64_t word = DecodeFixed64(p) >> shift;
++      if (const uint32_t handle = find_pair(word))
+         return {ProbeKind::kFound, handle};
++      const unsigned next = shift + 2 * width;
++      const uint64_t rest = narrow ? word >> (2 * width)
++                                   : DecodeFixed64(p + next / 8) >> (next % 8);
++      if (const uint32_t handle = find_pair(rest))
++        return {ProbeKind::kFound, handle};
++    } else {
++      // A short final chunk, a crossing bucket or a wide slot needs
++      // the bounded reader, which can span chunk boundaries.
++      for (uint32_t i = 0; i < 4; ++i) {
++        const uint64_t slot = ReadSlot(bucket, i);
++        const auto handle = static_cast<uint32_t>(slot & handle_mask);
++        if (handle && slot >> options_.handle_bits == tag)
++          return {ProbeKind::kFound, handle};
++      }
+     }
+     if (first == second) break;
+   }

@@ -1,0 +1,145 @@
+suite,workload,engine,load,request_seed,operation,count,p50_us,p99_us,p99_9_us,over_1999_us
+db_bench,0% misses,upstream,41011,51031,Get,16000000,2.14,4.60,9.66,
+db_bench,10% misses,upstream,41011,51031,Get,16000000,1.97,3.94,9.12,
+db_bench,50% misses,upstream,41011,51031,Get,16000000,1.09,3.54,7.59,
+db_bench,90% misses,upstream,41011,51031,Get,16000000,0.58,2.91,4.78,
+db_bench,0% misses,remix,41011,51031,Get,16000000,1.52,4.30,9.51,
+db_bench,10% misses,remix,41011,51031,Get,16000000,1.54,4.25,9.43,
+db_bench,50% misses,remix,41011,51031,Get,16000000,1.54,4.10,9.44,
+db_bench,90% misses,remix,41011,51031,Get,16000000,1.59,4.55,9.51,
+db_bench,0% misses,disco,41011,51031,Get,16000000,0.90,2.25,5.90,
+db_bench,10% misses,disco,41011,51031,Get,16000000,0.99,2.66,5.96,
+db_bench,50% misses,disco,41011,51031,Get,16000000,1.08,2.74,6.83,
+db_bench,90% misses,disco,41011,51031,Get,16000000,1.15,2.81,7.43,
+db_bench,0% misses,route,41011,51031,Get,16000000,1.22,2.71,7.40,
+db_bench,10% misses,route,41011,51031,Get,16000000,1.20,2.78,7.45,
+db_bench,50% misses,route,41011,51031,Get,16000000,0.70,2.33,4.73,
+db_bench,90% misses,route,41011,51031,Get,16000000,0.53,1.85,2.83,
+db_bench,10% misses,remix,41113,51137,Get,16000000,1.26,2.98,8.48,
+db_bench,50% misses,remix,41113,51137,Get,16000000,1.32,3.21,8.82,
+db_bench,90% misses,remix,41113,51137,Get,16000000,1.37,3.63,8.94,
+db_bench,0% misses,remix,41113,51137,Get,16000000,1.36,3.57,8.93,
+db_bench,10% misses,disco,41113,51137,Get,16000000,0.95,2.49,6.17,
+db_bench,50% misses,disco,41113,51137,Get,16000000,1.11,2.79,7.32,
+db_bench,90% misses,disco,41113,51137,Get,16000000,1.11,2.81,8.15,
+db_bench,0% misses,disco,41113,51137,Get,16000000,0.87,2.28,5.78,
+db_bench,10% misses,route,41113,51137,Get,16000000,1.15,2.73,6.76,
+db_bench,50% misses,route,41113,51137,Get,16000000,0.69,2.17,4.41,
+db_bench,90% misses,route,41113,51137,Get,16000000,0.53,1.83,2.70,
+db_bench,0% misses,route,41113,51137,Get,16000000,1.21,2.71,6.54,
+db_bench,10% misses,upstream,41113,51137,Get,16000000,1.99,4.54,9.42,
+db_bench,50% misses,upstream,41113,51137,Get,16000000,1.14,3.73,7.67,
+db_bench,90% misses,upstream,41113,51137,Get,16000000,0.59,2.95,5.09,
+db_bench,0% misses,upstream,41113,51137,Get,16000000,2.09,4.40,9.29,
+db_bench,50% misses,disco,41227,51241,Get,16000000,1.29,2.99,8.70,
+db_bench,90% misses,disco,41227,51241,Get,16000000,1.31,2.99,8.46,
+db_bench,0% misses,disco,41227,51241,Get,16000000,1.15,2.87,7.59,
+db_bench,10% misses,disco,41227,51241,Get,16000000,1.13,2.89,6.76,
+db_bench,50% misses,route,41227,51241,Get,16000000,0.79,2.77,5.08,
+db_bench,90% misses,route,41227,51241,Get,16000000,0.54,1.94,3.05,
+db_bench,0% misses,route,41227,51241,Get,16000000,1.40,2.94,7.81,
+db_bench,10% misses,route,41227,51241,Get,16000000,1.28,2.89,7.38,
+db_bench,50% misses,upstream,41227,51241,Get,16000000,1.08,3.62,7.57,
+db_bench,90% misses,upstream,41227,51241,Get,16000000,0.58,2.94,5.30,
+db_bench,0% misses,upstream,41227,51241,Get,16000000,1.88,3.89,9.04,
+db_bench,10% misses,upstream,41227,51241,Get,16000000,1.96,3.98,9.73,
+db_bench,50% misses,remix,41227,51241,Get,16000000,1.33,3.22,9.03,
+db_bench,90% misses,remix,41227,51241,Get,16000000,1.37,3.77,8.95,
+db_bench,0% misses,remix,41227,51241,Get,16000000,1.32,3.39,8.92,
+db_bench,10% misses,remix,41227,51241,Get,16000000,1.34,3.33,8.79,
+db_bench,90% misses,route,41333,51347,Get,16000000,0.53,1.86,2.82,
+db_bench,0% misses,route,41333,51347,Get,16000000,1.28,2.76,7.26,
+db_bench,10% misses,route,41333,51347,Get,16000000,1.07,2.58,5.65,
+db_bench,50% misses,route,41333,51347,Get,16000000,0.69,2.00,4.25,
+db_bench,90% misses,upstream,41333,51347,Get,16000000,0.64,3.21,5.86,
+db_bench,0% misses,upstream,41333,51347,Get,16000000,2.24,4.34,8.90,
+db_bench,10% misses,upstream,41333,51347,Get,16000000,2.13,4.70,9.17,
+db_bench,50% misses,upstream,41333,51347,Get,16000000,1.29,3.84,7.98,
+db_bench,90% misses,remix,41333,51347,Get,16000000,1.38,3.64,9.09,
+db_bench,0% misses,remix,41333,51347,Get,16000000,1.33,3.41,9.15,
+db_bench,10% misses,remix,41333,51347,Get,16000000,1.33,3.38,8.95,
+db_bench,50% misses,remix,41333,51347,Get,16000000,1.37,3.55,9.17,
+db_bench,90% misses,disco,41333,51347,Get,16000000,1.32,3.10,9.14,
+db_bench,0% misses,disco,41333,51347,Get,16000000,0.98,2.59,5.84,
+db_bench,10% misses,disco,41333,51347,Get,16000000,1.13,2.85,8.27,
+db_bench,50% misses,disco,41333,51347,Get,16000000,1.19,2.92,7.47,
+YCSB,C,route,13001,17011,read,16000000,2,3,7,0
+YCSB,C,upstream,13001,17011,read,16000000,3,5,8,0
+YCSB,C,disco,13001,17011,read,16000000,2,4,6,0
+YCSB,C,remix,13001,17011,read,16000000,3,5,8,0
+YCSB,C,upstream,13033,17041,read,16000000,3,4,9,0
+YCSB,C,disco,13033,17041,read,16000000,2,3,6,0
+YCSB,C,remix,13033,17041,read,16000000,2,4,7,0
+YCSB,C,route,13033,17041,read,16000000,2,3,8,0
+YCSB,C,disco,13063,17077,read,16000000,2,3,6,0
+YCSB,C,remix,13063,17077,read,16000000,2,4,8,0
+YCSB,C,route,13063,17077,read,16000000,2,3,8,0
+YCSB,C,upstream,13063,17077,read,16000000,3,5,9,0
+YCSB,C,remix,13099,17107,read,16000000,3,5,9,0
+YCSB,C,route,13099,17107,read,16000000,2,4,8,0
+YCSB,C,upstream,13099,17107,read,16000000,3,6,11,0
+YCSB,C,disco,13099,17107,read,16000000,2,3,5,0
+YCSB,B,route,14009,18013,read,7969967,2,5,10,0
+YCSB,B,route,14009,18013,update,418641,8,22,42,8
+YCSB,B,upstream,14009,18013,read,7969967,2,6,11,0
+YCSB,B,upstream,14009,18013,update,418641,8,22,38,2
+YCSB,B,disco,14009,18013,read,7969967,1,3,6,13
+YCSB,B,disco,14009,18013,update,418641,2,6,24,42
+YCSB,B,remix,14009,18013,read,7969967,1,5,8,1
+YCSB,B,remix,14009,18013,update,418641,2,6,27,40
+YCSB,A,remix,14009,18013,read,2097710,2,12,53,5
+YCSB,A,remix,14009,18013,update,2096594,3,15,63,235
+YCSB,A,disco,14009,18013,read,2097710,2,11,77,7
+YCSB,A,disco,14009,18013,update,2096594,3,15,68,232
+YCSB,A,upstream,14009,18013,read,2097710,2,9,14,0
+YCSB,A,upstream,14009,18013,update,2096594,13,35,69,0
+YCSB,A,route,14009,18013,read,2097710,2,10,259,8
+YCSB,A,route,14009,18013,update,2096594,13,35,129,8
+YCSB,A,route,14033,18043,read,2097373,2,10,222,37
+YCSB,A,route,14033,18043,update,2096931,13,35,130,8
+YCSB,A,remix,14033,18043,read,2097373,2,11,48,0
+YCSB,A,remix,14033,18043,update,2096931,3,13,58,221
+YCSB,A,disco,14033,18043,read,2097373,2,10,75,15
+YCSB,A,disco,14033,18043,update,2096931,3,14,65,227
+YCSB,A,upstream,14033,18043,read,2097373,2,9,15,0
+YCSB,A,upstream,14033,18043,update,2096931,13,34,70,16
+YCSB,B,upstream,14033,18043,read,7969528,2,6,11,0
+YCSB,B,upstream,14033,18043,update,419080,8,21,39,0
+YCSB,B,disco,14033,18043,read,7969528,1,3,6,1
+YCSB,B,disco,14033,18043,update,419080,2,6,24,40
+YCSB,B,remix,14033,18043,read,7969528,1,5,9,4
+YCSB,B,remix,14033,18043,update,419080,2,6,27,44
+YCSB,B,route,14033,18043,read,7969528,2,5,10,0
+YCSB,B,route,14033,18043,update,419080,8,22,49,0
+YCSB,B,disco,14071,18077,read,7969338,1,3,7,45
+YCSB,B,disco,14071,18077,update,419270,2,6,25,55
+YCSB,B,remix,14071,18077,read,7969338,1,4,8,0
+YCSB,B,remix,14071,18077,update,419270,2,6,26,40
+YCSB,B,route,14071,18077,read,7969338,2,5,10,7
+YCSB,B,route,14071,18077,update,419270,9,23,43,0
+YCSB,B,upstream,14071,18077,read,7969338,2,6,11,0
+YCSB,B,upstream,14071,18077,update,419270,8,22,36,0
+YCSB,A,upstream,14071,18077,read,2098984,2,9,15,0
+YCSB,A,upstream,14071,18077,update,2095320,13,35,70,0
+YCSB,A,route,14071,18077,read,2098984,2,10,216,16
+YCSB,A,route,14071,18077,update,2095320,13,36,102,9
+YCSB,A,remix,14071,18077,read,2098984,2,12,47,1
+YCSB,A,remix,14071,18077,update,2095320,3,14,63,228
+YCSB,A,disco,14071,18077,read,2098984,2,11,79,3
+YCSB,A,disco,14071,18077,update,2095320,3,15,69,225
+YCSB,A,disco,14099,18119,read,2096891,2,9,67,6
+YCSB,A,disco,14099,18119,update,2097413,3,15,67,232
+YCSB,A,upstream,14099,18119,read,2096891,2,8,14,0
+YCSB,A,upstream,14099,18119,update,2097413,13,35,71,9
+YCSB,A,route,14099,18119,read,2096891,2,10,225,12
+YCSB,A,route,14099,18119,update,2097413,14,36,150,25
+YCSB,A,remix,14099,18119,read,2096891,2,11,42,0
+YCSB,A,remix,14099,18119,update,2097413,3,13,59,216
+YCSB,B,remix,14099,18119,read,7968030,1,4,8,0
+YCSB,B,remix,14099,18119,update,420578,2,6,26,40
+YCSB,B,route,14099,18119,read,7968030,2,5,9,0
+YCSB,B,route,14099,18119,update,420578,8,22,43,8
+YCSB,B,upstream,14099,18119,read,7968030,2,6,11,0
+YCSB,B,upstream,14099,18119,update,420578,8,22,39,0
+YCSB,B,disco,14099,18119,read,7968030,1,4,6,0
+YCSB,B,disco,14099,18119,update,420578,2,5,25,40

@@ -1,0 +1,350 @@
+[
+  {
+    "config": {
+      "engine": "route",
+      "phase": "B",
+      "load_seed": 7411,
+      "request_seed": 8431,
+      "write_buffer_mib": 4,
+      "target_file_mib": 4,
+      "cache_mib": 0,
+      "restart": 4,
+      "records": 1000000,
+      "operations": 8388608,
+      "threads": 8,
+      "warm": 524288,
+      "memory": 2147483648,
+      "sha": "156fc47fa94baf705a5b9ea00a00531ef0e5469204e5772629d772140541a710",
+      "spec_sha256": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+      "runner_sha256": "9e128dd313cbca5f5c4259f950fb974a8b88ff6d63f335868be27c6c97e25938"
+    },
+    "raw": "TABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 4194304 4194304\nEPOCH flushes=237 scatter_jobs=58 sink_jobs=2 input_sst=2881831261 output_sst=2877665182\nLIFETIME 8.34143\nTABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 4194304 4194304\nEPOCH flushes=115 scatter_jobs=37 sink_jobs=2 input_sst=2791716070 output_sst=2595124288\nLIFETIME 18.7463\nTABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 4194304 4194304\nEPOCH flushes=0 scatter_jobs=0 sink_jobs=0 input_sst=0 output_sst=0\nLIFETIME 5.62651\nRESULT records=1000000 initial_sst=1040390889 final_sst=1111551400 seconds=8.63536 inclusive_seconds=18.258 read_bytes=1454276608 write_bytes=2319511552 drain_read_bytes=724676608 drain_write_bytes=989892608 read=7969076 read_p99=136 update=419532 update_p99=242\nTRACE 0 12556354660247462024\nTRACE 1 7945414440273232761\nTRACE 2 6977949244666026666\nTRACE 3 2906419022609492325\nTRACE 4 7840172741154327820\nTRACE 5 5131736817020108514\nTRACE 6 3712923993603430838\nTRACE 7 17639706632989016560\n",
+    "exit": {
+      "code": 0,
+      "scope_seconds": 32.83937403303571,
+      "peak_bytes": 2147483648,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    }
+  },
+  {
+    "config": {
+      "engine": "upstream",
+      "phase": "B",
+      "load_seed": 7411,
+      "request_seed": 8431,
+      "write_buffer_mib": 4,
+      "target_file_mib": 4,
+      "cache_mib": 0,
+      "restart": 16,
+      "records": 1000000,
+      "operations": 8388608,
+      "threads": 8,
+      "warm": 524288,
+      "memory": 2147483648,
+      "sha": "1c8b2dd8a2b9818df1fec795e871496d7100a3ec3974636f101a6b1efdca2476",
+      "spec_sha256": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+      "runner_sha256": "9e128dd313cbca5f5c4259f950fb974a8b88ff6d63f335868be27c6c97e25938"
+    },
+    "raw": "TABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 4194304 4194304\nLIFETIME 11.9562\nTABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 4194304 4194304\nLIFETIME 5.6877\nTABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 4194304 4194304\nLIFETIME 1.49031\nRESULT records=1000000 initial_sst=1043051978 final_sst=1165268320 seconds=5.17732 inclusive_seconds=5.20889 read_bytes=4096 write_bytes=2146070528 drain_read_bytes=0 drain_write_bytes=9134080 read=7969076 read_p99=10 update=419532 update_p99=42\nTRACE 0 12556354660247462024\nTRACE 1 7945414440273232761\nTRACE 2 6977949244666026666\nTRACE 3 2906419022609492325\nTRACE 4 7840172741154327820\nTRACE 5 5131736817020108514\nTRACE 6 3712923993603430838\nTRACE 7 17639706632989016560\n",
+    "exit": {
+      "code": 0,
+      "scope_seconds": 19.234135456033982,
+      "peak_bytes": 1629310976,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    }
+  },
+  {
+    "config": {
+      "engine": "route",
+      "phase": "B",
+      "load_seed": 7411,
+      "request_seed": 8431,
+      "write_buffer_mib": 16,
+      "target_file_mib": 4,
+      "cache_mib": 0,
+      "restart": 4,
+      "records": 1000000,
+      "operations": 8388608,
+      "threads": 8,
+      "warm": 524288,
+      "memory": 2147483648,
+      "sha": "156fc47fa94baf705a5b9ea00a00531ef0e5469204e5772629d772140541a710",
+      "spec_sha256": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+      "runner_sha256": "9e128dd313cbca5f5c4259f950fb974a8b88ff6d63f335868be27c6c97e25938"
+    },
+    "raw": "TABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 16777216 4194304\nEPOCH flushes=63 scatter_jobs=18 sink_jobs=0 input_sst=1804059988 output_sst=1803455299\nLIFETIME 6.65975\nTABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 16777216 4194304\nEPOCH flushes=28 scatter_jobs=9 sink_jobs=1 input_sst=1645834690 output_sst=1565438745\nLIFETIME 9.42093\nTABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 16777216 4194304\nEPOCH flushes=0 scatter_jobs=0 sink_jobs=0 input_sst=0 output_sst=0\nLIFETIME 6.34287\nRESULT records=1000000 initial_sst=1043458046 final_sst=1187380832 seconds=7.46776 inclusive_seconds=8.80079 read_bytes=819658752 write_bytes=2105823232 drain_read_bytes=25952256 drain_write_bytes=127365120 read=7969076 read_p99=74 update=419532 update_p99=151\nTRACE 0 12556354660247462024\nTRACE 1 7945414440273232761\nTRACE 2 6977949244666026666\nTRACE 3 2906419022609492325\nTRACE 4 7840172741154327820\nTRACE 5 5131736817020108514\nTRACE 6 3712923993603430838\nTRACE 7 17639706632989016560\n",
+    "exit": {
+      "code": 0,
+      "scope_seconds": 22.551627090899274,
+      "peak_bytes": 2147483648,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    }
+  },
+  {
+    "config": {
+      "engine": "upstream",
+      "phase": "B",
+      "load_seed": 7411,
+      "request_seed": 8431,
+      "write_buffer_mib": 16,
+      "target_file_mib": 4,
+      "cache_mib": 0,
+      "restart": 16,
+      "records": 1000000,
+      "operations": 8388608,
+      "threads": 8,
+      "warm": 524288,
+      "memory": 2147483648,
+      "sha": "1c8b2dd8a2b9818df1fec795e871496d7100a3ec3974636f101a6b1efdca2476",
+      "spec_sha256": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+      "runner_sha256": "9e128dd313cbca5f5c4259f950fb974a8b88ff6d63f335868be27c6c97e25938"
+    },
+    "raw": "TABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 16777216 4194304\nLIFETIME 10.6665\nTABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 16777216 4194304\nLIFETIME 5.34364\nTABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 16777216 4194304\nLIFETIME 1.66771\nRESULT records=1000000 initial_sst=1043001090 final_sst=1166480492 seconds=4.66642 inclusive_seconds=4.90787 read_bytes=98304 write_bytes=1392558080 drain_read_bytes=0 drain_write_bytes=64118784 read=7969076 read_p99=9 update=419532 update_p99=39\nTRACE 0 12556354660247462024\nTRACE 1 7945414440273232761\nTRACE 2 6977949244666026666\nTRACE 3 2906419022609492325\nTRACE 4 7840172741154327820\nTRACE 5 5131736817020108514\nTRACE 6 3712923993603430838\nTRACE 7 17639706632989016560\n",
+    "exit": {
+      "code": 0,
+      "scope_seconds": 17.856757496949285,
+      "peak_bytes": 1866756096,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    }
+  },
+  {
+    "config": {
+      "engine": "upstream",
+      "phase": "B",
+      "load_seed": 7451,
+      "request_seed": 8461,
+      "write_buffer_mib": 16,
+      "target_file_mib": 4,
+      "cache_mib": 0,
+      "restart": 16,
+      "records": 1000000,
+      "operations": 8388608,
+      "threads": 8,
+      "warm": 524288,
+      "memory": 2147483648,
+      "sha": "1c8b2dd8a2b9818df1fec795e871496d7100a3ec3974636f101a6b1efdca2476",
+      "spec_sha256": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+      "runner_sha256": "9e128dd313cbca5f5c4259f950fb974a8b88ff6d63f335868be27c6c97e25938"
+    },
+    "raw": "TABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 16777216 4194304\nLIFETIME 15.9484\nTABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 16777216 4194304\nLIFETIME 6.49702\nTABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 16777216 4194304\nLIFETIME 1.66101\nRESULT records=1000000 initial_sst=1042946765 final_sst=1161627765 seconds=4.94054 inclusive_seconds=5.99013 read_bytes=90112 write_bytes=1142333440 drain_read_bytes=0 drain_write_bytes=187015168 read=7968905 read_p99=10 update=419703 update_p99=38\nTRACE 0 8524433760450636472\nTRACE 1 3190137450087992080\nTRACE 2 3252583098366708788\nTRACE 3 606594053245571004\nTRACE 4 10806468591320291440\nTRACE 5 14801854012239513669\nTRACE 6 5465011937243514118\nTRACE 7 15202049894333472354\n",
+    "exit": {
+      "code": 0,
+      "scope_seconds": 24.266436864971183,
+      "peak_bytes": 1932976128,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    }
+  },
+  {
+    "config": {
+      "engine": "route",
+      "phase": "B",
+      "load_seed": 7451,
+      "request_seed": 8461,
+      "write_buffer_mib": 16,
+      "target_file_mib": 4,
+      "cache_mib": 0,
+      "restart": 4,
+      "records": 1000000,
+      "operations": 8388608,
+      "threads": 8,
+      "warm": 524288,
+      "memory": 2147483648,
+      "sha": "156fc47fa94baf705a5b9ea00a00531ef0e5469204e5772629d772140541a710",
+      "spec_sha256": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+      "runner_sha256": "9e128dd313cbca5f5c4259f950fb974a8b88ff6d63f335868be27c6c97e25938"
+    },
+    "raw": "TABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 16777216 4194304\nEPOCH flushes=53 scatter_jobs=16 sink_jobs=0 input_sst=1982842401 output_sst=1982206077\nLIFETIME 9.58225\nTABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 16777216 4194304\nEPOCH flushes=28 scatter_jobs=9 sink_jobs=1 input_sst=1594318503 output_sst=1445758729\nLIFETIME 16.5474\nTABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 16777216 4194304\nEPOCH flushes=0 scatter_jobs=0 sink_jobs=0 input_sst=0 output_sst=0\nLIFETIME 1.8138\nRESULT records=1000000 initial_sst=1043365173 final_sst=1119541641 seconds=5.19742 inclusive_seconds=15.8737 read_bytes=186023936 write_bytes=1868984320 drain_read_bytes=133332992 drain_write_bytes=245125120 read=7968905 read_p99=9 update=419703 update_p99=41\nTRACE 0 8524433760450636472\nTRACE 1 3190137450087992080\nTRACE 2 3252583098366708788\nTRACE 3 606594053245571004\nTRACE 4 10806468591320291440\nTRACE 5 14801854012239513669\nTRACE 6 5465011937243514118\nTRACE 7 15202049894333472354\n",
+    "exit": {
+      "code": 0,
+      "scope_seconds": 28.037854266003706,
+      "peak_bytes": 2147483648,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    }
+  },
+  {
+    "config": {
+      "engine": "upstream",
+      "phase": "B",
+      "load_seed": 7451,
+      "request_seed": 8461,
+      "write_buffer_mib": 4,
+      "target_file_mib": 4,
+      "cache_mib": 0,
+      "restart": 16,
+      "records": 1000000,
+      "operations": 8388608,
+      "threads": 8,
+      "warm": 524288,
+      "memory": 2147483648,
+      "sha": "1c8b2dd8a2b9818df1fec795e871496d7100a3ec3974636f101a6b1efdca2476",
+      "spec_sha256": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+      "runner_sha256": "9e128dd313cbca5f5c4259f950fb974a8b88ff6d63f335868be27c6c97e25938"
+    },
+    "raw": "TABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 4194304 4194304\nLIFETIME 8.77248\nTABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 4194304 4194304\nLIFETIME 5.70221\nTABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 4194304 4194304\nLIFETIME 1.6889\nRESULT records=1000000 initial_sst=1043069183 final_sst=1162919193 seconds=5.14912 inclusive_seconds=5.16932 read_bytes=0 write_bytes=2213580800 drain_read_bytes=0 drain_write_bytes=593920 read=7968905 read_p99=10 update=419703 update_p99=40\nTRACE 0 8524433760450636472\nTRACE 1 3190137450087992080\nTRACE 2 3252583098366708788\nTRACE 3 606594053245571004\nTRACE 4 10806468591320291440\nTRACE 5 14801854012239513669\nTRACE 6 5465011937243514118\nTRACE 7 15202049894333472354\n",
+    "exit": {
+      "code": 0,
+      "scope_seconds": 16.343659573001787,
+      "peak_bytes": 1521078272,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    }
+  },
+  {
+    "config": {
+      "engine": "route",
+      "phase": "B",
+      "load_seed": 7451,
+      "request_seed": 8461,
+      "write_buffer_mib": 4,
+      "target_file_mib": 4,
+      "cache_mib": 0,
+      "restart": 4,
+      "records": 1000000,
+      "operations": 8388608,
+      "threads": 8,
+      "warm": 524288,
+      "memory": 2147483648,
+      "sha": "156fc47fa94baf705a5b9ea00a00531ef0e5469204e5772629d772140541a710",
+      "spec_sha256": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+      "runner_sha256": "9e128dd313cbca5f5c4259f950fb974a8b88ff6d63f335868be27c6c97e25938"
+    },
+    "raw": "TABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 4194304 4194304\nEPOCH flushes=215 scatter_jobs=66 sink_jobs=3 input_sst=3993287449 output_sst=3987374899\nLIFETIME 16.814\nTABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 4194304 4194304\nEPOCH flushes=115 scatter_jobs=36 sink_jobs=2 input_sst=2753640983 output_sst=2504962188\nLIFETIME 12.4424\nTABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 4194304 4194304\nEPOCH flushes=0 scatter_jobs=0 sink_jobs=0 input_sst=0 output_sst=0\nLIFETIME 3.47029\nRESULT records=1000000 initial_sst=1038597562 final_sst=1058216387 seconds=6.29606 inclusive_seconds=12.0667 read_bytes=825544704 write_bytes=2375053312 drain_read_bytes=396648448 drain_write_bytes=844734464 read=7968905 read_p99=95 update=419703 update_p99=152\nTRACE 0 8524433760450636472\nTRACE 1 3190137450087992080\nTRACE 2 3252583098366708788\nTRACE 3 606594053245571004\nTRACE 4 10806468591320291440\nTRACE 5 14801854012239513669\nTRACE 6 5465011937243514118\nTRACE 7 15202049894333472354\n",
+    "exit": {
+      "code": 0,
+      "scope_seconds": 32.86513379693497,
+      "peak_bytes": 2147483648,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    }
+  },
+  {
+    "config": {
+      "engine": "upstream",
+      "phase": "B",
+      "load_seed": 7499,
+      "request_seed": 8501,
+      "write_buffer_mib": 4,
+      "target_file_mib": 4,
+      "cache_mib": 0,
+      "restart": 16,
+      "records": 1000000,
+      "operations": 8388608,
+      "threads": 8,
+      "warm": 524288,
+      "memory": 2147483648,
+      "sha": "1c8b2dd8a2b9818df1fec795e871496d7100a3ec3974636f101a6b1efdca2476",
+      "spec_sha256": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+      "runner_sha256": "9e128dd313cbca5f5c4259f950fb974a8b88ff6d63f335868be27c6c97e25938"
+    },
+    "raw": "TABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 4194304 4194304\nLIFETIME 10.4607\nTABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 4194304 4194304\nLIFETIME 6.83524\nTABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 4194304 4194304\nLIFETIME 1.60187\nRESULT records=1000000 initial_sst=1043051373 final_sst=1163665445 seconds=6.18121 inclusive_seconds=6.37486 read_bytes=8192 write_bytes=2047754240 drain_read_bytes=0 drain_write_bytes=59801600 read=7968920 read_p99=12 update=419688 update_p99=46\nTRACE 0 4832101241435646924\nTRACE 1 13888896894061070487\nTRACE 2 12158417109905556311\nTRACE 3 10945983341391995320\nTRACE 4 16123589594272103588\nTRACE 5 2302848135558743582\nTRACE 6 12362726431139048586\nTRACE 7 1931775359071474743\n",
+    "exit": {
+      "code": 0,
+      "scope_seconds": 19.036581872962415,
+      "peak_bytes": 1626394624,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    }
+  },
+  {
+    "config": {
+      "engine": "route",
+      "phase": "B",
+      "load_seed": 7499,
+      "request_seed": 8501,
+      "write_buffer_mib": 4,
+      "target_file_mib": 4,
+      "cache_mib": 0,
+      "restart": 4,
+      "records": 1000000,
+      "operations": 8388608,
+      "threads": 8,
+      "warm": 524288,
+      "memory": 2147483648,
+      "sha": "156fc47fa94baf705a5b9ea00a00531ef0e5469204e5772629d772140541a710",
+      "spec_sha256": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+      "runner_sha256": "9e128dd313cbca5f5c4259f950fb974a8b88ff6d63f335868be27c6c97e25938"
+    },
+    "raw": "TABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 4194304 4194304\nEPOCH flushes=244 scatter_jobs=61 sink_jobs=3 input_sst=3998246673 output_sst=3991768182\nLIFETIME 11.2855\nTABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 4194304 4194304\nEPOCH flushes=116 scatter_jobs=36 sink_jobs=1 input_sst=1623496653 output_sst=1445297419\nLIFETIME 11.4781\nTABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 4194304 4194304\nEPOCH flushes=0 scatter_jobs=0 sink_jobs=0 input_sst=0 output_sst=0\nLIFETIME 8.15038\nRESULT records=1000000 initial_sst=1038090683 final_sst=1128198257 seconds=5.43891 inclusive_seconds=11.141 read_bytes=577179648 write_bytes=1711083520 drain_read_bytes=342007808 drain_write_bytes=447664128 read=7968920 read_p99=12 update=419688 update_p99=143\nTRACE 0 4832101241435646924\nTRACE 1 13888896894061070487\nTRACE 2 12158417109905556311\nTRACE 3 10945983341391995320\nTRACE 4 16123589594272103588\nTRACE 5 2302848135558743582\nTRACE 6 12362726431139048586\nTRACE 7 1931775359071474743\n",
+    "exit": {
+      "code": 0,
+      "scope_seconds": 31.064225392998196,
+      "peak_bytes": 2147483648,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    }
+  },
+  {
+    "config": {
+      "engine": "upstream",
+      "phase": "B",
+      "load_seed": 7499,
+      "request_seed": 8501,
+      "write_buffer_mib": 16,
+      "target_file_mib": 4,
+      "cache_mib": 0,
+      "restart": 16,
+      "records": 1000000,
+      "operations": 8388608,
+      "threads": 8,
+      "warm": 524288,
+      "memory": 2147483648,
+      "sha": "1c8b2dd8a2b9818df1fec795e871496d7100a3ec3974636f101a6b1efdca2476",
+      "spec_sha256": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+      "runner_sha256": "9e128dd313cbca5f5c4259f950fb974a8b88ff6d63f335868be27c6c97e25938"
+    },
+    "raw": "TABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 16777216 4194304\nLIFETIME 20.4348\nTABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 16777216 4194304\nLIFETIME 9.79483\nTABLE BlockBasedTable restart=16 cache_mib=0\nCONFIG 16777216 4194304\nLIFETIME 1.4516\nRESULT records=1000000 initial_sst=1043013115 final_sst=1153732993 seconds=4.68332 inclusive_seconds=9.28395 read_bytes=102400 write_bytes=1137524736 drain_read_bytes=4096 drain_write_bytes=436858880 read=7968920 read_p99=9 update=419688 update_p99=37\nTRACE 0 4832101241435646924\nTRACE 1 13888896894061070487\nTRACE 2 12158417109905556311\nTRACE 3 10945983341391995320\nTRACE 4 16123589594272103588\nTRACE 5 2302848135558743582\nTRACE 6 12362726431139048586\nTRACE 7 1931775359071474743\n",
+    "exit": {
+      "code": 0,
+      "scope_seconds": 31.756024116068147,
+      "peak_bytes": 1781915648,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    }
+  },
+  {
+    "config": {
+      "engine": "route",
+      "phase": "B",
+      "load_seed": 7499,
+      "request_seed": 8501,
+      "write_buffer_mib": 16,
+      "target_file_mib": 4,
+      "cache_mib": 0,
+      "restart": 4,
+      "records": 1000000,
+      "operations": 8388608,
+      "threads": 8,
+      "warm": 524288,
+      "memory": 2147483648,
+      "sha": "156fc47fa94baf705a5b9ea00a00531ef0e5469204e5772629d772140541a710",
+      "spec_sha256": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+      "runner_sha256": "9e128dd313cbca5f5c4259f950fb974a8b88ff6d63f335868be27c6c97e25938"
+    },
+    "raw": "TABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 16777216 4194304\nEPOCH flushes=53 scatter_jobs=16 sink_jobs=0 input_sst=2015335423 output_sst=2014693163\nLIFETIME 12.9719\nTABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 16777216 4194304\nEPOCH flushes=27 scatter_jobs=9 sink_jobs=1 input_sst=1574751398 output_sst=1420998112\nLIFETIME 11.0485\nTABLE RouteReadTable restart=4 cache_mib=0\nCONFIG 16777216 4194304\nEPOCH flushes=0 scatter_jobs=0 sink_jobs=0 input_sst=0 output_sst=0\nLIFETIME 1.71489\nRESULT records=1000000 initial_sst=1043353914 final_sst=1112455676 seconds=5.24282 inclusive_seconds=10.4421 read_bytes=32481280 write_bytes=1675902976 drain_read_bytes=99409920 drain_write_bytes=411361280 read=7968920 read_p99=8 update=419688 update_p99=40\nTRACE 0 4832101241435646924\nTRACE 1 13888896894061070487\nTRACE 2 12158417109905556311\nTRACE 3 10945983341391995320\nTRACE 4 16123589594272103588\nTRACE 5 2302848135558743582\nTRACE 6 12362726431139048586\nTRACE 7 1931775359071474743\n",
+    "exit": {
+      "code": 0,
+      "scope_seconds": 25.83000474993605,
+      "peak_bytes": 2147483648,
+      "oom": 0,
+      "oom_kill": 0,
+      "swap_bytes": 0
+    }
+  }
+]

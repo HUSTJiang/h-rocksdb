@@ -1,0 +1,1010 @@
+\documentclass[10pt,letterpaper]{article}
+% Compile from the directory containing main.tex.
+\usepackage[letterpaper,top=.77in,bottom=.77in,left=.76in,right=.76in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{libertine}
+\usepackage{graphicx,amsmath,booktabs,xspace}
+\usepackage{caption}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\definecolor{ink}{HTML}{15383E}
+\definecolor{teal}{HTML}{006C70}
+\newcommand{\sys}{RouteLSM\xspace}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcounter{controlpage}
+\newcommand{\heading}[2]{\stepcounter{controlpage}\pdfbookmark[0]{\arabic{controlpage}. #2}{case.\arabic{controlpage}}\noindent{\sffamily\color{teal}\bfseries ROUTELSM\quad / \quad EXPERIMENTAL SUPPLEMENT \hfill #1}\par
+\vspace{5pt}{\color{ink}\hrule}\vspace{8pt}
+{\sffamily\color{ink}\LARGE\bfseries #2\par}\vspace{5pt}}
+\newcommand{\lead}[1]{\textbf{#1}\enspace}
+\newcommand{\chart}[2]{\begin{center}\includegraphics[width=.99\linewidth]{#1}
+\captionof{figure}{#2}\end{center}}
+\renewcommand{\thefigure}{S\arabic{figure}}
+\renewcommand{\thetable}{S\arabic{table}}
+\captionsetup{font=small,labelfont=bf,justification=raggedright,singlelinecheck=false,skip=4pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\setlength{\intextsep}{6pt}
+\begin{document}
+\heading{01 / 14}{The initial four-engine comparison}
+
+These are the original 4\,KiB experiments. Figures~6 and~7 use fresh loads with matched settings. Each chart reports four independent
+matched loads. Each database holds one million 32-byte keys with 80-byte values
+under a 256\,MiB limit. Both RocksDB variants use skip lists and restart interval
+four. The two research engines are modes of the Disco authors' software. Bars show
+medians, whiskers span loads and the ratios above groups are paired foreground
+rates of \sys relative to DiscoDB.
+
+\chart{figures/dbbench_peers.pdf}{Full-value \code{db\_bench}. The four domains
+share the same files within each load. Each window runs 16 million requests.}
+
+\lead{Point reads.} DiscoDB wins all four successful-read sets. At 10\% misses
+each engine wins twice, with a median \sys/DiscoDB ratio of 0.987. At 50\%
+and 90\% misses the ratios are 1.586 [1.467, 1.719] and 3.728 [3.439, 3.867].
+After loading, RocksDB, RemixDB, DiscoDB and \sys occupy 119.0, 115.4, 119.6
+and 123.4\,MiB in immutable data, index and version files.
+
+\chart{figures/ycsb_peers.pdf}{Single-field YCSB. The update share appears
+in parentheses. Black ticks also charge the final flush and background drain.}
+
+\lead{Read only.} On C, RocksDB, RemixDB, DiscoDB and \sys serve 2.994, 3.762,
+4.594 and 4.193 million transactions/s. The paired \sys/DiscoDB ratio is
+0.913 [0.803, 1.013]. The binding checks all 80 bytes during each timed read.
+
+\lead{Concurrent reads and updates.} The client validates all bytes except
+on reads overlapping an update to the same key. Those reads check format
+and length and comprise at most 0.90\% on B and 3.71\% on A. A separate
+reopen verifies all one million final values. B and A use independent
+loads and 8,388,608 and 4,194,304 transactions.
+
+On B, \sys delivers $1.115\times$ RocksDB's foreground throughput
+but only $0.546\times$ RemixDB's and $0.534\times$ DiscoDB's.
+With drain, the three ratios are 1.135, 0.590 and 0.603. On A,
+RocksDB wins all four sets. The paired foreground ratios against RocksDB, RemixDB and DiscoDB are 0.951, 1.101 and
+1.749, respectively. They become 0.935, 1.133 and 1.826 through drain.
+
+On A, the update P99 and the count of very slow updates favor
+different engines.
+DiscoDB's median update P99 is 15\,$\mu$s versus 35.5\,$\mu$s
+for \sys. Yet 225--232 of roughly 2.1 million updates per load
+exceed 1,999\,$\mu$s in DiscoDB, compared with 8--25 in \sys.
+The last histogram bin counts these operations without recording
+their duration, so we cannot assign the throughput gap to them.
+
+\newpage
+\heading{02 / 14}{How block size and memtable filters affect point reads}
+
+Each group in Table~\ref{tab:target} uses four new matched loads, the same
+request counts as on the first page and the same 256\,MiB budget. Each
+change is relative to the reference in its own group. A comparison between
+two settings uses the ratio within each pair of loads.
+
+\begingroup\setlength{\tabcolsep}{2pt}
+\centering\small
+\captionof{table}{Parameter choices at 10\% misses and on single-field C and B.
+Each group has four fresh load pairs. The reference uses 4\,KiB blocks,
+restart interval four, no memtable filter and standard writes.
+Rates give median \sys foreground throughput in millions of operations/s.
+Ratios pair each setting with its group's reference, RemixDB (M)
+or DiscoDB (D). Latencies give median P99s. Size counts immutable files
+after loading.}
+\label{tab:target}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}llrlrrrrr@{}}
+\toprule
+Workload & \sys setting & Rate & vs.\ reference [range] & vs.\ M & vs.\ D &
+Read ($\mu$s) & Update ($\mu$s) & MiB\\
+\midrule
+10\% misses & Reference & 4.501 & --- & 1.187 & 0.976 & 2.88 & --- & 123.4\\
+ & 1 KiB blocks & 5.793 & 1.262 [1.083, 1.332] & 1.527 & 1.219 & 2.67 & --- & 125.3\\
+ & 1 KiB, restart 1 & 5.667 & 1.274 [1.062, 1.355] & 1.529 & 1.300 & 2.71 & --- & 129.0\\
+\midrule
+C & Reference & 4.181 & --- & 1.100 & 0.905 & 3.00 & --- & 123.4\\
+ & 1 KiB blocks & 5.250 & 1.261 [1.241, 1.268] & 1.384 & 1.135 & 3.00 & --- & 125.3\\
+\midrule
+B, first test & Reference & 3.140 & --- & 0.607 & 0.519 & 5.00 & 22 & 123.4\\
+ & Memtable Bloom & 3.402 & 1.075 [1.053, 1.150] & 0.648 & 0.554 & 4.00 & 24 & 123.4\\
+ & Pipelined writes & 3.158 & 1.011 [0.977, 1.055] & 0.608 & 0.512 & 5.00 & 20 & 123.4\\
+\midrule
+B, crossed & Reference & 3.002 & --- & 0.597 & 0.515 & 5.50 & 23.5 & 123.4\\
+ & 1 KiB blocks & 3.435 & 1.147 [1.134, 1.155] & 0.684 & 0.589 & 5.00 & 22.5 & 125.3\\
+ & Memtable Bloom & 3.332 & 1.108 [1.036, 1.183] & 0.656 & 0.571 & 4.00 & 25 & 123.4\\
+ & 1 KiB + Bloom & 3.588 & 1.210 [1.147, 1.255] & 0.730 & 0.614 & 4.00 & 24.5 & 125.3\\
+\bottomrule
+\end{tabular*}
+\par\endgroup
+
+\paragraph{Data blocks at 10\% misses.}
+Nine in ten requests still fetch a record. Reducing the block
+target from 4 to 1\,KiB shortens each checksum but adds directory
+entries. With restart interval four, throughput rises by 26.2\%
+and immutable bytes by 1.6\%. \sys beats both research systems
+on all four pairs. Shortening the interval to one yields
+1.002 [0.839, 1.207] and costs 3.0\% more space.
+
+On four other loads we alternate readers on the same 4\,KiB files
+and 16 million requests. Reading pinned mappings in place preserves
+all checks and the result copy. A separate replay including warm-up
+avoids 99.56\% of frame copies, yet timed throughput changes by
+$-1.31\%$ ($-2.86\%$ to $+1.35\%$).
+
+\paragraph{Skewed reads.}
+On single-field C, 1\,KiB blocks raise throughput by 26.1\%.
+The paired ratio against DiscoDB rises from 0.905 to
+1.135 [1.115, 1.224], reversing all four rankings. Read P99
+stays at 3\,$\mu$s.
+
+\paragraph{Mixed reads and updates.}
+On B, a whole-key Bloom filter occupying 2\% of each 4\,MiB
+memtable lets readers skip tables missing the key. Throughput
+improves on all pairs, but update P99 rises from 22 to 24\,$\mu$s.
+Pipelining WAL and memtable writes instead lowers this P99 to
+20\,$\mu$s and wins two pairs. On four new sets, combining small
+blocks and filtering gains 21.0\% in the foreground and 19.9\%
+through drain. Relative to small blocks alone the ratio is
+1.053 [0.998, 1.106]. The combination matches DiscoDB's read P99
+but trails on update P99 (24.5 versus 6\,$\mu$s).
+
+\paragraph{What transfers across workloads?}
+A smaller block benefits the two read-only comparisons with the same restart
+spacing. It also helps on B, where updates introduce write coordination and
+additional searches of recently modified keys. The following experiments
+separate those costs before changing the flush implementation.
+
+\newpage
+\heading{03 / 14}{Where the write path spends time}
+
+The reference combines 1\,KiB data blocks, restart interval four, 4\,MiB
+skip-list memtables and a whole-key Bloom filter. The following comparisons
+use the same compact B client as the initial measurements. We use separate
+runs for instrumented and uninstrumented measurements.
+
+\paragraph{Can faster writes close the gap?}
+We instrument four new loads.
+Median per-load mean Put time is 9.61\,$\mu$s, including
+4.08\,$\mu$s joining a group, 2.22\,$\mu$s on the WAL path and
+1.63\,$\mu$s inserting and dispatching. Groups average 1.45 Puts.
+Joining includes waits for other workers. Without probes, serial
+insertion yields $0.999\times$ throughput. Setting the adaptive
+yield budget to zero raises update P99 from 23.5 to 52\,$\mu$s.
+
+We next use serial insertion, whole keys as prefixes and 32,768
+hash buckets. Throughput reaches $1.104\times$ the reference
+(range 1.001--1.174), $1.103\times$ with drain, and
+$0.749\times$ RemixDB and $0.717\times$ DiscoDB in the foreground.
+Against a skip list with the same insertion and prefix settings,
+the ratio is 1.109 [0.997, 1.208]. Flush CPU time from warm-up
+through drain reaches $2.518\times$ the reference.
+
+On four sets with identical client timers, the bucketed
+configuration reduces mean Get and Put times by 23.7\% and
+4.6\%. Summed read transaction time divided by eight times
+DiscoDB's foreground duration falls from 1.170 [1.111, 1.267]
+to 0.984 [0.940, 1.021]. Even free updates cannot close the
+reference gap if read times stay fixed.
+
+\paragraph{Building the ordered flush stream.}
+In the hash configuration, the generic flush routine builds a
+temporary skip list. The partitioned writer builds a second one
+for the same memtable and consumes only the second iterator.
+Across four instrumented B runs we count 136 constructions for
+68 flush jobs. Bypassing the unused iterator halves the number
+of entries visited from 3,354,578 to 1,677,289.
+
+On four fresh sets without probes we vary the number of
+constructions and how each iterator orders frozen entries.
+Eliminating the duplicate reduces flush CPU on all four pairs
+by a median 19.5\% with the skip list and 25.9\% with pointers
+sorted by internal key. With one construction, the paired
+throughput ratio of sorting to skip lists is 0.967 [0.883, 1.143].
+For skip lists, removing the duplicate yields a foreground
+ratio of 1.039 [0.898, 1.112], winning twice. The single
+construction reaches $0.820\times$ RemixDB's rate and
+$0.742\times$ DiscoDB's.
+
+We quadruple the window to 33,554,432 transactions. In four
+new pairs a single sort yields a ratio of 1.131 [0.938, 1.614]
+against two skip-list constructions. Four further pairs
+fix one construction and change only the representation.
+The sorting to skip-list ratio is 0.997 [0.898, 1.138]. Some long runs shared a socket with a build on
+disjoint cores. We retain the skip list and eliminate the
+unused iterator.
+
+\chart{experiments/mixed_io/summary.pdf}{Single-field B at two run lengths.
+Each bar gives the median of four loads and whiskers span the range.
+The last three bars use \sys with a hash memtable and a single ordered
+iterator. Only the last stages acknowledged log records in process memory.}
+
+At 16\,MiB, staging lifts median paired foreground throughput by
+19.6\% and 26.2\% at the two run lengths. It changes what survives a
+process exit. Even with staging, the longer run reaches only
+$0.882\times$ RemixDB and $0.924\times$ DiscoDB. Increasing the buffer
+alone reduces flush counts from 17 to 5 in the shorter run and from
+65 to 17 in the longer one. The corresponding throughput ratios are
+1.066 and 0.936.
+
+\clearpage
+\heading{04 / 14}{Ten fields with the original prefix partitioning}
+
+\begingroup\centering\small
+\captionof{table}{Ten-field YCSB. The foreground rate includes complete
+client transactions. The inclusive rate also charges the final flush
+and background drain. Rates are per-engine medians in millions of
+transactions/s. Ratios are paired medians with their observed ranges.
+Latencies are medians of the per-run P99s in microseconds, in R/U order. R denotes
+\sys and U denotes RocksDB. Each row summarizes three independent
+pairs under 2\,GiB.}
+\label{tab:wide}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrlll@{}}
+\toprule
+Mix & Rate, R/U & Foreground R/U & Inclusive R/U &
+Read P99 & Update P99\\
+\midrule
+C & 2.713 / 1.974 & 1.422 [1.374, 1.441] & 1.422 [1.374, 1.441] & 5 / 7 & ---\\
+B & 1.060 / 1.520 & 0.998 [0.663, 1.142] & 0.696 [0.267, 1.062] & 22 / 11 & 152 / 44\\
+A & 0.232 / 0.339 & 0.761 [0.583, 2.175] & 0.176 [0.082, 0.321] & 371 / 21 & 434 / 107\\
+\bottomrule
+\end{tabular*}
+\par\endgroup
+
+\lead{Ten-field YCSB records.}
+One million rows each hold ten 100-byte fields. An update reads the row
+and changes one field under a striped key lock. All 32-byte keys have the
+same prefix and fall in one route. The 2\,GiB cap includes the client
+and page cache. RocksDB uses restart intervals of 4, 16 and 16 with
+caches of 64, 0 and 64\,MiB for C, B and A. The client verifies every row
+after reopen. After 524,288 warm reads we measure 16.78, 8.39 and
+4.19 million operations, respectively.
+
+Table~\ref{tab:wide} shows that the foreground ordering changes
+across loads for both mixed workloads. On B, \sys and RocksDB
+spend a median of 2.44 and 0.16 seconds draining. On A these times
+rise to 109.40 and 0.96 seconds, accounting for 85.8\% and 4.6\%
+of the respective inclusive times. RocksDB wins every A pair after
+drain. The paired ratio falls from $0.76\times$ in the foreground
+to $0.18\times$ through drain. During measurement and drain the processes write 7.0 and
+4.1\,KiB per field update, respectively, including WAL and background
+work. One initial A run exceeded the read histogram's reporting limit
+of 1,999\,$\mu$s. We retain that observation in the artifact and use
+the pair rerun after fixing percentile reporting.
+
+\lead{Can larger write buffers absorb the updates?}
+We run B on three new seed pairs at each of two buffer sizes, changing
+both engines from 4 to 16\,MiB from load onward and holding the file
+target at 4\,MiB. All 12 databases pass full verification. The
+median \sys read and update P99s fall from 95 to 9 and from 152 to
+41\,$\mu$s. Median flush count falls from 115 to 28 and compaction
+input from 2.565 to 1.485\,GiB, counting installed files from warm-up
+through drain. Compaction input counts logical SST bytes.
+
+Foreground throughput increases on every pair.
+For \sys the paired 16/4\,MiB ratio is 1.156 [1.037, 1.211] in the
+foreground and 1.067 [0.760, 2.075] through drain. The corresponding
+ratios for RocksDB are 1.109 and 0.863. RocksDB leads all six
+same-size comparisons through drain. In \sys the larger buffer
+also moves the first bottom compaction from loading into the test.
+Each 16\,MiB run includes only one bottom compaction.
+
+\lead{Following the work across multiple compactions.}
+We extend B eightfold to 67,108,864 transactions and repeat the
+four configurations on three new load and request seeds. We sample
+process I/O and completed compactions each second, and measure
+read and update latency in one-second windows. We count logical SST
+bytes at installation. A bottom job can finish before its files
+are installed.
+
+\begin{center}\begin{minipage}{.73\linewidth}
+\centering\small
+\captionof{table}{Ten-field B after extending the run eightfold.
+Buffers are in MiB and rates in millions of transactions/s.
+R denotes \sys and U denotes RocksDB. Three independent
+load pairs contribute to each median and range.}
+\label{tab:sustained}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrl@{}}
+\toprule
+MiB & Clock & R & U & R/U [range]\\
+\midrule
+4 & Foreground & 0.638 & 1.464 & 0.383 [0.383, 0.463]\\
+ & With drain & 0.314 & 1.444 & 0.189 [0.186, 0.245]\\
+\midrule
+16 & Foreground & 1.161 & 1.798 & 0.636 [0.553, 0.777]\\
+ & With drain & 1.112 & 1.783 & 0.617 [0.595, 0.764]\\
+\bottomrule
+\end{tabular*}
+\end{minipage}\end{center}
+With 4\,MiB buffers, \sys completes 14--15 bottom jobs per
+database. Even after the first sample during drain, another
+7--8 finish and at least 7.4\,GiB of logical compaction input
+is charged at installation. At 16\,MiB, only 3--4 bottom jobs
+complete in total and one finishes after that sample.
+Median compaction input falls from 18.57 to 6.69\,GiB and median
+drain from 108.37 to 2.55 seconds. Read and update P99s fall
+from 176 and 269 to 127 and 170\,$\mu$s.
+
+The larger buffer raises \sys throughput on all three pairs,
+by a median factor of 1.713 in the foreground and 3.147 through
+drain. RocksDB still wins all six same-size comparisons
+(Table~\ref{tab:sustained}). These are finite windows.
+
+\newpage
+\heading{05 / 14}{What prompted the suffix test}
+
+\lead{The original comparison.}
+We first kept a marker whenever a compaction removed an owner and no upper
+output claimed its class. Even if the entire class disappeared, the marker
+sent a lookup back to ordered search. The following three-load study led to
+the suffix test in Section~3 of the paper. The main maintenance comparison
+uses six fresh seeds and includes both versions of the algorithm.
+
+\begin{center}\begin{minipage}{.84\linewidth}\centering\small
+\captionof{table}{A conservative owner and a mask of all file positions.
+Peak counts the projection arena during edits. The reader measurements
+refer to one checkpoint per schedule. Entries are three-seed medians.}
+\label{tab:ownership-old}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{Eager} & \multicolumn{2}{c}{Interleaved}\\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Measure & Owner & Mask & Owner & Mask\\
+\midrule
+Peak (KiB) & 110.7 & 202.7 & 150.4 & 202.9\\
+Edit CPU (ms) & 44.56 & 18.46 & 35.22 & 22.88\\
+\midrule
+\multicolumn{5}{@{}l}{Upper files probed per Get}\\
+Upper hit & 1.000 & 1.000 & 1.003 & 1.003\\
+Bottom hit & 0.002 & 0.002 & 3.000 & 0.000\\
+Deleted & 0.506 & 0.506 & 1.399 & 0.800\\
+Never inserted & 0.002 & 0.002 & 0.010 & 0.010\\
+\bottomrule
+\end{tabular*}
+\end{minipage}\end{center}
+
+\lead{Setup.}
+We replace the owner with a 16-bit mask of all upper positions
+for each 22-bit class. The mask uses 64 sorted copy-on-write
+shards. Both designs process the same file evidence. On 32,000
+keys in four routes, we run two overwrite and delete cycles
+with 16-byte keys and 256-byte values. Each schedule includes
+51 checkpoints per seed.
+
+Keeping one owner saves 45.4\% of peak space with eager
+compaction and 25.8\% with interleaved flushes and compactions
+(Table~\ref{tab:ownership-old}). The owner table takes $2.47\times$
+and $1.60\times$ as much CPU time to edit, respectively, excluding
+shared file reads and SST rewriting. The mask can also identify
+which files remain after partial compaction. At the interleaved
+checkpoint, unresolved owners send bottom hits through three
+upper probes. The mask rules out nearly all of them. For upper
+hits the two designs examine the same number of files.
+
+\lead{When would rebuilding pay for itself?}
+We rebuild the directory from 15 surviving capsules after a
+partial compaction. The median warm rebuild takes 10.47\,ms of
+thread CPU and reduces upper probes per bottom hit from 3.000
+to 0.0015. Dividing the rebuild time by the CPU saving per
+bottom hit gives break-even points of 36,487, 37,503 and
+37,967 Gets on the three runs. For upper hits the rebuild
+saves no reader CPU on two of the three runs. This estimate
+holds the file set and request class fixed and excludes
+publication cost.
+
+\lead{Why check the suffix first?}
+In this experiment the removed files occupy the oldest positions. An owner
+in one of those files rules out every newer retained file. Rebuilding sees
+this fact by reading every capsule. The suffix test infers it from the owner
+and the ordering of the input handles. The crossover above applies to
+the conservative implementation. If the writer can erase the entry at
+installation, the bottom hit already saves those probes.
+
+\lead{What each clock measures.}
+The replay starts with the same capsule views available to each editor.
+Charging the CPU of the caller isolates work on the index, excluding file
+reads and SST construction shared by all policies. The lookup pass leaves
+the files fixed, disables the direct in-file shortcut and sends a separate
+pool of queries to each of the four record classes. It includes checking
+the result. Neither CPU interval measures time spent waiting for concurrent
+writers or background jobs.
+
+\lead{Checking the counters.}
+Each of the 51 views in the six-seed study has 34,048 test keys. We check
+each policy against actual upper records, allowing an early candidate
+while rejecting a false absence or a candidate past the first record.
+The optimized replica must also agree with the installed projection.
+A full-count pass measures probes before each timing pass. We use all
+six orders of the three policies for each query pool and schedule.
+
+\newpage
+\heading{06 / 14}{Key layout, trace replay and compiler controls}
+
+\lead{What is held constant.} The main paper varies file overlap and memory
+residency. Here we change the physical representation of the key, retain
+the same logical requests, and then check what opportunities the index
+would have on two sequences of real addresses.
+
+\lead{Encoding the same primary keys.}
+We keep the one million numeric IDs, load permutation, complete
+80-byte values, and eight-worker request streams fixed. Each ID
+becomes either a little-endian integer, a big-endian integer, or a
+five-byte text prefix identifying one of 64 tenants followed by a
+big-endian tenant-local ID. Keys occupy 32 bytes in every case.
+Each engine executes 32 million timed full-value Gets per load.
+A separate census queries all one million keys in \sys.
+
+\begin{center}
+\centering\small
+\captionof{table}{Uniform hits under three encodings and 256\,MiB. Routes
+and tries give the number of occupied partitions and the mean upper
+files attempted per key. Throughput ratios are paired within each
+of three loads.}
+\label{tab:encodings}
+\begin{tabular}{@{}lrrl@{}}
+\toprule
+32-byte key & Routes & Tries & Throughput R/U [range]\\
+\midrule
+Little endian & 16 & 1.01 & 1.563 [1.302, 1.707]\\
+Big endian & 1 & 1.12 & 1.637 [1.304, 1.795]\\
+Tenant prefix & 1 & 1.12 & 1.021 [1.021, 1.077]\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Every key has three canonical upper candidates
+(Table~\ref{tab:encodings}). The largest route contains 6.25\% of
+little-endian keys and all keys under either common-prefix encoding.
+Both one-route encodings average 1.12 upper attempts, yet the paired
+throughput ratios differ. The timed processes record zero storage
+read bytes on all 18 runs. Key representation changes ordering and
+prefix compression within SSTables as well as route occupancy.
+File counts and probes alone do not explain the whole-engine rates.
+
+\lead{Addresses from two production cache traces.}
+For a second test of key representation, we replay GET/GETS addresses
+in file order from two million-record Twitter cache samples, preserving
+the published key bytes (Yang et al., OSDI 2020). Across three shuffled
+loads per trace we prepopulate all distinct read keys with 80-byte
+values, bypass the reader shortcut and check every full value. Cluster
+017 has 996,770 reads over 99,997 keys. All fall in one route with a
+single upper candidate, and navigation saves no attempts. Cluster 052
+has 921,543 reads over 246,291 keys. Its active route has two upper
+candidates. Navigation eliminates one attempt on 49.2\% of reads
+(48.3--50.9\% across loads). These counts measure opportunity under
+the original address order. Preloading and closed-loop replay omit
+original misses, writes, expiration and arrival times.
+
+\lead{Compiler sensitivity.}
+On three additional loads, a reader built entirely with GCC 11.4
+gives 1.024 [0.951, 1.036] times the throughput of our mixed
+GCC 11.4/13.3 build on byte-identical SSTables. Both readers
+outperform RocksDB in this test.
+
+
+\lead{Interpretation.} The tenant and big-endian encodings populate the same
+number of routes and incur nearly identical probe counts. Their
+end-to-end gains differ even without any storage reads. A count of
+candidates is therefore useful for estimating which probes can be
+avoided, but insufficient to predict the time spent locating or decoding
+a block. The trace experiment restricts its conclusions to the probe
+count.
+
+\newpage
+\heading{07 / 14}{Changing the partition map on ten-field records}
+
+\lead{One input format.}
+Every key is the same 32-byte padded decimal representation in all
+engines. Prefix and Splits use identical file targets and point readers.
+The split keys divide the unsigned hash domain into 16 equal intervals.
+The logical trace includes key, operation, field and replacement bytes.
+Every finished database passes a full-value check after reopen.
+
+\begin{center}
+\captionof{table}{Engine medians over four fresh loads per group.
+The number next to the workload gives the buffer size in MiB.
+Foreground and inclusive rates are millions of transactions/s.
+Drain gives the additional seconds until background work finishes.
+P99s are in microseconds. Input is the sum of input SSTable bytes
+in RouteLSM compactions during the run in GiB.}
+\small
+\begin{tabular*}{.98\linewidth}{@{\extracolsep{\fill}}llrrrrrr@{}}
+\toprule
+Group & Layout & Foreground & Inclusive & Drain & Read P99 & Update P99 & Input\\
+\midrule
+\multicolumn{8}{@{}l}{16.78M C, 8.39M B and 4.19M A}\\
+\midrule
+
+C 16 & RocksDB & 2.220 & 2.220 & 0.00 & 6 & --- & ---\\
+ & Prefix & 2.840 & 2.840 & 0.00 & 5 & --- & ---\\
+ & Splits & 2.969 & 2.969 & 0.00 & 4.5 & --- & ---\\
+\midrule
+B 16 & RocksDB & 1.517 & 0.989 & 3.31 & 10 & 39 & ---\\
+ & Prefix & 0.940 & 0.578 & 5.27 & 12.5 & 77.5 & 1.43\\
+ & Splits & 1.839 & 0.978 & 4.04 & 8 & 38 & 1.43\\
+\midrule
+B 64 & RocksDB & 1.756 & 1.138 & 2.61 & 9 & 38.5 & ---\\
+ & Prefix & 1.218 & 1.143 & 0.47 & 11.5 & 82 & 1.28\\
+ & Splits & 1.875 & 1.273 & 2.15 & 8 & 35 & 1.28\\
+\midrule
+A 16 & RocksDB & 0.195 & 0.149 & 6.50 & 29.5 & 152.5 & ---\\
+ & Prefix & 0.121 & 0.066 & 28.53 & 743 & 1061.5 & 4.20\\
+ & Splits & 0.206 & 0.184 & 2.55 & 25 & 120 & 4.09\\
+\midrule
+A 64 & RocksDB & 0.308 & 0.205 & 7.04 & 23.5 & 93.5 & ---\\
+ & Prefix & 0.209 & 0.193 & 1.88 & 249.5 & 311 & 2.40\\
+ & Splits & 0.290 & 0.250 & 1.56 & 25 & 147 & 2.25\\
+\bottomrule
+\end{tabular*}
+\end{center}
+
+\lead{Reading the columns.}
+A larger buffer can postpone a merge. Completing the last flush and
+draining background work changes the denominator of the inclusive rate.
+Each column is a separate median. Dividing rates in this table therefore
+need not recover the median of the paired ratios. A dash denotes an
+inapplicable metric or a counter collected only for RouteLSM.
+\lead{Sensitivity to capacity.}
+With a 64\,MiB buffer the inclusive split-to-prefix throughput ratio
+is 1.083 [0.985, 1.124] on B and 1.292 [0.866, 1.651] on A. Relative to RocksDB the split ratios
+are 1.035 [0.975, 1.308] and 1.216 [0.916, 1.402]. On C with a 16\,MiB buffer, the prefix and
+split layouts deliver 1.283 and 1.341 times RocksDB's rate.
+
+\newpage
+\heading{08 / 14}{Changing the same settings in both engines}
+
+The native comparison holds the two engines close to their original
+configurations. Here we ask how much of the difference from the two
+ordered indexes depends on that choice. We cross the original (4\,KiB,
+skip list) and starred (1\,KiB, filtered hash table) configurations with
+both engines. The starred configuration also serializes insertion.
+Six fresh sets reverse the order of execution in adjacent pairs.
+The starred groups also appear in Figures~6 and~7.
+
+\chart{figures/dbbench_all.pdf}{Full-value \code{db\_bench}. Within each
+load the domains share the same immutable files. Whiskers span six
+loads. The ratios above the bars compare RouteLSM* with DiscoDB.}
+
+\chart{figures/ycsb_all.pdf}{Full-value YCSB C, B and A with independent
+loads. The ticks include drain. Both RocksDB variants submit WAL bytes
+automatically. The ratios above the bars refer to foreground rates.}
+
+\begin{center}
+\captionof{table}{How the choice of configuration affects foreground
+throughput relative to the original engine and to each ordered index.
+R, U, M and D denote RouteLSM, RocksDB, RemixDB and DiscoDB, respectively.
+Entries are medians of within-set ratios.}
+\small
+\begin{tabular*}{.90\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Workload & R*/R & U*/U & R/D & R*/D & R*/M\\
+\midrule
+All hits & 1.316 & 1.174 & 0.849 & 1.122 & 1.388\\
+10\% misses & 1.334 & 1.221 & 0.975 & 1.224 & 1.442\\
+YCSB C & 1.234 & 1.114 & 0.914 & 1.137 & 1.349\\
+YCSB B & 1.357 & 1.259 & 0.563 & 0.753 & 0.769\\
+YCSB A & 0.937 & 1.003 & 1.404 & 1.389 & 0.937\\
+\bottomrule
+\end{tabular*}
+\end{center}
+
+\lead{Reading the ratios.}
+The first two columns quantify the effect of changing the profile,
+including the change in file layout. The next two keep DiscoDB fixed.
+At 50\% and 90\% misses, even the original configuration delivers
+$1.495\times$ and $3.306\times$ DiscoDB's rate.
+On C the starred configuration exceeds both ordered indexes on
+6 of six loads. On B the R*/D ratio becomes 0.877 after drain.
+
+\lead{When a write returns.}
+Two additional settings keep WAL records in a userspace buffer
+until explicit submission or buffer turnover. The median foreground
+ratios to automatic submission on B are 1.030 for RouteLSM* and
+1.175 for RocksDB*. These runs use the same update streams.
+We exclude them from the plots because the process-exit checks find
+a shorter recovered prefix.
+
+\newpage
+\heading{09 / 14}{What limits scans, inserts and read--modify--write?}
+\lead{Two costs of a short scan.}
+On YCSB E, a request names a start key and a row count. Opening
+the iterator and positioning each of its children can dominate
+reading the rows. We vary the set of children and the lifetime of
+the cursor independently. All engines run one client with 262,144
+warm reads and 65,536 timed transactions on a fresh database.
+Four seed pairs control the order, values and lengths of the scans.
+
+\lead{Grouping files.}
+We walk files in their original precedence order. Each file goes
+into the first group after the last group with an intersecting
+user-key interval. This includes equal endpoints. One lazy child
+per group needs at most one open file at a time. The implementation
+retains the ordinary merge for unsupported read options, range
+tombstone files and plans needing over 32 groups. A separate check
+exercises 35,000 seeks per implementation across seven passes,
+including historical reads.
+
+\lead{Cursor lifetime.}
+A fresh cursor opens on every scan. In reuse mode a new cursor
+opens on the first scan after an insert and each scan seeks anew.
+The client releases the cursor before writing. The median number of
+opens drops from 62,282 to 3,092. Every engine returns the
+same ordered key and value streams on each pair.
+
+\begingroup\small\centering
+\captionof{table}{YCSB E. Rates are thousands of transactions/s,
+measured in the foreground (FG) and through drain (Incl.).
+S and I are scan and insert P99 in $\mu$s. The last column compares
+foreground rates within each pair. Brackets give the observed range.}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrrl@{}}
+\toprule
+ & \multicolumn{4}{c}{Fresh cursor} & \multicolumn{4}{c}{Reuse between inserts}&\\
+\cmidrule(lr){2-5}\cmidrule(lr){6-9}
+System & FG & Incl. & S & I & FG & Incl. & S & I & Reuse/fresh [range]\\
+\midrule
+RocksDB & 44.7 & 44.3 & 49.5 & 21.5 & 51.8 & 51.0 & 39.5 & 20 & 1.155 [0.938, 1.350]\\
+RemixDB & 71.6 & 62.6 & 30 & 6 & 72.4 & 64.1 & 30 & 6.5 & 0.988 [0.886, 1.123]\\
+DiscoDB & 72.3 & 58.8 & 29 & 6.5 & 71.4 & 57.7 & 30.5 & 6.5 & 0.999 [0.929, 1.079]\\
+\sys & 20.3 & 19.9 & 74 & 24 & 29.0 & 27.9 & 70.5 & 31.5 & 1.440 [1.157, 1.523]\\
+\sys with grouped files & 35.4 & 34.9 & 50.5 & 19.5 & 38.0 & 36.4 & 49.5 & 23 & 1.123 [1.021, 1.355]\\
+\bottomrule
+\end{tabular*}
+\par\endgroup
+
+\lead{Separating the changes.}
+With a new cursor, grouping gives 1.652 [1.565, 1.769] of ordinary \sys throughput.
+On grouped files the further change from reuse gives 1.123 [1.021, 1.355].
+A cheaper merge still has to identify the next key in order.
+The point index supplies no successor relation.
+
+\begingroup\small\centering
+\captionof{table}{Single-client D and F on four new pairs each.
+R denotes read P99 and W denotes insert or read--modify--write P99
+in $\mu$s. Rates have the same units as above. Stars denote
+the common small-block profile. Ordinary and mapped logs both
+use automatic submission.}
+\begin{tabular*}{.96\linewidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}
+\toprule
+&\multicolumn{4}{c}{D, 2,097,152 transactions}&\multicolumn{4}{c}{F, 1,048,576 transactions}\\
+\cmidrule(lr){2-5}\cmidrule(lr){6-9}
+System & FG & Incl. & R & W & FG & Incl. & R & W\\
+\midrule
+RocksDB & 542.2 & 507.3 & 5 & 11.5 & 231.3 & 229.8 & 6.5 & 13.5\\
+RocksDB* & 743.2 & 643.8 & 4 & 10 & 277.5 & 256.2 & 5 & 12\\
+RocksDB*, mapped WAL & 813.3 & 757.4 & 4 & 8 & 399.0 & 369.9 & 5 & 8\\
+RemixDB & 967.2 & 887.2 & 4 & 11 & 633.9 & 509.7 & 4 & 5\\
+DiscoDB & 1134.4 & 922.9 & 3 & 11 & 560.5 & 458.3 & 4 & 5\\
+\sys & 604.2 & 554.3 & 4.5 & 11.5 & 268.8 & 255.2 & 5 & 12\\
+RouteLSM* & 835.1 & 813.2 & 3 & 10 & 337.7 & 330.6 & 3 & 10\\
+RouteLSM*, mapped WAL & 1042.7 & 989.6 & 3 & 7 & 385.1 & 375.8 & 4 & 8\\
+\bottomrule
+\end{tabular*}
+\par\endgroup
+
+\lead{Update frequency.}
+D inserts on 5\% of transactions. F issues a read followed by
+a replacement on 50\%. On RouteLSM*, switching to a mapped WAL
+gives 1.184 [1.114, 1.349] of regular-log throughput on D and 1.140 [0.992, 1.441] on F.
+The client times both operations of a read--modify--write together.
+The update is uncontented because the client runs alone.
+
+\newpage
+\heading{10 / 14}{Full-value requests on ten million records}
+\lead{A separate set of databases.}
+We retain the 32-byte keys, 80-byte values, eight clients and 4\,MiB write buffers
+from the one-million-key comparison. Each engine runs once in each of the four
+positions. The miss fractions rotate within a load. Each point-read window
+and C use 16 million requests. B uses 8,388,608 transactions on a fresh load.
+C and B use scrambled Zipfian requests. The engine and all charged file pages
+share a 2\,GiB limit from the load onward.
+
+\chart{figures/scale_points.pdf}{Full-value \code{db\_bench} on ten million keys.
+Heights are medians, whiskers are ranges and labels compare RouteLSM* with the
+fastest peer on each of the four matched loads.}
+
+\lead{Point queries.}
+At 10\% misses, RouteLSM*'s paired throughput ratios to RocksDB*, RemixDB and
+DiscoDB are 1.460, 1.777 and 1.351. Changes in throughput and P99 can differ because
+one measures all completed requests and the other captures the slowest percentile.
+
+\begingroup\small\centering
+\captionof{table}{Get and transaction rates in millions/s. Read and update P99s in
+$\mu$s. On B, FG uses the foreground interval and Incl. includes drain.}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{10\% misses} & \multicolumn{2}{c}{C} & \multicolumn{4}{c}{B}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(l){6-9}
+Engine & Rate & P99 & Rate & P99 & FG & Incl. & Read P99 & Update P99\\
+\midrule
+RocksDB* & 2.872 & 4.18 & 2.570 & 6 & 2.769 & 2.327 & 7 & 22\\
+RemixDB & 2.357 & 5.98 & 2.866 & 6 & 0.959 & 0.716 & 8 & 8.5\\
+DiscoDB & 3.295 & 3.885 & 3.515 & 4.5 & 0.892 & 0.694 & 7 & 8\\
+RouteLSM* & 4.188 & 3.4 & 4.396 & 3 & 3.649 & 3.351 & 4 & 21.5\\
+\bottomrule
+\end{tabular*}
+\par\endgroup
+
+\lead{Why the update results require care.}
+Over the same number of B transactions, RemixDB's median SST bytes
+written in compaction rise from 46.5 to 2430.5\,MiB and DiscoDB's from 73.9
+to 2744.5\,MiB. These totals come from the engines' logs. They do not measure
+device traffic. Buffers, log thresholds, update locality and the fraction
+of the database resident in memory all matter to this comparison.
+
+\lead{Pairing.}
+Rate ratios to DiscoDB are 1.226 [1.193, 1.395] on C and 3.965 [3.780, 4.477] on B. On B the ratio to
+the fastest peer in each load is 1.314. The two quantities differ when
+the fastest alternative changes. Each range spans complete loads.
+
+\newpage
+\heading{11 / 14}{From individual versions to a full flush}
+
+\lead{Why compare just the sequence?}
+Once two complete user keys match, the memtable comparator orders
+versions by sequence. Using the full eight-byte tag here would also compare
+record types. In a discarded variant, a value and a deletion at one sequence
+then changed places. We check ties, insertion out of sequence and concurrent
+publication against a reference order before timing each implementation.
+
+\lead{Removing an indirection.}
+In the first two panels, a bucket initially points to a separate node for
+each key. We first specialize sequence comparison and then move the
+bucket link into the newest version. During replacement, the new version
+inherits the previous head's link to the next key. A reader that still
+holds the old head can finish following its links. One thread inserts
+and several can read. With updates drawn from B, the direct head takes
+0.736 [0.688, 0.753] of the original Get CPU time and 0.959 of the arena space.
+
+\chart{figures/iteration.pdf}{Thread CPU time. Points give medians and
+whiskers span six seeds. Each seed rotates three methods through three
+positions and contributes its median. Construction includes the bucket
+array and 49,152 inserts. We then time 262,144 point queries. Panel (c)
+uses fresh seeds and includes both ordering and forward traversal.
+The prefix case replaces the first eight bytes of every B key with
+the same string.}
+
+\lead{Deferring the revision array.}
+After the last insert, a forward scan can walk directly from each sorted
+head along its older versions. A seek by key or reverse step builds the
+array on demand. A mutable iterator still captures all rows when created.
+On B updates, streaming takes 0.772 of the direct head's ordering
+time. Prefetching the head eight distinct keys ahead brings the ratio
+to 0.703 [0.657, 0.878]. With only unique keys the latter ratio is 0.837.
+Each ratio pairs the same inputs within its own experiment.
+
+\lead{Does the file writer use this path?}
+We load a fresh 16\,MiB memtable, take a snapshot halfway through
+49,152 inserts and time one blocking \code{Flush}. The API call includes
+writing SSTables. Each of the 72 calls creates one ordered iterator.
+The direct head reserves 384\,KiB for revision pointers. Neither streaming
+variant allocates this array. All three retain the head array during sorting.
+These capacity counts exclude allocator overhead and other engine memory.
+
+\begin{center}
+\small
+\begin{tabular*}{.99\linewidth}{@{\extracolsep{\fill}}llrrrrr@{}}
+\toprule
+& & Head array & \multicolumn{3}{c}{Flush time (ms)} & Prefetch / direct \\
+\cmidrule(lr){4-6}
+Engine & Input & (KiB) & Direct & Stream & Prefetch & Median [range] \\
+\midrule
+RouteLSM & Unique & 768.0 & 131.58 & 129.19 & 126.05 & 0.958 [0.874, 1.229]\\
+RouteLSM & B updates & 325.9 & 109.55 & 93.87 & 77.61 & 0.860 [0.579, 1.622]\\
+RocksDB & Unique & 768.0 & 116.93 & 96.61 & 97.39 & 0.880 [0.159, 1.442]\\
+RocksDB & B updates & 325.9 & 60.60 & 63.79 & 42.18 & 0.729 [0.594, 1.071]\\
+\bottomrule
+\end{tabular*}
+\captionof{table}{Wall time for six matched loads. We check all visible
+keys and values at the snapshot and latest sequence after each flush
+and recheck the latest state after reopen.}
+\end{center}
+
+\lead{Partitioning the heads.}
+Prefetching groups of 16 nonempty buckets takes 1.034 of the
+ordering CPU on B. On new inputs we instead carry one displaced
+head through a permutation cycle and double the bin count with
+32-bit cursors. Relative to Prefetch, ordering CPU ratios are
+0.872 on distinct keys and 0.930 on updates. The \sys flush time
+ratio on updates is 1.126 [0.795, 1.621].
+
+\newpage
+\heading{12 / 14}{Maintenance from initial load to reopen}
+
+\lead{Including the construction cost.}
+The navigation experiment in the paper keeps all SSTables fixed.
+Here we enable or disable the projection before loading one million
+32-byte keys and 80-byte values. Both configurations use 4\,KiB
+blocks, restart interval four, mapped reads, the in-file shortcut and
+no data-block cache. The memory limit is 256\,MiB. Eight workers issue
+1,048,576 warm reads and 44,892,160 transactions following workload B.
+We check the initial load digest, request counts and all final values
+in each pair. The engines construct their files independently.
+
+Across three pairs, the ratio of process CPU per transaction including
+drain is 0.996 [0.953, 1.023]. Initially the projection occupies 3.03\,MB.
+The median size of the on-disk capsules is 4,004,052 bytes with the
+projection disabled and 4,004,052 with it enabled. Individual loads
+range from 4,003,564 to 4,004,052 bytes. The reader still has to obtain
+the value after finding the correct file.
+
+\lead{Who issues storage reads?}
+One additional instrumented workload A pair on a million records
+replays 13,762,560 requests for each engine. We reconcile thread
+and background job counters with the total process read bytes.
+\sys reads 405.95\,MB, with 58.2\% attributed to foreground Gets
+and 41.8\% to compaction workers. Upstream RocksDB records zero
+storage reads in this window. This pair uses the earlier 4\,KiB
+settings. RocksDB has a 64\,MiB block cache and restart interval 16,
+while \sys has no block cache and interval four. The counters
+show where reads occur within this configuration. They do not
+isolate a cost of projection maintenance.
+
+\lead{Holding the offered write rate constant.}
+We preload 64,000 records with 16-byte keys and 256-byte values.
+A writer offers 16,000 operations/s with an explicit flush every
+1,000 writes. After five seconds of warm-up, a single reader runs
+for 120 seconds. It draws 80\% of its requests from 48,000 keys
+left unchanged, 10\% from the 16,000 keys subject to overwrites,
+deletions and reinsertion, and 10\% from outside the database.
+All three engines use the same write schedule within a seed.
+We use four routes with the in-file shortcut off. The operating
+system can cache files without a cgroup memory limit.
+
+\begingroup\small\centering
+\captionof{table}{Medians of three independent runs. Native uses
+the conventional LSM path in the same fork. Upstream uses the
+stock library. Compaction output excludes flushes and WAL writes.}
+\begin{tabular*}{.91\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+Engine & Thousand reads/s & Process CPU (s) & Compaction output (MiB)\\
+\midrule
+Native & 249.6 & 179.9 & 1,714\\
+Upstream & 260.2 & 178.9 & 1,714\\
+RouteLSM & 323.4 & 204.5 & 2,422\\
+\bottomrule
+\end{tabular*}
+\par\endgroup
+
+\lead{Keeping earlier views alive.}
+In a separate single-route test each of eight cycles updates every
+one of 64,000 keys and deletes one in five, rotating which keys are
+deleted. We count process CPU for generating and inserting batches,
+four flushes and the subsequent compaction per cycle. With no
+iterators held, enabling the projection increases workflow CPU by
+7.45\% across three seeds. With up to four iterators held,
+the increase is 6.87\%. At the third flush in the last cycle,
+accounted metadata occupies 364\,kB without pinned views and
+1.45\,MB with four iterators. These counts exclude untracked
+engine and OS allocations. We release iterators, add three more
+upper files, reopen and verify all keys twice. With no retained
+iterators during the cycles, median reopen time is 9.0\,ms
+without the projection and 20.5\,ms with it.
+
+\newpage
+\heading{13 / 14}{Where to continue after an owner miss}
+\lead{Does the lower bound still help after a collision?}
+Let $S_1,\ldots,S_n$ be the files in search order and $S_j$ the
+first file containing a member of the requested class. If $S_j$
+cannot answer the query, an implementation can restart the search
+at $S_1$, omitting $S_j$. However, none of $S_1,\ldots,S_{j-1}$
+contains the class. Continuing at $S_{j+1}$ saves $j-1$ probes.
+Both rules check the bottom range if required. An untrusted
+entry gives neither rule permission to skip files.
+
+\lead{Frozen layout.}
+We split 300,000 distinct keys evenly among three or eight
+overlapping files in one partition. Each file receives its own
+flush. The keys are 32 bytes, the values 80 bytes and the block
+target 1\,KiB. We stop compaction and pin the same file set for
+each comparison. The two class widths use the same input keys and
+request streams on separate databases. The shorter width induces
+more collisions. An early owner can coincide with the very first
+file, leaving nothing to skip.
+
+\begingroup\small\centering
+\captionof{table}{An upper probe counts a file considered before
+filtering. Shorter gives the percentage of requests that save at
+least one probe. The next two columns give probes per request.
+The final column reports the paired ratio of throughput with
+continuation to throughput with restart. Entries are medians over
+six loads, with ranges in brackets.}
+\begin{tabular*}{.98\linewidth}{@{\extracolsep{\fill}}rrrrrrr@{}}
+\toprule
+Files & Bits & Miss (\%) & Shorter (\%) & Restart & Resume & Throughput ratio\\
+\midrule
+3 & 18 & 0 & 7.23 & 1.460 & 1.388 & 1.002 [0.899, 1.178]\\
+ &  & 10 & 10.14 & 1.519 & 1.403 & 1.012 [0.915, 1.168]\\
+ &  & 90 & 33.50 & 1.984 & 1.516 & 1.023 [0.853, 1.149]\\
+\addlinespace[2pt]
+3 & 22 & 0 & 0.76 & 1.039 & 1.031 & 1.006 [0.879, 1.055]\\
+ &  & 10 & 1.15 & 0.956 & 0.942 & 0.972 [0.876, 1.148]\\
+ &  & 90 & 4.14 & 0.288 & 0.227 & 0.993 [0.840, 1.584]\\
+\addlinespace[2pt]
+8 & 18 & 0 & 24.43 & 2.736 & 2.155 & 1.045 [0.960, 1.216]\\
+ &  & 10 & 27.49 & 3.008 & 2.298 & 1.022 [0.969, 1.336]\\
+ &  & 90 & 51.76 & 5.174 & 3.422 & 1.220 [1.180, 1.307]\\
+\addlinespace[2pt]
+8 & 22 & 0 & 2.30 & 1.153 & 1.092 & 0.996 [0.852, 1.222]\\
+ &  & 10 & 2.65 & 1.093 & 1.014 & 1.020 [0.855, 1.175]\\
+ &  & 90 & 5.58 & 0.606 & 0.388 & 1.016 [0.783, 1.424]\\
+\bottomrule
+\end{tabular*}
+\par\endgroup
+
+\lead{Checking every probe count.}
+We build an independent first-file map from the generated keys.
+For each rule we trace 65,536 requests per load and miss fraction.
+The oracle knows which file holds the requested key, or that the
+key is absent. It predicts the complete probe count from that
+position, the first file of the class and the trust decision.
+Every count agrees, including on absent keys whose class exists.
+Both rules return the same checked values.
+
+\lead{Measuring the two rules.}
+Eight workers issue 4,194,304 requests per timed pass with the
+trace disabled. Each request checks the outcome and all returned
+bytes. The two passes use the same generator and per-thread draws.
+Both rules run first three times per cell. We rotate the miss fractions.
+The process has 256\,MiB and no swap. The database contains no
+bottom keys or range deletions. This isolates the work saved on
+upper files. The full-engine comparisons use restart.
+
+\newpage
+\heading{14 / 14}{How we selected the native read workload}
+
+\lead{Screen.}
+We vary record count, value length, total memory and reader count.
+Each configuration has one load and four million requests per workload.
+\sys uses restart interval four and no block cache. For RocksDB we try
+0 and 64\,MiB of cache, with restart interval 16 on \code{db\_bench}
+and four on C. We use the faster rate for each workload. The 32 cells
+per panel describe the choices we explored. Cells sharing one load
+are dependent measurements.
+
+\chart{figures/native_screen.pdf}{Throughput of \sys divided by RocksDB throughput.
+Row labels give records, bytes per value and MiB of memory. Columns give readers.
+The outlined cells share the setting selected after tuning. The first two panels
+use \code{db\_bench}. The last uses the compact C client.}
+
+\lead{Tune.}
+Three settings advance, all with one million records, 80-byte values and
+256\,MiB. We cross two restart intervals (4 and 16) with three block caches
+(0, 64 and 128\,MiB) for RocksDB. Two new loads run eight million requests
+each. We retain the fastest median RocksDB reader for each setting and workload.
+
+\begingroup\small\centering
+\captionof{table}{Selected RocksDB restart interval (I), cache (MiB) and
+median paired throughput ratio. The last column is the smaller of the hit and
+C ratios. The largest such minimum selects eight readers.}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrrrrrr@{}}
+\toprule
+& \multicolumn{3}{c}{Uniform hits} & \multicolumn{3}{c}{90\% misses}
+& \multicolumn{3}{c}{YCSB C} & \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+Readers & I & MiB & Ratio & I & MiB & Ratio & I & MiB & Ratio & Minimum\\
+\midrule
+4 & 4 & 0 & 1.486 & 4 & 0 & 2.164 & 4 & 0 & 1.560 & 1.486\\
+8 & 4 & 0 & 1.610 & 4 & 64 & 2.166 & 4 & 0 & 1.569 & 1.569\\
+16 & 4 & 0 & 1.448 & 16 & 0 & 2.171 & 4 & 0 & 1.576 & 1.448\\
+\bottomrule
+\end{tabular*}
+\par\endgroup
+
+\lead{Confirm.}
+Five disjoint load and request seed pairs test the frozen choices.
+The two additional 16-reader cases won their individual workloads
+during tuning. The shorter request prefixes on these files do not
+contribute additional replicates.
+
+\begingroup\small\centering
+\captionof{table}{Sixteen million requests per window. R denotes \sys
+and U denotes RocksDB. Rates are millions of Gets/s or C transactions/s.
+We report median rates, paired ratios and median P99 in $\mu$s.}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+Workload & Readers & R rate & U rate & R/U [range] & R P99 & U P99\\
+\midrule
+Hits & 8 & 4.569 & 3.100 & 1.461 [1.366, 1.597] & 2.73 & 3.89\\
+90\% misses & 8 & 15.611 & 6.489 & 2.268 [1.760, 2.544] & 1.85 & 2.99\\
+YCSB C & 8 & 4.325 & 2.636 & 1.552 [1.426, 1.684] & 3.00 & 5.00\\
+90\% misses & 16 & 25.261 & 12.276 & 1.780 [1.620, 2.221] & 1.93 & 3.15\\
+YCSB C & 16 & 7.598 & 4.797 & 1.553 [1.126, 1.599] & 3.00 & 6.00\\
+\bottomrule
+\end{tabular*}
+\par\endgroup
+\end{document}

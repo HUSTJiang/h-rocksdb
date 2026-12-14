@@ -1,0 +1,38 @@
+diff --git a/db/db_impl/db_impl_open.cc b/db/db_impl/db_impl_open.cc
+index 179651a..c45b266 100644
+--- a/db/db_impl/db_impl_open.cc
++++ b/db/db_impl/db_impl_open.cc
+@@ -1419,6 +1419,16 @@ Status DBImpl::RecoverLogFiles(const std::vector<uint64_t>& wal_numbers,
+             // file-systems cause the DB::Open() to fail.
+             return status;
+           }
++          // A VersionEdit carries only one epoch delta. Replaying more
++          // than one memtable into the same edit would replace the previous
++          // spill, yet the final log number would retire its WAL. Preserve
++          // each spill in replay order in the same recovery MANIFEST batch.
++          // The per-CF edit below still owns the final log number.
++          if (edit->GetEpochDelta() != nullptr) {
++            assert(recovery_ctx != nullptr);
++            recovery_ctx->UpdateVersionEdits(cfd, *edit);
++            edit->SetEpochDelta(nullptr);
++          }
+           flushed = true;
+ 
+           cfd->CreateNewMemtable(*cfd->GetLatestMutableCFOptions(),
+@@ -2330,6 +2340,16 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
+   if (s.ok()) {
+     s = impl->LogAndApplyForRecovery(recovery_ctx);
+   }
++  if (!s.ok()) {
++    // Recovery may fail before the install hook takes ownership (e.g.,
++    // syncing the new WAL). The context outlives impl on that path. Drop
++    // pending-output guards while the DB and its mutex are still available.
++    for (const auto& edits : recovery_ctx.edit_lists_) {
++      for (auto* edit : edits) {
++        edit->SetEpochDelta(nullptr);
++      }
++    }
++  }
+   if (s.ok() && impl->epoch_engine_ != nullptr) {
+     VersionEdit finalize_edit;
+     s = impl->epoch_engine_->FinalizeRecovery(&finalize_edit);

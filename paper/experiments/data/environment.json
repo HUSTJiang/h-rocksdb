@@ -1,0 +1,23 @@
+{
+  "date": "2026-12-12",
+  "cpu": "2 x Intel Xeon Gold 5218R @ 2.10 GHz",
+  "physical_cores_per_socket": 20,
+  "threads_per_core": 2,
+  "kernel": "6.8.0-149-generic",
+  "ssd": "KIOXIA EXCERIA PRO NVMe",
+  "filesystem": "ext4",
+  "current_memtotal_kib": 65554612,
+  "archived_controlled_memtotal_kib": 81812476,
+  "timed_campaign_affinity": "physical cores on socket 0, varying by suite",
+  "process_memory": "cgroup v2, private from load or snapshot copy, charged filesystem pages, swap disabled",
+  "native_client_compiler": "GCC 13.3.0",
+  "frozen_engine_object_compilers": {
+    "route": {
+      "GCC 11.4.0": 369,
+      "GCC 13.3.0, read_table.cc.o": 1
+    },
+    "rocksdb_8_1_1": {
+      "GCC 11.4.0": 330
+    }
+  }
+}

@@ -1,0 +1,124 @@
+--- old.cc
++++ cursor.cc
+@@ -107,6 +107,7 @@
+   const KeyComparator& cmp_;
+   const size_t buckets_;
+   Bucket* const heads_;
++  std::atomic<bool> read_only_{false};
+   std::atomic<size_t> distinct_{0}, count_{0};
+ 
+   // Valid memtable keys carry a varint length and an eight-byte tag.
+@@ -151,44 +152,85 @@
+     }
+   };
+ 
++  // The ordinary ordered iterator retains a point-in-time array of
++  // revision pointers. Once MarkReadOnly has excluded all later inserts,
++  // a forward walk can emit the stable chains as it visits each head.
+   class Cursor final : public MemTableRep::Iterator {
+     const KeyComparator& cmp_;
++    std::vector<Head> heads_;
+     std::vector<const char*> rows_;
++    Revision* current_ = nullptr;
+     size_t pos_ = 0;
++    size_t count_ = 0;
++
++    // A reverse step needs a predecessor. Preserve the exact current
++    // revision (even a sequence-number tie) during this one-way switch.
++    void Materialize() {
++      if (heads_.empty()) return;
++      rows_.reserve(count_);
++      size_t saved = 0;
++      for (const auto& h : heads_) {
++        for (auto* p = h.row; p; p = p->older.load(std::memory_order_acquire)) {
++          if (p == current_) saved = rows_.size();
++          rows_.push_back(p->data());
++        }
++      }
++      pos_ = current_ ? saved : rows_.size();
++      current_ = nullptr;
++      std::vector<Head>().swap(heads_);
++    }
+ 
+    public:
+     explicit Cursor(const Rep& rep) : cmp_(rep.cmp_) {
+-      // A flush sees a frozen table. A reader can also construct a cursor
+-      // while new writes arrive. The counters are reserve hints only.
+-      std::vector<Head> heads;
+-      heads.reserve(rep.distinct_.load(std::memory_order_relaxed));
++      const bool frozen = rep.read_only_.load(std::memory_order_acquire);
++      heads_.reserve(rep.distinct_.load(std::memory_order_relaxed));
+       for (size_t i = 0; i < rep.buckets_; ++i) {
+         auto* g = rep.heads_[i].load(std::memory_order_acquire);
+         for (; g; g = g->next_key.load(std::memory_order_acquire)) {
+-          heads.emplace_back(g);
++          heads_.emplace_back(g);
+         }
+       }
+       Sort(
+-          heads, [](const Head& h) { return User(h.row->data()); },
++          heads_, [](const Head& h) { return User(h.row->data()); },
+           [this](Head a, Head b) {
+             if (a.prefix != b.prefix) return a.prefix < b.prefix;
+             return cmp_(a.row->data(), b.row->data()) < 0;
+           });
+-      rows_.reserve(rep.count_.load(std::memory_order_relaxed));
+-      for (auto h : heads) {
+-        for (auto* p = h.row; p; p = p->older.load(std::memory_order_acquire)) {
+-          rows_.push_back(p->data());
+-        }
++      count_ = rep.count_.load(std::memory_order_relaxed);
++      // A writer may publish new revisions during a mutable traversal.
++      // Capture the row pointers now, as in the general iterator.
++      if (!frozen) Materialize();
++    }
++    bool Valid() const override {
++      return current_ != nullptr || pos_ < rows_.size();
++    }
++    const char* key() const override {
++      return current_ ? current_->data() : rows_[pos_];
++    }
++    void Next() override {
++      if (!current_) {
++        ++pos_;
++        return;
++      }
++      current_ = current_->older.load(std::memory_order_relaxed);
++      if (!current_ && ++pos_ < heads_.size()) {
++        current_ = heads_[pos_].row;
+       }
+-      pos_ = rows_.size();
+     }
+-    bool Valid() const override { return pos_ < rows_.size(); }
+-    const char* key() const override { return rows_[pos_]; }
+-    void Next() override { ++pos_; }
+-    void Prev() override { pos_ = pos_ ? pos_ - 1 : rows_.size(); }
+-    void SeekToFirst() override { pos_ = 0; }
+-    void SeekToLast() override { pos_ = rows_.empty() ? 0 : rows_.size() - 1; }
++    void Prev() override {
++      Materialize();
++      pos_ = pos_ ? pos_ - 1 : rows_.size();
++    }
++    void SeekToFirst() override {
++      pos_ = 0;
++      if (!heads_.empty()) current_ = heads_.front().row;
++    }
++    void SeekToLast() override {
++      Materialize();
++      pos_ = rows_.empty() ? 0 : rows_.size() - 1;
++    }
+     void Seek(const Slice& internal, const char*) override {
++      Materialize();
+       auto it = std::lower_bound(
+           rows_.begin(), rows_.end(), internal,
+           [this](const char* a, const Slice& b) { return cmp_(a, b) < 0; });
+@@ -209,6 +251,9 @@
+             arena->AllocateAligned(buckets * sizeof(Bucket)))) {
+     for (size_t i = 0; i < buckets_; ++i) new (heads_ + i) Bucket(nullptr);
+   }
++  void MarkReadOnly() override {
++    read_only_.store(true, std::memory_order_release);
++  }
+   KeyHandle Allocate(size_t len, char** data) override {
+     auto* p =
+         new (allocator_->AllocateAligned(sizeof(Revision) + len)) Revision();

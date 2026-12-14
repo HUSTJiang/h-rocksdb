@@ -1,0 +1,2 @@
+RocksDB: Invalid argument: Route SST block/column/hash configuration
+failed: database open

@@ -1,0 +1,152 @@
+--- a/memtable/hash_linklist_rep.cc
++++ b/memtable/hash_linklist_rep.cc
+@@ -7,6 +7,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <vector>
+ 
+ #include "db/memtable.h"
+ #include "memory/arena.h"
+@@ -174,6 +175,10 @@
+ 
+   size_t ApproximateMemoryUsage() override;
+ 
++  void MarkReadOnly() override {
++    read_only_.store(true, std::memory_order_release);
++  }
++
+   void Get(const LookupKey& k, void* callback_args,
+            bool (*callback_func)(void* arg, const char* entry)) override;
+ 
+@@ -204,6 +209,13 @@
+   int bucket_entries_logging_threshold_;
+   bool if_log_bucket_dist_when_flash_;
+ 
++  // Do not change the iterator implementation for a table still receiving
++  // inserts. Iterators over a frozen table never need to observe later writes.
++  std::atomic<bool> read_only_{false};
++
++  template <class Append>
++  void VisitEntries(Append append);
++
+   bool LinkListContains(Node* head, const Slice& key) const;
+ 
+   bool IsEmptyBucket(Pointer& bucket_pointer) const {
+@@ -259,6 +271,64 @@
+ 
+   Node* FindGreaterOrEqualInBucket(Node* head, const Slice& key) const;
+   Node* FindLessOrEqualInBucket(Node* head, const Slice& key) const;
++
++  // A flush consumes entries in internal-key order. Sort pointers once
++  // instead of inserting each entry into a second, temporary skip list.
++  // The pinned memtable owns the encoded records for the iterator's lifetime.
++  class SortedIterator final : public MemTableRep::Iterator {
++   public:
++    explicit SortedIterator(HashLinkListRep& table) : less_{table.compare_} {
++      table.VisitEntries([this](Key key) { entries_.push_back(key); });
++      std::sort(entries_.begin(), entries_.end(), less_);
++      pos_ = entries_.size();
++    }
++
++    bool Valid() const override { return pos_ < entries_.size(); }
++
++    const char* key() const override {
++      assert(Valid());
++      return entries_[pos_];
++    }
++
++    void Next() override {
++      assert(Valid());
++      ++pos_;
++    }
++
++    void Prev() override {
++      assert(Valid());
++      pos_ = pos_ == 0 ? entries_.size() : pos_ - 1;
++    }
++
++    void Seek(const Slice& target, const char* encoded) override {
++      const char* key = encoded ? encoded : EncodeKey(&tmp_, target);
++      pos_ = std::lower_bound(entries_.begin(), entries_.end(), key, less_) -
++             entries_.begin();
++    }
++
++    void SeekForPrev(const Slice& target, const char* encoded) override {
++      const char* key = encoded ? encoded : EncodeKey(&tmp_, target);
++      const auto it = std::upper_bound(entries_.begin(), entries_.end(), key,
++                                       less_);
++      pos_ = it == entries_.begin() ? entries_.size()
++                                    : size_t(it - entries_.begin()) - 1;
++    }
++
++    void SeekToFirst() override { pos_ = 0; }
++    void SeekToLast() override {
++      pos_ = entries_.empty() ? 0 : entries_.size() - 1;
++    }
++
++   private:
++    struct Less {
++      const MemTableRep::KeyComparator& compare;
++      bool operator()(Key a, Key b) const { return compare(a, b) < 0; }
++    };
++    Less less_;
++    std::vector<Key> entries_;
++    size_t pos_;
++    std::string tmp_;
++  };
+ 
+   class FullListIterator : public MemTableRep::Iterator {
+    public:
+@@ -757,10 +827,8 @@
+   }
+ }
+ 
+-MemTableRep::Iterator* HashLinkListRep::GetIterator(Arena* alloc_arena) {
+-  // allocate a new arena of similar size to the one currently in use
+-  Arena* new_arena = new Arena(allocator_->BlockSize());
+-  auto list = new MemtableSkipList(compare_, new_arena);
++template <class Append>
++void HashLinkListRep::VisitEntries(Append append) {
+   HistogramImpl keys_per_bucket_hist;
+ 
+   for (size_t i = 0; i < bucket_size_; ++i) {
+@@ -771,7 +839,7 @@
+       if (link_list_head != nullptr) {
+         LinkListIterator itr(this, link_list_head);
+         for (itr.SeekToHead(); itr.Valid(); itr.Next()) {
+-          list->Insert(itr.key());
++          append(itr.key());
+           count++;
+         }
+       } else {
+@@ -780,7 +848,7 @@
+         // Is a skip list
+         MemtableSkipList::Iterator itr(&skip_list_header->skip_list);
+         for (itr.SeekToFirst(); itr.Valid(); itr.Next()) {
+-          list->Insert(itr.key());
++          append(itr.key());
+           count++;
+         }
+       }
+@@ -793,6 +861,20 @@
+     Info(logger_, "hashLinkedList Entry distribution among buckets: %s",
+          keys_per_bucket_hist.ToString().c_str());
+   }
++}
++
++MemTableRep::Iterator* HashLinkListRep::GetIterator(Arena* alloc_arena) {
++  if (read_only_.load(std::memory_order_acquire)) {
++    if (alloc_arena == nullptr) {
++      return new SortedIterator(*this);
++    }
++    auto mem = alloc_arena->AllocateAligned(sizeof(SortedIterator));
++    return new (mem) SortedIterator(*this);
++  }
++
++  Arena* new_arena = new Arena(allocator_->BlockSize());
++  auto list = new MemtableSkipList(compare_, new_arena);
++  VisitEntries([list](Key key) { list->Insert(key); });
+ 
+   if (alloc_arena == nullptr) {
+     return new FullListIterator(list, new_arena);

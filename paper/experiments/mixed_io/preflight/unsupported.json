@@ -1,0 +1,86 @@
+{
+  "study": "geometry",
+  "ops": 8388608,
+  "stride": 2,
+  "reference": {
+    "buffer_mib": 4,
+    "buckets": 32768,
+    "manual": 0,
+    "block": 1024,
+    "restart": 4,
+    "filter": 1
+  },
+  "seeds": [
+    [
+      90217,
+      100207
+    ],
+    [
+      90239,
+      100237
+    ],
+    [
+      90247,
+      100267
+    ],
+    [
+      90281,
+      100289
+    ]
+  ],
+  "arms": {
+    "base": {},
+    "half": {
+      "block": 512
+    },
+    "tagless": {
+      "filter": 0
+    },
+    "quarter": {
+      "block": 256
+    },
+    "medium": {
+      "buffer_mib": 8,
+      "buckets": 65536
+    },
+    "many": {
+      "buffer_mib": 8,
+      "buckets": 131072
+    },
+    "large": {
+      "buffer_mib": 16,
+      "buckets": 131072
+    },
+    "dense": {
+      "buffer_mib": 16,
+      "buckets": 131072,
+      "block": 512
+    }
+  },
+  "contrasts": {
+    "half": [
+      "base"
+    ],
+    "tagless": [
+      "base"
+    ],
+    "quarter": [
+      "base",
+      "half"
+    ],
+    "medium": [
+      "base"
+    ],
+    "many": [
+      "medium"
+    ],
+    "large": [
+      "base",
+      "medium"
+    ],
+    "dense": [
+      "large",
+      "half"
+    ]
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "librocksdb.a": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024",
+  "db_bench_audit": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586",
+  "check_restart.py": "163cac074b851e254e01098001b99e433507c2f92992d420cf688f2ab5cc1cb0",
+  "restart_interval.patch": "2eba362621b20942c6b935533d12bc816310f312a110f75e86579455293d8979",
+  "compat.cc": "9aca83f53859a5f3f3a76fe432360ffd0617d41ac55407fe4854166226d27d7f",
+  "read_table.cc.o": "81dce1037936369657cc117f1e2330737743d6fb02fe7667f0f54f8c631df1f2",
+  "db_bench_tool_audit.cc": "196dc7f289b567ffd3a6bfb8db9644ca31d43662abd66774f69687cb40b8fbae",
+  "db_bench_tool_audit.o": "ef14340796d6bfaec9eab8c480fadfb1754b26c2f8ef3799c316390421938aa3",
+  "base_static_sha256": "50c49ad4559117cb523d433ad79256cbe121007e30ff842de5dad7095c34bb98",
+  "baseline_commit": "f31cb6c1bb335a772f1ff25fb133deb66c751995",
+  "build_params": "build/route-size-nov30/tools/provenance.json template_compile_args; candidate include overlay before baseline source. Replace only read_table.cc.o in the frozen engine archive. Link the audited db_bench client using the original entry and simulated FS objects.",
+  "physical4": {
+    "expected_interval": 4,
+    "files": 2,
+    "frames_sampled": 16,
+    "records_decoded": 706,
+    "one_restart_frames": 0,
+    "full_gaps": {
+      "4": 168
+    }
+  },
+  "physical16": {
+    "expected_interval": 16,
+    "files": 2,
+    "frames_sampled": 16,
+    "records_decoded": 752,
+    "one_restart_frames": 0,
+    "full_gaps": {
+      "16": 40
+    }
+  },
+  "regression": "[  PASSED  ] 23 tests."
+}

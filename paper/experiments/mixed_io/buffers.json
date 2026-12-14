@@ -1,0 +1,21 @@
+{
+  "study": "buffers",
+  "ops": 8388608,
+  "seeds": [[90107, 100109], [90121, 100129], [90149, 100151], [90173, 100183]],
+  "stride": 2,
+  "reference": {"buffer_mib": 4, "buckets": 32768, "manual": 0, "block": 1024, "restart": 4, "filter": 1},
+  "arms": {
+    "base": {},
+    "buffered16": {"buffer_mib": 16, "buckets": 131072, "manual": 1},
+    "disco": {},
+    "large": {"buffer_mib": 16, "buckets": 131072},
+    "buffered": {"manual": 1},
+    "remix": {}
+  },
+  "contrasts": {
+    "large": ["base","disco","remix"],
+    "buffered": ["base","disco","remix"],
+    "buffered16": ["large","buffered","disco","remix"],
+    "base": ["disco","remix"]
+  }
+}

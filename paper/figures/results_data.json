@@ -1,0 +1,329 @@
+{
+  "schema": "RouteLSM publication plotting data v2",
+  "sources": {
+    "candidate": "RouteLSM_post_paper_experiment_update.md sections 1.1, 3.1-3.3; READ-CANDIDATE-MOTIVATION-001 and independent READ-CANDIDATE-DIAG-001",
+    "concurrent": "RouteLSM_post_paper_experiment_update.md sections 4.1-4.2; P2-MIXED-001, P2-RATE8K-001, P2-RATE32K-001",
+    "precision": "RouteLSM_experiment_summary_for_paper.md section 3.3; M2-MOTIVATION-002"
+  },
+  "statistics": {
+    "ratios": "Median of within-seed paired ratios; n=3.",
+    "ranges": "Observed seed min/max, not confidence intervals. Null means not supplied.",
+    "normalized_counts": "Source attempts and DATA request bars normalize the reported per-Get counts, not independently supplied paired-ratio medians.",
+    "precision": "Three-seed medians; exact reference precision is 100% in the tested pool."
+  },
+  "candidate": {
+    "source_counts": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "hit_position": {
+      "negative": {
+        "median": [
+          1.005329,
+          1.084784,
+          1.47461,
+          2.161873
+        ],
+        "min": [
+          null,
+          null,
+          null,
+          2.156379
+        ],
+        "max": [
+          null,
+          null,
+          null,
+          2.177597
+        ]
+      },
+      "oldest": {
+        "median": [
+          0.986432,
+          1.000861,
+          1.090039,
+          1.217405
+        ],
+        "min": [
+          null,
+          null,
+          null,
+          1.205679
+        ],
+        "max": [
+          null,
+          null,
+          null,
+          1.260715
+        ]
+      },
+      "bottom": {
+        "median": [
+          1.010091,
+          1.013596,
+          1.102159,
+          1.199381
+        ],
+        "min": [
+          null,
+          null,
+          null,
+          1.188034
+        ],
+        "max": [
+          null,
+          null,
+          null,
+          1.204191
+        ]
+      },
+      "newest": {
+        "median": [
+          0.992607,
+          0.97659,
+          0.969272,
+          0.967041
+        ],
+        "min": [
+          null,
+          null,
+          null,
+          null
+        ],
+        "max": [
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "negative_percent": [
+      0,
+      10,
+      50,
+      90
+    ],
+    "negative_mix": {
+      "1": {
+        "median": [
+          1.007094,
+          1.002089,
+          1.011706,
+          1.003796
+        ],
+        "min": [
+          null,
+          null,
+          null,
+          null
+        ],
+        "max": [
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      "2": {
+        "median": [
+          1.009377,
+          1.023323,
+          1.035799,
+          1.033315
+        ],
+        "min": [
+          null,
+          null,
+          null,
+          null
+        ],
+        "max": [
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      "4": {
+        "median": [
+          1.067623,
+          1.058056,
+          1.092464,
+          1.279399
+        ],
+        "min": [
+          null,
+          null,
+          null,
+          null
+        ],
+        "max": [
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      "8": {
+        "median": [
+          1.142109,
+          1.156948,
+          1.245853,
+          1.688689
+        ],
+        "min": [
+          null,
+          1.134643,
+          1.237243,
+          1.676568
+        ],
+        "max": [
+          null,
+          1.166979,
+          1.256401,
+          1.706497
+        ]
+      }
+    }
+  },
+  "concurrent": {
+    "center": {
+      "labels": [
+        "Neither",
+        "Source",
+        "Direct",
+        "Both"
+      ],
+      "modes": [
+        "S0D0",
+        "S1D0",
+        "S0D1",
+        "S1D1"
+      ],
+      "median": [
+        1,
+        1.063,
+        1.052,
+        1.121127
+      ],
+      "min": [
+        null,
+        1.06,
+        1.04,
+        1.101207
+      ],
+      "max": [
+        null,
+        1.072,
+        1.056,
+        1.125514
+      ]
+    },
+    "write_rate_k_per_s": [
+      8,
+      16,
+      32
+    ],
+    "both_over_neither": {
+      "median": [
+        1.102764,
+        1.121127,
+        1.14747
+      ],
+      "min": [
+        1.056774,
+        1.101207,
+        1.140541
+      ],
+      "max": [
+        1.11891,
+        1.125514,
+        1.152106
+      ]
+    },
+    "both_qps_k_per_s": [
+      290.82,
+      280.862,
+      266.01
+    ],
+    "reader_cpu_per_get_ratio": [
+      0.906641,
+      0.891413,
+      0.870851
+    ],
+    "process_cpu_ratio": [
+      1.018641,
+      1.015382,
+      1.021437
+    ]
+  },
+  "motivation": {
+    "negative_eight_sources": {
+      "candidate_attempts_per_Get": {
+        "off": 8,
+        "on": 0.107556
+      },
+      "reader_CPU_per_Get_ratio": {
+        "off": 1,
+        "on": 0.460642
+      },
+      "logical_DATA_requests_per_Get": {
+        "off": 0.002667,
+        "on": 0.002222
+      }
+    },
+    "precision": {
+      "class_bits": [
+        18,
+        20,
+        22,
+        24
+      ],
+      "class_bytes_per_key": [
+        0.867,
+        1.309,
+        1.626,
+        1.943
+      ],
+      "class_first_source_percent": [
+        71.659,
+        91.19,
+        97.673,
+        99.407
+      ],
+      "references": [
+        {
+          "label": "Full-key array",
+          "bytes_per_key": 20.003,
+          "first_source_percent": 100
+        },
+        {
+          "label": "Full-key hash",
+          "bytes_per_key": 34.967,
+          "first_source_percent": 100
+        }
+      ]
+    }
+  },
+  "caption_notes": {
+    "candidate": [
+      "Frozen K16/V256, one reader, source on/off, direct off; eight sources are a constructed state.",
+      "mixed10 uses fixed recipe ordering; other mixed pools are shuffled.",
+      "All plotted points show medians only. Supplied ranges are retained in the data and reported for highlighted points in the manuscript, not plotted selectively."
+    ],
+    "concurrent": [
+      "Same-backend source lifecycle and reader shortcut ablation; group1, Flush1000, single reader, 30-second windows.",
+      "Absolute Both QPS is 290.820/280.862/266.010 thousand Get/s, not a reconstructed baseline.",
+      "At 32k writes/s, Both/Neither hot p99 is 1.070450 [0.999296,1.088096]. The S1D0/404 write debt is a different mode."
+    ],
+    "motivation": [
+      "Candidate/DATA counts come from an independent counting batch. Logical DATA requests are not device I/O.",
+      "Reader CPU/Get is a paired median ratio from formal P1.",
+      "M2 space is local source-owned bytes, not full-engine memory; full-key references are static and have no integrated throughput/maintenance comparison.",
+      "The bytes/key axis alone is logarithmic because the representations span more than an order of magnitude."
+    ]
+  }
+}

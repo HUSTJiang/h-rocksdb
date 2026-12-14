@@ -1,0 +1,206 @@
+{
+  "preflight": {
+    "reason": "Copying inside the scope also charged source pages. Replaced this setup with an external private copy and a separate SST priming pass.",
+    "windows": [
+      {
+        "input": {
+          "load": 22111,
+          "read": 37457,
+          "budget_mib": 4096,
+          "position": 1,
+          "engine": "route",
+          "ops": 80000
+        },
+        "cpu": "0-7",
+        "peak": 4294967296,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 2787,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "sst_sha256": "6d00fec2f70d0417bdd34efa8cb73646946f5b742b1164db9e54049630bba42e",
+        "sst_bytes": 3030884310,
+        "files": 653,
+        "metrics": {
+          "qps": 646208,
+          "seconds": 0.124,
+          "p99_us": 165.53,
+          "found": 80000,
+          "audit": [
+            10000,
+            10000,
+            10000,
+            10000,
+            10000,
+            10000,
+            10000,
+            10000
+          ]
+        },
+        "stdout": "Initializing RocksDB Options from the specified file\nInitializing RocksDB Options from command-line flags\nKeys:       32 bytes each (+ 0 bytes user-defined timestamp)\nValues:     256 bytes each (128 bytes after compression)\nEntries:    10000000\nPrefix:    0 bytes\nKeys per prefix:    0\nRawSize:    2746.6 MB (estimated)\nFileSize:   1525.9 MB (estimated)\nWrite rate: 0 bytes/second\nRead rate: 0 ops/second\nCompression: NoCompression\nCompression sampling rate: 0\nMemtablerep: SkipListFactory\nPerf Level: 1\n------------------------------------------------\nDB path: [{db}]\nTableReader preload=653 files preparation_seconds=0.000351\nphase=readtocache bytes=1515917312 major=370097 minor=28327 user_us=3235373 sys_us=2996719\nreadtocache  :       1.541 micros/op 649065 ops/sec 15.407 seconds 10000000 operations;  178.3 MB/s\nMicroseconds per read:\nCount: 10000000 Average: 1.5406  StdDev: 14.38\nMin: 0  Median: 0.5233  Max: 35411\nPercentiles: P50: 0.52 P75: 0.78 P99: 59.08 P99.9: 75.65 P99.99: 246.23\n------------------------------------------------------\n[       0,       1 ]  9555325  95.553%  95.553% ###################\n(       1,       2 ]    56877   0.569%  96.122% \n(       2,       3 ]     3321   0.033%  96.155% \n(       3,       4 ]     6389   0.064%  96.219% \n(       4,       6 ]    11267   0.113%  96.332% \n(       6,      10 ]     5481   0.055%  96.387% \n(      10,      15 ]   139218   1.392%  97.779% \n(      15,      22 ]    68042   0.680%  98.459% \n(      22,      34 ]     9010   0.090%  98.549% \n(      34,      51 ]     1199   0.012%  98.561% \n(      51,      76 ]   135757   1.358%  99.919% \n(      76,     110 ]     1748   0.017%  99.936% \n(     110,     170 ]     4395   0.044%  99.980% \n(     170,     250 ]     1019   0.010%  99.990% \n(     250,     380 ]      820   0.008%  99.999% \n(     380,     580 ]      118   0.001% 100.000% \n(     580,     870 ]       10   0.000% 100.000% \n(    1300,    1900 ]        1   0.000% 100.000% \n(    2900,    4400 ]        1   0.000% 100.000% \n(    4400,    6600 ]        1   0.000% 100.000% \n(   33000,   50000 ]        1   0.000% 100.000% \n\nepoch read_source_memory scopes=16 classes=1577297 slots=1773448 catalog_slots=96 dirty_scopes=0 untrusted_scopes=0 current_referenced_bytes=3109320 arena_live_bytes=3109320 arena_peak_bytes=3286200 singleton_scopes=0 empty_scopes=0 multi_source_scopes=16 migration_count=16 migration_entries=51924 migration_input_bytes=2845888 migration_output_bytes=3099440 migration_nanoseconds=12154445 current_file_lookup_bytes=0 live_version_file_lookup_bytes=32 file_lookup_object_bytes_per_version=32 memory_version_number=5 current_resident_readers=653 missing_resident_reader_files=0 current_reader_partial_bytes=32802120 physical_point_members=10000000 unique_upper_keys=0 unique_upper_keys_proven=0\nroute_read_heap_envelope live_allocated_bytes=38959280 arena_bytes=51511296 arena_free_bytes=12552016 mmapped_bytes=0 query_fixture_keys=0 allocator_model_covered=0 normalization_known=0 upper_bound_bits_per_key=-1.000000 upper_heap_bound_within_32=0\nroute_read_table data_block_requests=714314 range_block_requests=0 metadata_bytes_read=0\nroute_read_table data_cache_capacity_bytes=0 data_cache_usage_bytes=0 native_index_filter=disabled cache_policy=forced_off\nDB path: [{db}]\nTableReader preload=653 files preparation_seconds=0.000362\npoint_audit tid=5 found=10000 reads=10000 bytes=2880000\nroute_read_request_distribution thread=5 hit_zero=0 hit_one=10000 hit_multi=0 miss_zero=0 miss_one=0 miss_multi=0 logical_requests=10000\npoint_audit tid=0 found=10000 reads=10000 bytes=2880000\nroute_read_request_distribution thread=0 hit_zero=0 hit_one=10000 hit_multi=0 miss_zero=0 miss_one=0 miss_multi=0 logical_requests=10000\npoint_audit tid=4 found=10000 reads=10000 bytes=2880000\nroute_read_request_distribution thread=4 hit_zero=0 hit_one=10000 hit_multi=0 miss_zero=0 miss_one=0 miss_multi=0 logical_requests=10000\npoint_audit tid=6 found=10000 reads=10000 bytes=2880000\nroute_read_request_distribution thread=6 hit_zero=0 hit_one=10000 hit_multi=0 miss_zero=0 miss_one=0 miss_multi=0 logical_requests=10000\npoint_audit tid=2 found=10000 reads=10000 bytes=2880000\nroute_read_request_distribution thread=2 hit_zero=0 hit_one=10000 hit_multi=0 miss_zero=0 miss_one=0 miss_multi=0 logical_requests=10000\npoint_audit tid=1 found=10000 reads=10000 bytes=2880000\nroute_read_request_distribution thread=1 hit_zero=0 hit_one=10000 hit_multi=0 miss_zero=0 miss_one=0 miss_multi=0 logical_requests=10000\npoint_audit tid=3 found=10000 reads=10000 bytes=2880000\nroute_read_request_distribution thread=3 hit_zero=0 hit_one=10000 hit_multi=0 miss_zero=0 miss_one=0 miss_multi=0 logical_requests=10000\npoint_audit tid=7 found=10000 reads=10000 bytes=2880000\nroute_read_request_distribution thread=7 hit_zero=0 hit_one=10000 hit_multi=0 miss_zero=0 miss_one=0 miss_multi=0 logical_requests=10000\nphase=readrandom bytes=36515840 major=8915 minor=3669 user_us=315490 sys_us=77334\nreadrandom   :      11.409 micros/op 646208 ops/sec 0.124 seconds 80000 operations;  177.5 MB/s (10000 of 10000 found)\n\nMicroseconds per read:\nCount: 80000 Average: 11.4461  StdDev: 34.62\nMin: 1  Median: 2.7235  Max: 1123\nPercentiles: P50: 2.72 P75: 3.54 P99: 165.53 P99.9: 246.40 P99.99: 713.85\n------------------------------------------------------\n[       0,       1 ]        7   0.009%   0.009% \n(       1,       2 ]    10897  13.621%  13.630% ###\n(       2,       3 ]    40213  50.266%  63.896% ##########\n(       3,       4 ]    16529  20.661%  84.558% ####\n(       4,       6 ]     5816   7.270%  91.828% #\n(       6,      10 ]     1438   1.798%  93.625% \n(      10,      15 ]      296   0.370%  93.995% \n(      15,      22 ]      146   0.182%  94.177% \n(      22,      34 ]       23   0.029%  94.206% \n(      34,      51 ]        3   0.004%  94.210% \n(      51,      76 ]      335   0.419%  94.629% \n(      76,     110 ]       95   0.119%  94.748% \n(     110,     170 ]     3676   4.595%  99.343% #\n(     170,     250 ]      467   0.584%  99.926% \n(     250,     380 ]       30   0.037%  99.964% \n(     380,     580 ]       15   0.019%  99.983% \n(     580,     870 ]       13   0.016%  99.999% \n(     870,    1300 ]        1   0.001% 100.000% \n\nepoch read_source_memory scopes=16 classes=1577297 slots=1773448 catalog_slots=96 dirty_scopes=0 untrusted_scopes=0 current_referenced_bytes=3109320 arena_live_bytes=3109320 arena_peak_bytes=3286200 singleton_scopes=0 empty_scopes=0 multi_source_scopes=16 migration_count=16 migration_entries=51924 migration_input_bytes=2845888 migration_output_bytes=3099440 migration_nanoseconds=12154445 current_file_lookup_bytes=0 live_version_file_lookup_bytes=32 file_lookup_object_bytes_per_version=32 memory_version_number=5 current_resident_readers=653 missing_resident_reader_files=0 current_reader_partial_bytes=32802120 physical_point_members=10000000 unique_upper_keys=0 unique_upper_keys_proven=0\nroute_read_heap_envelope live_allocated_bytes=39007200 arena_bytes=51511296 arena_free_bytes=12504096 mmapped_bytes=0 query_fixture_keys=0 allocator_model_covered=0 normalization_known=0 upper_bound_bits_per_key=-1.000000 upper_heap_bound_within_32=0\nreadrandom epoch diagnostics (epoch workload counters not applicable)\nepoch engine=0x592c04208640 snapshots_files=45 bottom_files=608 max_partition_count=3 compactions=0 sinks=0 lookup_file_calls=0 fallback=0\nepoch source_clean_miss=64256 fallback_probes=7680 bottom_probes=66560 route_local_iter=0\nroute_read_table data_block_requests=80000 range_block_requests=0 metadata_bytes_read=0\nroute_read_table data_cache_capacity_bytes=0 data_cache_usage_bytes=0 native_index_filter=disabled cache_policy=forced_off\n",
+        "worker_audit": [
+          "point_audit tid=0 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=1 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=2 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=3 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=4 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=5 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=6 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=7 found=10000 reads=10000 bytes=2880000"
+        ],
+        "argv": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "route_db_bench",
+            "--key_size=32",
+            "--value_size=256",
+            "--value_size_distribution_type=fixed",
+            "--compression_type=none",
+            "--disable_wal=0",
+            "--sync=0",
+            "--cache_size=0",
+            "--cache_index_and_filter_blocks=0",
+            "--open_files=-1",
+            "--verify_checksum=1",
+            "--histogram=1",
+            "--statistics=0",
+            "--preload_table_readers=1",
+            "--read_random_exp_range=0",
+            "--reverse_key_bytes=1",
+            "--gaussdb_num_tables=0",
+            "--epoch_slab=1",
+            "--route_read_table=1",
+            "--bloom_bits=0",
+            "--epoch_non_bottom_stages=3",
+            "--block_size=4096",
+            "--write_buffer_size=4194304",
+            "--target_file_size_base=4194304",
+            "--target_file_size_multiplier=1",
+            "--max_bytes_for_level_base=16777216",
+            "--max_bytes_for_level_multiplier=4",
+            "--level_compaction_dynamic_level_bytes=0",
+            "--max_write_buffer_number=8",
+            "--max_background_jobs=8",
+            "--max_background_compactions=8",
+            "--max_background_flushes=4",
+            "--block_restart_interval=4",
+            "--mmap_read=1",
+            "--db={db}",
+            "--seed=22111",
+            "--num=10000000",
+            "--benchmarks=readtocache,readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=10000",
+            "--paper_read_seed=37457"
+          ],
+          "environment": {}
+        }
+      },
+      {
+        "input": {
+          "load": 22111,
+          "read": 37457,
+          "budget_mib": 4096,
+          "position": 1,
+          "engine": "upstream",
+          "ops": 80000
+        },
+        "cpu": "0-7",
+        "peak": 4294967296,
+        "events": {
+          "low": 0,
+          "high": 0,
+          "max": 2722,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0
+        },
+        "sst_sha256": "85d76f951122910f15778284b7d3641465e7c43524d07fe5197a9ce8ba1a562b",
+        "sst_bytes": 3016259866,
+        "files": 789,
+        "metrics": {
+          "qps": 402694,
+          "seconds": 0.199,
+          "p99_us": 193.45,
+          "found": 80000,
+          "audit": [
+            10000,
+            10000,
+            10000,
+            10000,
+            10000,
+            10000,
+            10000,
+            10000
+          ]
+        },
+        "stdout": "Initializing RocksDB Options from the specified file\nInitializing RocksDB Options from command-line flags\nIntegrated BlobDB: blob cache disabled\nKeys:       32 bytes each (+ 0 bytes user-defined timestamp)\nValues:     256 bytes each (128 bytes after compression)\nEntries:    10000000\nPrefix:    0 bytes\nKeys per prefix:    0\nRawSize:    2746.6 MB (estimated)\nFileSize:   1525.9 MB (estimated)\nWrite rate: 0 bytes/second\nRead rate: 0 ops/second\nCompression: NoCompression\nCompression sampling rate: 0\nMemtablerep: SkipListFactory\nPerf Level: 1\n------------------------------------------------\nDB path: [{db}]\nphase=readtocache bytes=1204883456 major=294161 minor=28646 user_us=3592843 sys_us=2613032\nreadtocache  :       1.336 micros/op 748763 ops/sec 13.355 seconds 10000000 operations;  205.7 MB/s\nMicroseconds per read:\nCount: 10000000 Average: 1.3355  StdDev: 7.91\nMin: 0  Median: 0.5236  Max: 3344\nPercentiles: P50: 0.52 P75: 0.79 P99: 51.26 P99.9: 74.29 P99.99: 240.92\n------------------------------------------------------\n[       0,       1 ]  9548777  95.488%  95.488% ###################\n(       1,       2 ]   122191   1.222%  96.710% \n(       2,       3 ]     7565   0.076%  96.785% \n(       3,       4 ]    10407   0.104%  96.889% \n(       4,       6 ]    11969   0.120%  97.009% \n(       6,      10 ]     3411   0.034%  97.043% \n(      10,      15 ]    16618   0.166%  97.209% \n(      15,      22 ]   158824   1.588%  98.798% \n(      22,      34 ]    17857   0.179%  98.976% \n(      34,      51 ]     1362   0.014%  98.990% \n(      51,      76 ]    97710   0.977%  99.967% \n(      76,     110 ]     1211   0.012%  99.979% \n(     110,     170 ]      645   0.006%  99.985% \n(     170,     250 ]      511   0.005%  99.991% \n(     250,     380 ]      775   0.008%  99.998% \n(     380,     580 ]      160   0.002% 100.000% \n(     580,     870 ]        6   0.000% 100.000% \n(    2900,    4400 ]        1   0.000% 100.000% \n\nDB path: [{db}]\npoint_audit tid=5 found=10000 reads=10000 bytes=2880000\npoint_audit tid=3 found=10000 reads=10000 bytes=2880000\npoint_audit tid=0 found=10000 reads=10000 bytes=2880000\npoint_audit tid=1 found=10000 reads=10000 bytes=2880000\npoint_audit tid=7 found=10000 reads=10000 bytes=2880000\npoint_audit tid=4 found=10000 reads=10000 bytes=2880000\npoint_audit tid=2 found=10000 reads=10000 bytes=2880000\npoint_audit tid=6 found=10000 reads=10000 bytes=2880000\nphase=readrandom bytes=67334144 major=16439 minor=248 user_us=395811 sys_us=190368\nreadrandom   :      19.384 micros/op 402694 ops/sec 0.199 seconds 80000 operations;  110.6 MB/s (10000 of 10000 found)\n\nMicroseconds per read:\nCount: 80000 Average: 19.4399  StdDev: 47.69\nMin: 2  Median: 3.9400  Max: 1192\nPercentiles: P50: 3.94 P75: 5.44 P99: 193.45 P99.9: 485.13 P99.99: 854.32\n------------------------------------------------------\n(       1,       2 ]      682   0.853%   0.853% \n(       2,       3 ]    12874  16.093%  16.945% ###\n(       3,       4 ]    28131  35.164%  52.109% #######\n(       4,       6 ]    25499  31.874%  83.983% ######\n(       6,      10 ]     3703   4.629%  88.611% #\n(      10,      15 ]      264   0.330%  88.941% \n(      15,      22 ]      141   0.176%  89.118% \n(      22,      34 ]       22   0.028%  89.145% \n(      34,      51 ]        6   0.007%  89.153% \n(      51,      76 ]      946   1.183%  90.335% \n(      76,     110 ]      469   0.586%  90.921% \n(     110,     170 ]     6225   7.781%  98.703% ##\n(     170,     250 ]      812   1.015%  99.718% \n(     250,     380 ]      105   0.131%  99.849% \n(     380,     580 ]       78   0.098%  99.946% \n(     580,     870 ]       37   0.046%  99.993% \n(     870,    1300 ]        6   0.007% 100.000% \n\n",
+        "worker_audit": [
+          "point_audit tid=0 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=1 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=2 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=3 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=4 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=5 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=6 found=10000 reads=10000 bytes=2880000",
+          "point_audit tid=7 found=10000 reads=10000 bytes=2880000"
+        ],
+        "argv": {
+          "command": [
+            "taskset",
+            "-c",
+            "0-7",
+            "upstream_db_bench",
+            "--key_size=32",
+            "--value_size=256",
+            "--value_size_distribution_type=fixed",
+            "--compression_type=none",
+            "--disable_wal=0",
+            "--sync=0",
+            "--cache_size=0",
+            "--cache_index_and_filter_blocks=0",
+            "--open_files=-1",
+            "--verify_checksum=1",
+            "--histogram=1",
+            "--statistics=0",
+            "--read_random_exp_range=0",
+            "--reverse_key_bytes=1",
+            "--bloom_bits=10",
+            "--block_size=4096",
+            "--write_buffer_size=4194304",
+            "--target_file_size_base=4194304",
+            "--target_file_size_multiplier=1",
+            "--max_bytes_for_level_base=16777216",
+            "--max_bytes_for_level_multiplier=4",
+            "--level_compaction_dynamic_level_bytes=0",
+            "--max_write_buffer_number=8",
+            "--max_background_jobs=8",
+            "--max_background_compactions=8",
+            "--max_background_flushes=4",
+            "--block_restart_interval=16",
+            "--mmap_read=1",
+            "--db={db}",
+            "--seed=22111",
+            "--num=10000000",
+            "--benchmarks=readtocache,readrandom",
+            "--use_existing_db=1",
+            "--threads=8",
+            "--reads=10000",
+            "--paper_read_seed=37457"
+          ],
+          "environment": {}
+        }
+      }
+    ]
+  },
+  "interrupted": {
+    "reason": "The tail parser failed after the first read. Repeated the entire schedule with the corrected parser.",
+    "stdout": "Initializing RocksDB Options from the specified file\nInitializing RocksDB Options from command-line flags\nIntegrated BlobDB: blob cache disabled\nKeys:       32 bytes each (+ 0 bytes user-defined timestamp)\nValues:     256 bytes each (128 bytes after compression)\nEntries:    10000000\nPrefix:    0 bytes\nKeys per prefix:    0\nRawSize:    2746.6 MB (estimated)\nFileSize:   1525.9 MB (estimated)\nWrite rate: 0 bytes/second\nRead rate: 0 ops/second\nCompression: NoCompression\nCompression sampling rate: 0\nMemtablerep: SkipListFactory\nPerf Level: 1\n------------------------------------------------\nDB path: [{db}]\npoint_audit tid=4 found=200000 reads=200000 bytes=57600000\npoint_audit tid=6 found=200000 reads=200000 bytes=57600000\npoint_audit tid=5 found=200000 reads=200000 bytes=57600000\npoint_audit tid=3 found=200000 reads=200000 bytes=57600000\npoint_audit tid=0 found=200000 reads=200000 bytes=57600000\npoint_audit tid=7 found=200000 reads=200000 bytes=57600000\npoint_audit tid=2 found=200000 reads=200000 bytes=57600000\npoint_audit tid=1 found=200000 reads=200000 bytes=57600000\nphase=readrandom bytes=0 major=0 minor=45445 user_us=6188143 sys_us=216884\nreadrandom   :       4.058 micros/op 1833672 ops/sec 0.873 seconds 1600000 operations;  503.6 MB/s (200000 of 200000 found)\n\nMicroseconds per read:\nCount: 1600000 Average: 4.0593  StdDev: 13.46\nMin: 1  Median: 3.3167  Max: 6022\nPercentiles: P50: 3.32 P75: 3.81 P99: 9.87 P99.9: 16.38 P99.99: 29.50\n------------------------------------------------------\n[       0,       1 ]        4   0.000%   0.000% \n(       1,       2 ]    13823   0.864%   0.864% \n(       2,       3 ]   531077  33.192%  34.056% #######\n(       3,       4 ]   805387  50.337%  84.393% ##########\n(       4,       6 ]   189489  11.843%  96.236% ##\n(       6,      10 ]    45711   2.857%  99.093% #\n(      10,      15 ]    12592   0.787%  99.880% \n(      15,      22 ]     1612   0.101%  99.981% \n(      22,      34 ]      232   0.015%  99.995% \n(      34,      51 ]       30   0.002%  99.997% \n(      51,      76 ]        6   0.000%  99.998% \n(     110,     170 ]        1   0.000%  99.998% \n(     170,     250 ]        3   0.000%  99.998% \n(     250,     380 ]        3   0.000%  99.998% \n(     380,     580 ]        1   0.000%  99.998% \n(     870,    1300 ]        1   0.000%  99.998% \n(    2900,    4400 ]       27   0.002% 100.000% \n(    4400,    6600 ]        1   0.000% 100.000% \n\n"
+  }
+}

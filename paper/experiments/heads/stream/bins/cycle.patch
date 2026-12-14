@@ -1,0 +1,29 @@
+--- a/memtable/versioned_hash_memtable.cc
++++ b/memtable/versioned_hash_memtable.cc
+@@ -76,18 +76,19 @@
+     offset += r.end;
+     r.end = offset;
+   }
+-  // Within each bin, [begin, next) has already been placed. A swap
+-  // fills one unplaced slot in the destination even across a cycle.
++  // Keep the displaced head in a local until the cycle returns to i.
++  // Each destination advances its own cursor exactly once per placement.
+   size_t begin = 0;
+   for (size_t i = 0; i < bins; ++i) {
+     auto& r = ranges[i];
+     while (r.next != r.end) {
+-      const size_t j = bin(v[r.next]);
+-      if (j == i) {
+-        ++r.next;
+-      } else {
+-        std::swap(v[r.next], v[ranges[j].next++]);
++      Head carry = v[r.next];
++      size_t j = bin(carry);
++      while (j != i) {
++        std::swap(carry, v[ranges[j].next++]);
++        j = bin(carry);
+       }
++      v[r.next++] = carry;
+     }
+     std::sort(v.begin() + begin, v.begin() + r.end, less);
+     begin = r.end;

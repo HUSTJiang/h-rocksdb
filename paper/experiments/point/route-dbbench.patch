@@ -1,0 +1,10 @@
+--- a/tools/db_bench_tool.cc
++++ b/tools/db_bench_tool.cc
+@@ -6850,6 +6850,7 @@
+     snprintf(msg, sizeof(msg), "(%" PRIu64 " of %" PRIu64 " found)\n", found,
+              read);
+ 
++    fprintf(stdout, "point_audit tid=%d found=%llu reads=%llu bytes=%llu\n",thread->tid,(unsigned long long)found,(unsigned long long)read,(unsigned long long)bytes);
+     thread->stats.AddBytes(bytes);
+     thread->stats.AddMessage(msg);
+     if (route_read_counters_)

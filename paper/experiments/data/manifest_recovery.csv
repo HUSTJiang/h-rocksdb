@@ -1,0 +1,7 @@
+cut,seed,durable_sequence,marker_before,marker_after,files_before,files_after,consumed,added,checked_value,checked_delete,checked_absent
+before,4703,37000,2755,0,24,24,6,0,25612,6388,4096
+after,4703,37000,2755,0,24,19,6,1,25612,6388,4096
+before,4721,37000,2849,0,24,24,6,0,25510,6490,4096
+after,4721,37000,2849,0,24,19,6,1,25510,6490,4096
+before,4751,37000,2792,0,24,24,6,0,25620,6380,4096
+after,4751,37000,2792,0,24,19,6,1,25620,6380,4096

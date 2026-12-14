@@ -1,0 +1,26 @@
+[
+  {
+    "kind": "hit",
+    "bloom": 0,
+    "cache": 0,
+    "qps": 4372320.189549999
+  },
+  {
+    "kind": "hit",
+    "bloom": 0,
+    "cache": 64,
+    "qps": 2550248.51815
+  },
+  {
+    "kind": "miss",
+    "bloom": 0,
+    "cache": 0,
+    "qps": 3875393.75985
+  },
+  {
+    "kind": "miss",
+    "bloom": 0,
+    "cache": 64,
+    "qps": 2098038.15635
+  }
+]

@@ -1,0 +1,3067 @@
+{
+  "protocol": {
+    "profiles_n_valueB_memoryMiB": [
+      [
+        1000000,
+        80,
+        256
+      ],
+      [
+        2000000,
+        80,
+        256
+      ],
+      [
+        2000000,
+        80,
+        512
+      ],
+      [
+        4000000,
+        80,
+        512
+      ],
+      [
+        4000000,
+        80,
+        1024
+      ],
+      [
+        8000000,
+        80,
+        1536
+      ],
+      [
+        1000000,
+        256,
+        512
+      ],
+      [
+        4000000,
+        256,
+        2048
+      ]
+    ],
+    "threads": [
+      1,
+      4,
+      8,
+      16
+    ],
+    "seeds": {
+      "screen": [
+        [
+          20111,
+          30103
+        ]
+      ],
+      "tune": [
+        [
+          20231,
+          30241
+        ],
+        [
+          20287,
+          30307
+        ]
+      ],
+      "confirm": [
+        [
+          21101,
+          31103
+        ],
+        [
+          21169,
+          31171
+        ],
+        [
+          21247,
+          31249
+        ],
+        [
+          21317,
+          31321
+        ],
+        [
+          21383,
+          31391
+        ]
+      ]
+    },
+    "operations_per_window": {
+      "screen": [
+        4000000
+      ],
+      "tune": [
+        8000000
+      ],
+      "confirm": [
+        4000000,
+        16000000
+      ]
+    },
+    "key_bytes": 32,
+    "workloads": [
+      "hit",
+      "miss90",
+      "C"
+    ],
+    "reference": [
+      1000000,
+      80,
+      256,
+      8
+    ],
+    "binaries": {
+      "native-route": {
+        "binary": "build/route-restart-candidate/db_bench_audit",
+        "sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586"
+      },
+      "ycsb-route": {
+        "binary": "build/route-config-dec12/client/route",
+        "sha256": "74cba525e96947803858fba3e764ba69fb8af5a4361c28a5af589dd9590aee1a"
+      },
+      "native-upstream": {
+        "binary": "build/route-size-nov30/tools/upstream/db_bench_audit",
+        "sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1"
+      },
+      "ycsb-upstream": {
+        "binary": "build/route-config-dec12/client/upstream",
+        "sha256": "cd53cdb2cb0a3ec8237d043669194c67da5bcd9ecefcc3af0b7cba285a2cc83f"
+      }
+    },
+    "base_flags": {
+      "route": {
+        "key_size": "32",
+        "value_size": "80",
+        "value_size_distribution_type": "fixed",
+        "compression_type": "none",
+        "disable_wal": "0",
+        "sync": "0",
+        "cache_size": "0",
+        "cache_index_and_filter_blocks": "0",
+        "open_files": "-1",
+        "verify_checksum": "1",
+        "histogram": "1",
+        "statistics": "0",
+        "preload_table_readers": "1",
+        "read_random_exp_range": "0",
+        "reverse_key_bytes": "1",
+        "gaussdb_num_tables": "0",
+        "epoch_slab": "1",
+        "route_read_table": "1",
+        "bloom_bits": "0",
+        "epoch_non_bottom_stages": "3",
+        "block_size": "4096",
+        "write_buffer_size": "4194304",
+        "target_file_size_base": "4194304",
+        "target_file_size_multiplier": "1",
+        "max_bytes_for_level_base": "16777216",
+        "max_bytes_for_level_multiplier": "4",
+        "level_compaction_dynamic_level_bytes": "0",
+        "max_write_buffer_number": "8",
+        "max_background_jobs": "8",
+        "max_background_compactions": "8",
+        "max_background_flushes": "4",
+        "block_restart_interval": "4",
+        "mmap_read": "1"
+      },
+      "upstream": {
+        "key_size": "32",
+        "value_size": "80",
+        "value_size_distribution_type": "fixed",
+        "compression_type": "none",
+        "disable_wal": "0",
+        "sync": "0",
+        "cache_size": "0",
+        "cache_index_and_filter_blocks": "0",
+        "open_files": "-1",
+        "verify_checksum": "1",
+        "histogram": "1",
+        "statistics": "0",
+        "read_random_exp_range": "0",
+        "reverse_key_bytes": "1",
+        "bloom_bits": "10",
+        "block_size": "4096",
+        "write_buffer_size": "4194304",
+        "target_file_size_base": "4194304",
+        "target_file_size_multiplier": "1",
+        "max_bytes_for_level_base": "16777216",
+        "max_bytes_for_level_multiplier": "4",
+        "level_compaction_dynamic_level_bytes": "0",
+        "max_write_buffer_number": "8",
+        "max_background_jobs": "8",
+        "max_background_compactions": "8",
+        "max_background_flushes": "4",
+        "block_restart_interval": "16",
+        "mmap_read": "1"
+      }
+    },
+    "oracle": "build/route-tune-miss/hit_oracle",
+    "oracle_sha256": "58784663efe23f3cb451fe670567c858bcdfaa7e7f4e4da436e095bc3eb7b143",
+    "ycsb_build": {
+      "ycsb_revision": "785b78126f609a224bc8132450fd172f9d6c9978",
+      "original_source": "23a61c82f32c02e8b890701a9bd3d4f0d1b4305ce52087625903219658c17af7",
+      "source": "d5fe6852c78b0ed9f26c7ed8d02a637b350963a61f9ecafe1338fdf0bbecc5eb",
+      "engines": {
+        "route": {
+          "sha256": "74cba525e96947803858fba3e764ba69fb8af5a4361c28a5af589dd9590aee1a",
+          "library": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024"
+        },
+        "upstream": {
+          "sha256": "cd53cdb2cb0a3ec8237d043669194c67da5bcd9ecefcc3af0b7cba285a2cc83f",
+          "library": "06884c17a5d1da0ec20c00c354a904efdb302cf2a52b50cbfce66254ecb13d7d"
+        }
+      }
+    },
+    "coarse": "One fresh load per engine, driver, and profile. Route restart 4, no block cache. RocksDB restart 16 for native, 4 for C, read caches 0 and 64 MiB for both. Retain the fastest RocksDB per workload and cell.",
+    "shortlist": "Unique coarse winners for balanced, hit, C and miss90 plus the prior reference. If fewer than three distinct configurations, fill from the balanced ranking.",
+    "tune": "Two new independent load/read seeds. Route restart 4, no library block cache. Both upstream restart intervals 4/16, at read caches 0/64/min(512,budget/2) MiB. Select each upstream reader by median absolute QPS across the two loads.",
+    "select": "Rank hits, C and miss90 by median within-seed throughput ratio against the selected stock reader. Balanced score is the smaller of hit and C ratios. Break ties by faster Route rate on hits, then lower budget, fewer threads and lower population.",
+    "confirm": "Freeze the common winner, three per-workload winners, and reference. All three workloads at common winner and reference, individual workload at its separate winner. Five new load/read seeds, alternating engine order. Primary confirmation uses 16M operations. Compare a nested-prefix 4M window on the same files. A file is one replication unit, not two. Report every pair and all observed ranges.",
+    "conditioning": "Fresh 0-swap cgroup from single-writer load, includes client/engine/page cache. Load with zero block cache. Native scans all records in each reopened process before timing. YCSB uses distribution-matched warm reads max(1048576,min(n,4194304)); checks all row bytes via complete database digest after timing.",
+    "capsule": "The RouteLSM reader has no DATA block cache. Both engines use mmap. Native and YCSB share physical core range 0..t-1 during reads, physical cores 0..15 for loads.",
+    "failure": "Preserve all failed loads/windows and successful peer. Only configurations with all assigned ranking/confirmation pairs qualify for the corresponding estimate."
+  },
+  "shortlist": {
+    "locked_utc": "2026-12-12T02:14:56.125241+00:00",
+    "winners": {
+      "balanced": [
+        1000000,
+        80,
+        256,
+        16
+      ],
+      "hit": [
+        1000000,
+        80,
+        256,
+        16
+      ],
+      "miss90": [
+        1000000,
+        80,
+        256,
+        4
+      ],
+      "C": [
+        1000000,
+        80,
+        256,
+        16
+      ]
+    },
+    "cases": [
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          8
+        ],
+        "workloads": [
+          "hit",
+          "miss90",
+          "C"
+        ]
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          16
+        ],
+        "workloads": [
+          "hit",
+          "miss90",
+          "C"
+        ]
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          4
+        ],
+        "workloads": [
+          "hit",
+          "miss90",
+          "C"
+        ]
+      }
+    ],
+    "options": [
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          1
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          1
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          1
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          4
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          4
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          4
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          8
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          8
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          8
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          16
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          16
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          16
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          256,
+          1
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          256,
+          1
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          256,
+          1
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          256,
+          4
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          256,
+          4
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          256,
+          4
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          256,
+          8
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          256,
+          8
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          256,
+          8
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          256,
+          16
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          256,
+          16
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          256,
+          16
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          512,
+          1
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          512,
+          1
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          512,
+          1
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          512,
+          4
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          512,
+          4
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          512,
+          4
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          512,
+          8
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          512,
+          8
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          512,
+          8
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          512,
+          16
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          512,
+          16
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          2000000,
+          80,
+          512,
+          16
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          512,
+          1
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          512,
+          1
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          512,
+          1
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          512,
+          4
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          512,
+          4
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          512,
+          4
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          512,
+          8
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          512,
+          8
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          512,
+          8
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          512,
+          16
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          512,
+          16
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          512,
+          16
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          1024,
+          1
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          1024,
+          1
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          1024,
+          1
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          1024,
+          4
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          1024,
+          4
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          1024,
+          4
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          1024,
+          8
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          1024,
+          8
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          1024,
+          8
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          1024,
+          16
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          1024,
+          16
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          80,
+          1024,
+          16
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          8000000,
+          80,
+          1536,
+          1
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          8000000,
+          80,
+          1536,
+          1
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          8000000,
+          80,
+          1536,
+          1
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          8000000,
+          80,
+          1536,
+          4
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          8000000,
+          80,
+          1536,
+          4
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          8000000,
+          80,
+          1536,
+          4
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          8000000,
+          80,
+          1536,
+          8
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          8000000,
+          80,
+          1536,
+          8
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          8000000,
+          80,
+          1536,
+          8
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          8000000,
+          80,
+          1536,
+          16
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          8000000,
+          80,
+          1536,
+          16
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          8000000,
+          80,
+          1536,
+          16
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          256,
+          512,
+          1
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          256,
+          512,
+          1
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          256,
+          512,
+          1
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          256,
+          512,
+          4
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          1000000,
+          256,
+          512,
+          4
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          256,
+          512,
+          4
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          256,
+          512,
+          8
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          256,
+          512,
+          8
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          1000000,
+          256,
+          512,
+          8
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          256,
+          512,
+          16
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          256,
+          512,
+          16
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          1000000,
+          256,
+          512,
+          16
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          256,
+          2048,
+          1
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          256,
+          2048,
+          1
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          4000000,
+          256,
+          2048,
+          1
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          256,
+          2048,
+          4
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          256,
+          2048,
+          4
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          4000000,
+          256,
+          2048,
+          4
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          256,
+          2048,
+          8
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          256,
+          2048,
+          8
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          4000000,
+          256,
+          2048,
+          8
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          256,
+          2048,
+          16
+        ],
+        "workload": "hit",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          256,
+          2048,
+          16
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          4000000,
+          256,
+          2048,
+          16
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      }
+    ],
+    "selection_input_sha256": "20be8393a0f7cc2bdf464018d219251e233743817f1255b1099d4b29e73b9e5a"
+  },
+  "selection": {
+    "locked_utc": "2026-12-12T02:22:49.721883+00:00",
+    "winners": {
+      "balanced": [
+        1000000,
+        80,
+        256,
+        8
+      ],
+      "hit": [
+        1000000,
+        80,
+        256,
+        8
+      ],
+      "miss90": [
+        1000000,
+        80,
+        256,
+        16
+      ],
+      "C": [
+        1000000,
+        80,
+        256,
+        16
+      ]
+    },
+    "cases": [
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          8
+        ],
+        "workloads": [
+          "hit",
+          "miss90",
+          "C"
+        ]
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          16
+        ],
+        "workloads": [
+          "miss90",
+          "C"
+        ]
+      }
+    ],
+    "options": [
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          8
+        ],
+        "workload": "hit",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          8
+        ],
+        "workload": "miss90",
+        "restart": 4,
+        "cache_mib": 64
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          8
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          16
+        ],
+        "workload": "hit",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          16
+        ],
+        "workload": "miss90",
+        "restart": 16,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          16
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          4
+        ],
+        "workload": "hit",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          4
+        ],
+        "workload": "miss90",
+        "restart": 4,
+        "cache_mib": 0
+      },
+      {
+        "config": [
+          1000000,
+          80,
+          256,
+          4
+        ],
+        "workload": "C",
+        "restart": 4,
+        "cache_mib": 0
+      }
+    ],
+    "selection_input_sha256": "990b692df431b6d50844b39a87ba76edd060c33b1aab0097d024cd73f9f249cd"
+  },
+  "failed_fixtures": [],
+  "unavailable_confirmations": [],
+  "driver_sha256": {
+    "report.py": "c39cb222c0052b2bad72bdaef95cdc16f01033d2639e89761421b17ff94e587a",
+    "sweep.py": "0e65632dc0e158e27da87c1260ad5210f79abefbd6e19a6912aef5393a91e524",
+    "worker.py": "d02a6e6444b7093182153e3ff764cbf4f975f499769b7ac8115d1a87b73591a8",
+    "plot.py": "317917cfaf7de9c91871ee26f54fc96e1cb1028b4cfc50329f2a5b9dcdfaf791",
+    "uniform_threads.py": "92e746b4a02c4a428b8703547417b120aa81164515cff5bee45ad1263489dc8f",
+    "analyze.py": "0f2c65f272b7b5825a3ff4811d15f3de276bfe80b6a25ec25c06d9e4ac0e2e4a",
+    "build_client.py": "f07bb4f8a7ab3a1457ae1124cf0aa217a2e4414fffd71d2c6eb24b222cb3a927",
+    "large_memory.py": "6451b5c74379d31e88e93ddfd86cc77805f74e53bc54546b734359ea186fd2a9",
+    "hit_oracle.cc": "0047dec8de197e8ecd9db7eba604df3f117217d059545671709fc1f4544efb7e"
+  },
+  "driver_sha256_scope": "Distributed sources. The registration identifies the measured native and YCSB executables separately.",
+  "collection_diagnostics": [
+    {
+      "stage": "screen",
+      "records": 1000000,
+      "load": 20111,
+      "read": 30103,
+      "cause": "Merged stderr progress and stdout split a native per-worker audit line at 16 threads.",
+      "action": "Separated stdout and stderr before repeating the fixture.",
+      "complete_windows_before_abort": 1,
+      "observations": [
+        {
+          "engine": "route",
+          "threads": 4,
+          "workload": "hit",
+          "cache_mib": 0,
+          "restart": 4,
+          "operations": 4000000,
+          "seconds": 1.756,
+          "qps": 2277783,
+          "p99_us": 2.79,
+          "found": 4000000
+        }
+      ]
+    },
+    {
+      "stage": "uniform_threads",
+      "records": 1000000,
+      "load": 22613,
+      "read": 32603,
+      "cause": "The supervising process terminated with status 143 during the one-thread window.",
+      "action": "Archived the partial fixture and repeated all four scheduled windows on a fresh database at the registered seed.",
+      "complete_windows_before_abort": 3,
+      "observations": [
+        {
+          "engine": "upstream",
+          "threads": 8,
+          "workload": "hit",
+          "cache_mib": 0,
+          "restart": 4,
+          "operations": 16000000,
+          "seconds": 5.51,
+          "qps": 2904008,
+          "p99_us": 4.43,
+          "found": 16000000
+        },
+        {
+          "engine": "upstream",
+          "threads": 16,
+          "workload": "hit",
+          "cache_mib": 0,
+          "restart": 4,
+          "operations": 16000000,
+          "seconds": 3.206,
+          "qps": 4990597,
+          "p99_us": 5.71,
+          "found": 16000000
+        },
+        {
+          "engine": "upstream",
+          "threads": 4,
+          "workload": "hit",
+          "cache_mib": 0,
+          "restart": 4,
+          "operations": 16000000,
+          "seconds": 10.684,
+          "qps": 1497570,
+          "p99_us": 3.99,
+          "found": 16000000
+        }
+      ]
+    }
+  ],
+  "measurement_table_sha256": {
+    "all_windows.csv": "fc2eb9a5759199b724cddc800e54e268776b7dd823b9b22ae1df13cc8b34591e",
+    "configurations.csv": "35611a833743dd4650f2b2fcf34b7fd8ee5896015e053e7b9aeb8d516a9ecd09",
+    "confirmation_pairs.csv": "44e1cc29c14e726267c425b1869aefd687aefe7c977b611ae2cd0d636458cf04",
+    "large_memory_pairs.csv": "55646fa0b1906dcd50c396c4e49f0ea99d59ce9cd5a91aeae0b6f4b462f941ed",
+    "uniform_threads_pairs.csv": "8afaad18e52d310de8a6867370586ceb87c2e2bffd8618ab55d39325652c7abc"
+  },
+  "environment": {
+    "date": "2026-12-12",
+    "cpu": "2 x Intel Xeon Gold 5218R @ 2.10 GHz",
+    "physical_cores_per_socket": 20,
+    "threads_per_core": 2,
+    "kernel": "6.8.0-149-generic",
+    "ssd": "KIOXIA EXCERIA PRO NVMe",
+    "filesystem": "ext4",
+    "current_memtotal_kib": 65554612,
+    "archived_controlled_memtotal_kib": 81812476,
+    "timed_campaign_affinity": "physical cores on socket 0, varying by suite",
+    "process_memory": "cgroup v2, private from load or snapshot copy, charged filesystem pages, swap disabled",
+    "native_client_compiler": "GCC 13.3.0",
+    "frozen_engine_object_compilers": {
+      "route": {
+        "GCC 11.4.0": 369,
+        "GCC 13.3.0, read_table.cc.o": 1
+      },
+      "rocksdb_8_1_1": {
+        "GCC 11.4.0": 330
+      }
+    }
+  },
+  "stage_counts": {
+    "screen": {
+      "windows": 288,
+      "matched_options": 192,
+      "selected_pairs": 96,
+      "paired_windows": 192,
+      "unavailable": 0
+    },
+    "tune": {
+      "windows": 126,
+      "matched_options": 54,
+      "selected_pairs": 18,
+      "paired_windows": 108,
+      "unavailable": 0
+    },
+    "confirm": {
+      "windows": 100,
+      "matched_options": 10,
+      "selected_pairs": 50,
+      "paired_windows": 50,
+      "unavailable": 0
+    }
+  },
+  "large_memory_protocol": {
+    "locked_utc": "2026-12-12T01:54:47.740333+00:00",
+    "seeds": [
+      [
+        22111,
+        32117
+      ],
+      [
+        22229,
+        32233
+      ],
+      [
+        22307,
+        32309
+      ]
+    ],
+    "limits_mib": [
+      1024,
+      4096
+    ],
+    "comparison": "A separate control at fixed 10M K32/V256, eight readers, zero data-block cache for both engines, 3.2M uniform successful Gets. Change only total memory at each engine and seed. The three paired builds run at both budgets. These outcomes never enter the configuration ranking.",
+    "schedule": [
+      {
+        "tag": "m1024-route-s22111",
+        "spec": {
+          "stage": "large_memory",
+          "engine": "route",
+          "driver": "native",
+          "records": 10000000,
+          "value_bytes": 256,
+          "budget_mib": 1024,
+          "load": 22111,
+          "read": 32117,
+          "restart": 4,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o3200000",
+              "workload": "hit",
+              "threads": 8,
+              "operations": 3200000,
+              "cache_mib": 0
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "preload_table_readers": "1",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "gaussdb_num_tables": "0",
+            "epoch_slab": "1",
+            "route_read_table": "1",
+            "bloom_bits": "0",
+            "epoch_non_bottom_stages": "3",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "4",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-restart-candidate/db_bench_audit",
+          "sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586"
+        }
+      },
+      {
+        "tag": "m1024-upstream-s22111",
+        "spec": {
+          "stage": "large_memory",
+          "engine": "upstream",
+          "driver": "native",
+          "records": 10000000,
+          "value_bytes": 256,
+          "budget_mib": 1024,
+          "load": 22111,
+          "read": 32117,
+          "restart": 16,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o3200000",
+              "workload": "hit",
+              "threads": 8,
+              "operations": 3200000,
+              "cache_mib": 0
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "bloom_bits": "10",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "16",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-size-nov30/tools/upstream/db_bench_audit",
+          "sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1"
+        }
+      },
+      {
+        "tag": "m4096-upstream-s22111",
+        "spec": {
+          "stage": "large_memory",
+          "engine": "upstream",
+          "driver": "native",
+          "records": 10000000,
+          "value_bytes": 256,
+          "budget_mib": 4096,
+          "load": 22111,
+          "read": 32117,
+          "restart": 16,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o3200000",
+              "workload": "hit",
+              "threads": 8,
+              "operations": 3200000,
+              "cache_mib": 0
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "bloom_bits": "10",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "16",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-size-nov30/tools/upstream/db_bench_audit",
+          "sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1"
+        }
+      },
+      {
+        "tag": "m4096-route-s22111",
+        "spec": {
+          "stage": "large_memory",
+          "engine": "route",
+          "driver": "native",
+          "records": 10000000,
+          "value_bytes": 256,
+          "budget_mib": 4096,
+          "load": 22111,
+          "read": 32117,
+          "restart": 4,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o3200000",
+              "workload": "hit",
+              "threads": 8,
+              "operations": 3200000,
+              "cache_mib": 0
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "preload_table_readers": "1",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "gaussdb_num_tables": "0",
+            "epoch_slab": "1",
+            "route_read_table": "1",
+            "bloom_bits": "0",
+            "epoch_non_bottom_stages": "3",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "4",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-restart-candidate/db_bench_audit",
+          "sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586"
+        }
+      },
+      {
+        "tag": "m4096-upstream-s22229",
+        "spec": {
+          "stage": "large_memory",
+          "engine": "upstream",
+          "driver": "native",
+          "records": 10000000,
+          "value_bytes": 256,
+          "budget_mib": 4096,
+          "load": 22229,
+          "read": 32233,
+          "restart": 16,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o3200000",
+              "workload": "hit",
+              "threads": 8,
+              "operations": 3200000,
+              "cache_mib": 0
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "bloom_bits": "10",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "16",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-size-nov30/tools/upstream/db_bench_audit",
+          "sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1"
+        }
+      },
+      {
+        "tag": "m4096-route-s22229",
+        "spec": {
+          "stage": "large_memory",
+          "engine": "route",
+          "driver": "native",
+          "records": 10000000,
+          "value_bytes": 256,
+          "budget_mib": 4096,
+          "load": 22229,
+          "read": 32233,
+          "restart": 4,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o3200000",
+              "workload": "hit",
+              "threads": 8,
+              "operations": 3200000,
+              "cache_mib": 0
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "preload_table_readers": "1",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "gaussdb_num_tables": "0",
+            "epoch_slab": "1",
+            "route_read_table": "1",
+            "bloom_bits": "0",
+            "epoch_non_bottom_stages": "3",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "4",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-restart-candidate/db_bench_audit",
+          "sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586"
+        }
+      },
+      {
+        "tag": "m1024-route-s22229",
+        "spec": {
+          "stage": "large_memory",
+          "engine": "route",
+          "driver": "native",
+          "records": 10000000,
+          "value_bytes": 256,
+          "budget_mib": 1024,
+          "load": 22229,
+          "read": 32233,
+          "restart": 4,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o3200000",
+              "workload": "hit",
+              "threads": 8,
+              "operations": 3200000,
+              "cache_mib": 0
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "preload_table_readers": "1",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "gaussdb_num_tables": "0",
+            "epoch_slab": "1",
+            "route_read_table": "1",
+            "bloom_bits": "0",
+            "epoch_non_bottom_stages": "3",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "4",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-restart-candidate/db_bench_audit",
+          "sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586"
+        }
+      },
+      {
+        "tag": "m1024-upstream-s22229",
+        "spec": {
+          "stage": "large_memory",
+          "engine": "upstream",
+          "driver": "native",
+          "records": 10000000,
+          "value_bytes": 256,
+          "budget_mib": 1024,
+          "load": 22229,
+          "read": 32233,
+          "restart": 16,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o3200000",
+              "workload": "hit",
+              "threads": 8,
+              "operations": 3200000,
+              "cache_mib": 0
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "bloom_bits": "10",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "16",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-size-nov30/tools/upstream/db_bench_audit",
+          "sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1"
+        }
+      },
+      {
+        "tag": "m1024-route-s22307",
+        "spec": {
+          "stage": "large_memory",
+          "engine": "route",
+          "driver": "native",
+          "records": 10000000,
+          "value_bytes": 256,
+          "budget_mib": 1024,
+          "load": 22307,
+          "read": 32309,
+          "restart": 4,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o3200000",
+              "workload": "hit",
+              "threads": 8,
+              "operations": 3200000,
+              "cache_mib": 0
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "preload_table_readers": "1",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "gaussdb_num_tables": "0",
+            "epoch_slab": "1",
+            "route_read_table": "1",
+            "bloom_bits": "0",
+            "epoch_non_bottom_stages": "3",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "4",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-restart-candidate/db_bench_audit",
+          "sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586"
+        }
+      },
+      {
+        "tag": "m1024-upstream-s22307",
+        "spec": {
+          "stage": "large_memory",
+          "engine": "upstream",
+          "driver": "native",
+          "records": 10000000,
+          "value_bytes": 256,
+          "budget_mib": 1024,
+          "load": 22307,
+          "read": 32309,
+          "restart": 16,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o3200000",
+              "workload": "hit",
+              "threads": 8,
+              "operations": 3200000,
+              "cache_mib": 0
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "bloom_bits": "10",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "16",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-size-nov30/tools/upstream/db_bench_audit",
+          "sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1"
+        }
+      },
+      {
+        "tag": "m4096-upstream-s22307",
+        "spec": {
+          "stage": "large_memory",
+          "engine": "upstream",
+          "driver": "native",
+          "records": 10000000,
+          "value_bytes": 256,
+          "budget_mib": 4096,
+          "load": 22307,
+          "read": 32309,
+          "restart": 16,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o3200000",
+              "workload": "hit",
+              "threads": 8,
+              "operations": 3200000,
+              "cache_mib": 0
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "bloom_bits": "10",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "16",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-size-nov30/tools/upstream/db_bench_audit",
+          "sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1"
+        }
+      },
+      {
+        "tag": "m4096-route-s22307",
+        "spec": {
+          "stage": "large_memory",
+          "engine": "route",
+          "driver": "native",
+          "records": 10000000,
+          "value_bytes": 256,
+          "budget_mib": 4096,
+          "load": 22307,
+          "read": 32309,
+          "restart": 4,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o3200000",
+              "workload": "hit",
+              "threads": 8,
+              "operations": 3200000,
+              "cache_mib": 0
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "preload_table_readers": "1",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "gaussdb_num_tables": "0",
+            "epoch_slab": "1",
+            "route_read_table": "1",
+            "bloom_bits": "0",
+            "epoch_non_bottom_stages": "3",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "4",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-restart-candidate/db_bench_audit",
+          "sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586"
+        }
+      }
+    ]
+  },
+  "large_memory_observation": {
+    "registered_utc": "2026-12-12T02:17:43.668154+00:00",
+    "primary_protocol_sha256": "e2761bcb3f44eadfd9206e343f4a6109497810e3884c2228527ae07d6bb68936",
+    "scope": "One native child including reopen, full pre-scan, all timed Gets and close. Sample getrusage(RUSAGE_CHILDREN) in the parent before and after that child. Excludes database load.",
+    "fields": [
+      "ru_inblock",
+      "ru_majflt"
+    ],
+    "reporting": "Observed counts per child and medians across seed pairs; secondary to the timed throughput and latency."
+  },
+  "large_memory_results": [
+    {
+      "stage": "large_memory",
+      "records": 10000000,
+      "value_bytes": 256,
+      "budget_mib": 1024,
+      "threads": 8,
+      "workload": "hit",
+      "operations": 3200000,
+      "route_restart": 4,
+      "upstream_restart": 16,
+      "upstream_cache_mib": 0,
+      "pairs": 3,
+      "median_ratio": 0.9941505644705286,
+      "minimum": 0.8990298777670958,
+      "maximum": 0.9981341084966807,
+      "wins": 0,
+      "route_qps": 50987,
+      "upstream_qps": 51287,
+      "route_p99_us": 481.11,
+      "upstream_p99_us": 498.73,
+      "route_sst_bytes": 3025809606,
+      "upstream_sst_bytes": 3016197547,
+      "route_peak_bytes": 1073741824,
+      "upstream_peak_bytes": 1073741824,
+      "route_files": 699,
+      "upstream_files": 801,
+      "route_warm_read_input_blocks": 40458344,
+      "route_warm_read_major_faults": 5056596,
+      "upstream_warm_read_input_blocks": 39832824,
+      "upstream_warm_read_major_faults": 4978993
+    },
+    {
+      "stage": "large_memory",
+      "records": 10000000,
+      "value_bytes": 256,
+      "budget_mib": 4096,
+      "threads": 8,
+      "workload": "hit",
+      "operations": 3200000,
+      "route_restart": 4,
+      "upstream_restart": 16,
+      "upstream_cache_mib": 0,
+      "pairs": 3,
+      "median_ratio": 1.3411804760657806,
+      "minimum": 1.2474282495154605,
+      "maximum": 1.4408205863300492,
+      "wins": 3,
+      "route_qps": 2842569,
+      "upstream_qps": 2149997,
+      "route_p99_us": 4.26,
+      "upstream_p99_us": 5.9,
+      "route_sst_bytes": 3030884310,
+      "upstream_sst_bytes": 3016215386,
+      "route_peak_bytes": 4294967296,
+      "upstream_peak_bytes": 4294967296,
+      "route_files": 653,
+      "upstream_files": 773,
+      "route_warm_read_input_blocks": 1745824,
+      "route_warm_read_major_faults": 218091,
+      "upstream_warm_read_input_blocks": 258256,
+      "upstream_warm_read_major_faults": 32222
+    }
+  ],
+  "uniform_threads_protocol": {
+    "registered_utc": "2026-12-12T02:24:27.506717+00:00",
+    "seeds": [
+      [
+        22433,
+        32441
+      ],
+      [
+        22541,
+        32561
+      ],
+      [
+        22613,
+        32603
+      ]
+    ],
+    "selection_sha256": "6b0d54b5ed32f3844caa675e74695b295a02faf0ed4abb18ba7fa25ef456d8d9",
+    "threads": [
+      1,
+      4,
+      8,
+      16
+    ],
+    "workload": "hit",
+    "comparison": "Three new paired databases and request seeds, native uniform successful reads at the common winner\u2019s population, value size and total memory. Fix both readers to the common winner\u2019s selected uniform-hit options, hold Gets at 16 million, and vary only threads. Each database supplies its four windows after separate full-scan warm-ups. Independent secondary characterization of absolute and relative throughput.",
+    "schedule": [
+      {
+        "tag": "route-s22433",
+        "spec": {
+          "stage": "uniform_threads",
+          "engine": "route",
+          "driver": "native",
+          "records": 1000000,
+          "value_bytes": 80,
+          "budget_mib": 256,
+          "load": 22433,
+          "read": 32441,
+          "restart": 4,
+          "tests": [
+            {
+              "label": "hit-t1-c0-o16000000",
+              "workload": "hit",
+              "threads": 1,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t16-c0-o16000000",
+              "workload": "hit",
+              "threads": 16,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t8-c0-o16000000",
+              "workload": "hit",
+              "threads": 8,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t4-c0-o16000000",
+              "workload": "hit",
+              "threads": 4,
+              "cache_mib": 0,
+              "operations": 16000000
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "preload_table_readers": "1",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "gaussdb_num_tables": "0",
+            "epoch_slab": "1",
+            "route_read_table": "1",
+            "bloom_bits": "0",
+            "epoch_non_bottom_stages": "3",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "4",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-restart-candidate/db_bench_audit",
+          "sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586"
+        }
+      },
+      {
+        "tag": "upstream-s22433",
+        "spec": {
+          "stage": "uniform_threads",
+          "engine": "upstream",
+          "driver": "native",
+          "records": 1000000,
+          "value_bytes": 80,
+          "budget_mib": 256,
+          "load": 22433,
+          "read": 32441,
+          "restart": 4,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o16000000",
+              "workload": "hit",
+              "threads": 8,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t4-c0-o16000000",
+              "workload": "hit",
+              "threads": 4,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t1-c0-o16000000",
+              "workload": "hit",
+              "threads": 1,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t16-c0-o16000000",
+              "workload": "hit",
+              "threads": 16,
+              "cache_mib": 0,
+              "operations": 16000000
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "bloom_bits": "10",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "16",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-size-nov30/tools/upstream/db_bench_audit",
+          "sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1"
+        }
+      },
+      {
+        "tag": "upstream-s22541",
+        "spec": {
+          "stage": "uniform_threads",
+          "engine": "upstream",
+          "driver": "native",
+          "records": 1000000,
+          "value_bytes": 80,
+          "budget_mib": 256,
+          "load": 22541,
+          "read": 32561,
+          "restart": 4,
+          "tests": [
+            {
+              "label": "hit-t4-c0-o16000000",
+              "workload": "hit",
+              "threads": 4,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t16-c0-o16000000",
+              "workload": "hit",
+              "threads": 16,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t8-c0-o16000000",
+              "workload": "hit",
+              "threads": 8,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t1-c0-o16000000",
+              "workload": "hit",
+              "threads": 1,
+              "cache_mib": 0,
+              "operations": 16000000
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "bloom_bits": "10",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "16",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-size-nov30/tools/upstream/db_bench_audit",
+          "sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1"
+        }
+      },
+      {
+        "tag": "route-s22541",
+        "spec": {
+          "stage": "uniform_threads",
+          "engine": "route",
+          "driver": "native",
+          "records": 1000000,
+          "value_bytes": 80,
+          "budget_mib": 256,
+          "load": 22541,
+          "read": 32561,
+          "restart": 4,
+          "tests": [
+            {
+              "label": "hit-t16-c0-o16000000",
+              "workload": "hit",
+              "threads": 16,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t1-c0-o16000000",
+              "workload": "hit",
+              "threads": 1,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t4-c0-o16000000",
+              "workload": "hit",
+              "threads": 4,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t8-c0-o16000000",
+              "workload": "hit",
+              "threads": 8,
+              "cache_mib": 0,
+              "operations": 16000000
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "preload_table_readers": "1",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "gaussdb_num_tables": "0",
+            "epoch_slab": "1",
+            "route_read_table": "1",
+            "bloom_bits": "0",
+            "epoch_non_bottom_stages": "3",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "4",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-restart-candidate/db_bench_audit",
+          "sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586"
+        }
+      },
+      {
+        "tag": "route-s22613",
+        "spec": {
+          "stage": "uniform_threads",
+          "engine": "route",
+          "driver": "native",
+          "records": 1000000,
+          "value_bytes": 80,
+          "budget_mib": 256,
+          "load": 22613,
+          "read": 32603,
+          "restart": 4,
+          "tests": [
+            {
+              "label": "hit-t4-c0-o16000000",
+              "workload": "hit",
+              "threads": 4,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t8-c0-o16000000",
+              "workload": "hit",
+              "threads": 8,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t1-c0-o16000000",
+              "workload": "hit",
+              "threads": 1,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t16-c0-o16000000",
+              "workload": "hit",
+              "threads": 16,
+              "cache_mib": 0,
+              "operations": 16000000
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "preload_table_readers": "1",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "gaussdb_num_tables": "0",
+            "epoch_slab": "1",
+            "route_read_table": "1",
+            "bloom_bits": "0",
+            "epoch_non_bottom_stages": "3",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "4",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-restart-candidate/db_bench_audit",
+          "sha256": "2b7e21caa2d75ddf6c8b40b3c4eef063daf6026bdb245a859ef1d8a910e75586"
+        }
+      },
+      {
+        "tag": "upstream-s22613",
+        "spec": {
+          "stage": "uniform_threads",
+          "engine": "upstream",
+          "driver": "native",
+          "records": 1000000,
+          "value_bytes": 80,
+          "budget_mib": 256,
+          "load": 22613,
+          "read": 32603,
+          "restart": 4,
+          "tests": [
+            {
+              "label": "hit-t8-c0-o16000000",
+              "workload": "hit",
+              "threads": 8,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t16-c0-o16000000",
+              "workload": "hit",
+              "threads": 16,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t4-c0-o16000000",
+              "workload": "hit",
+              "threads": 4,
+              "cache_mib": 0,
+              "operations": 16000000
+            },
+            {
+              "label": "hit-t1-c0-o16000000",
+              "workload": "hit",
+              "threads": 1,
+              "cache_mib": 0,
+              "operations": 16000000
+            }
+          ],
+          "oracle": "build/route-tune-miss/hit_oracle",
+          "base_flags": {
+            "key_size": "32",
+            "value_size": "80",
+            "value_size_distribution_type": "fixed",
+            "compression_type": "none",
+            "disable_wal": "0",
+            "sync": "0",
+            "cache_size": "0",
+            "cache_index_and_filter_blocks": "0",
+            "open_files": "-1",
+            "verify_checksum": "1",
+            "histogram": "1",
+            "statistics": "0",
+            "read_random_exp_range": "0",
+            "reverse_key_bytes": "1",
+            "bloom_bits": "10",
+            "block_size": "4096",
+            "write_buffer_size": "4194304",
+            "target_file_size_base": "4194304",
+            "target_file_size_multiplier": "1",
+            "max_bytes_for_level_base": "16777216",
+            "max_bytes_for_level_multiplier": "4",
+            "level_compaction_dynamic_level_bytes": "0",
+            "max_write_buffer_number": "8",
+            "max_background_jobs": "8",
+            "max_background_compactions": "8",
+            "max_background_flushes": "4",
+            "block_restart_interval": "16",
+            "mmap_read": "1"
+          },
+          "binary": "build/route-size-nov30/tools/upstream/db_bench_audit",
+          "sha256": "367bd21e68c0c0c6575c46e2e43bd8457b36958cbf467f2ff3812182bb9bfbb1"
+        }
+      }
+    ]
+  },
+  "uniform_threads_results": [
+    {
+      "stage": "uniform_threads",
+      "records": 1000000,
+      "value_bytes": 80,
+      "budget_mib": 256,
+      "threads": 1,
+      "workload": "hit",
+      "operations": 16000000,
+      "route_restart": 4,
+      "upstream_restart": 4,
+      "upstream_cache_mib": 0,
+      "pairs": 3,
+      "median_ratio": 1.2667986430088927,
+      "minimum": 1.2349123297112456,
+      "maximum": 1.4245450769367192,
+      "wins": 3,
+      "route_qps": 605622,
+      "upstream_qps": 476348,
+      "route_p99_us": 2.6,
+      "upstream_p99_us": 3.0,
+      "route_sst_bytes": 129391566,
+      "upstream_sst_bytes": 124738549,
+      "route_peak_bytes": 264650752,
+      "upstream_peak_bytes": 233533440,
+      "route_files": 36,
+      "upstream_files": 32
+    },
+    {
+      "stage": "uniform_threads",
+      "records": 1000000,
+      "value_bytes": 80,
+      "budget_mib": 256,
+      "threads": 4,
+      "workload": "hit",
+      "operations": 16000000,
+      "route_restart": 4,
+      "upstream_restart": 4,
+      "upstream_cache_mib": 0,
+      "pairs": 3,
+      "median_ratio": 1.3443155941305251,
+      "minimum": 1.2820899962811454,
+      "maximum": 1.563221461466888,
+      "wins": 3,
+      "route_qps": 2399126,
+      "upstream_qps": 1775014,
+      "route_p99_us": 2.64,
+      "upstream_p99_us": 3.46,
+      "route_sst_bytes": 129391566,
+      "upstream_sst_bytes": 124738549,
+      "route_peak_bytes": 264650752,
+      "upstream_peak_bytes": 233533440,
+      "route_files": 36,
+      "upstream_files": 32
+    },
+    {
+      "stage": "uniform_threads",
+      "records": 1000000,
+      "value_bytes": 80,
+      "budget_mib": 256,
+      "threads": 8,
+      "workload": "hit",
+      "operations": 16000000,
+      "route_restart": 4,
+      "upstream_restart": 4,
+      "upstream_cache_mib": 0,
+      "pairs": 3,
+      "median_ratio": 1.3993945659941311,
+      "minimum": 1.3373422369324588,
+      "maximum": 1.5930771730428794,
+      "wins": 3,
+      "route_qps": 4601979,
+      "upstream_qps": 3288550,
+      "route_p99_us": 2.75,
+      "upstream_p99_us": 3.74,
+      "route_sst_bytes": 129391566,
+      "upstream_sst_bytes": 124738549,
+      "route_peak_bytes": 264650752,
+      "upstream_peak_bytes": 233533440,
+      "route_files": 36,
+      "upstream_files": 32
+    },
+    {
+      "stage": "uniform_threads",
+      "records": 1000000,
+      "value_bytes": 80,
+      "budget_mib": 256,
+      "threads": 16,
+      "workload": "hit",
+      "operations": 16000000,
+      "route_restart": 4,
+      "upstream_restart": 4,
+      "upstream_cache_mib": 0,
+      "pairs": 3,
+      "median_ratio": 1.5048506965675368,
+      "minimum": 1.236264209173793,
+      "maximum": 1.5589070034290178,
+      "wins": 3,
+      "route_qps": 7487170,
+      "upstream_qps": 5060098,
+      "route_p99_us": 2.99,
+      "upstream_p99_us": 4.81,
+      "route_sst_bytes": 129391566,
+      "upstream_sst_bytes": 124738549,
+      "route_peak_bytes": 264650752,
+      "upstream_peak_bytes": 233533440,
+      "route_files": 36,
+      "upstream_files": 32
+    }
+  ]
+}

@@ -1,0 +1,71 @@
+{
+  "le": {
+    "common_sha256": "8d74ed6c9832e79dc4cd7bda20f7243490edd34fd333419f8ee1fe4fc852063b",
+    "flags": [
+      "g++",
+      "-O3",
+      "-march=native",
+      "-DNDEBUG",
+      "-pthread",
+      "-std=c++17",
+      "-DVALUE_BYTES=80",
+      "-DKEY_FORMAT=1"
+    ],
+    "binaries": {
+      "route": {
+        "binary": "04dc68c7e2002275f6754a3c6ede59646ec83d1330afda60b6731afe221e6103",
+        "lib": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024"
+      },
+      "upstream": {
+        "binary": "bb367270af4b5ebdece3d95474d5c7517f2aa2987bf3d2e5ab85a35471e346a7",
+        "lib": "06884c17a5d1da0ec20c00c354a904efdb302cf2a52b50cbfce66254ecb13d7d"
+      }
+    }
+  },
+  "be": {
+    "common_sha256": "e342c09cca425626b19dc0c786f44df0cb4230c4546bce657c4f2e9c8d249b06",
+    "flags": [
+      "g++",
+      "-O3",
+      "-march=native",
+      "-DNDEBUG",
+      "-pthread",
+      "-std=c++17",
+      "-DVALUE_BYTES=80",
+      "-DKEY_FORMAT=2"
+    ],
+    "binaries": {
+      "route": {
+        "binary": "b51d2bfa3769f04ebb13c2efe4ea844d427b7ec6c3b8d97d9271a599e40b45b1",
+        "lib": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024"
+      },
+      "upstream": {
+        "binary": "5ee5b040b80a728c114d00531cb92137b577ee201ae377bac2edf54941d6ecf1",
+        "lib": "06884c17a5d1da0ec20c00c354a904efdb302cf2a52b50cbfce66254ecb13d7d"
+      }
+    }
+  },
+  "tenant": {
+    "common_sha256": "22ac42fdd7bd7a1e47003e7fbe295eced1c602167b7b06752218ed80326a99c5",
+    "flags": [
+      "g++",
+      "-O3",
+      "-march=native",
+      "-DNDEBUG",
+      "-pthread",
+      "-std=c++17",
+      "-DVALUE_BYTES=80",
+      "-DKEY_FORMAT=3"
+    ],
+    "binaries": {
+      "route": {
+        "binary": "ae0dae32a2c686720d59663465369d1f35832df81b02c02060e090e1ffb49b15",
+        "lib": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024"
+      },
+      "upstream": {
+        "binary": "daa57497d36d4ee7b5c20a2f775d2f56521549d4ab653ffa5c9ba5206a7fb9fc",
+        "lib": "06884c17a5d1da0ec20c00c354a904efdb302cf2a52b50cbfce66254ecb13d7d"
+      }
+    }
+  }
+}

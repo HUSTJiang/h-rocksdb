@@ -1,0 +1,15 @@
+--- cursor.cc
++++ ahead.cc
+@@ -215,6 +215,12 @@
+       current_ = current_->older.load(std::memory_order_relaxed);
+       if (!current_ && ++pos_ < heads_.size()) {
+         current_ = heads_[pos_].row;
++        // Sorted heads refer to unrelated arena addresses. Only request
++        // the next cache line when advancing to a distinct key.
++        constexpr size_t kLookahead = 8;
++        if (pos_ + kLookahead < heads_.size()) {
++          PREFETCH(heads_[pos_ + kLookahead].row, 0, 1);
++        }
+       }
+     }
+     void Prev() override {

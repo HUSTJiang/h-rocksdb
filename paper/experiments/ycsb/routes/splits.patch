@@ -1,0 +1,58 @@
+--- a/db/epoch/partition_map.cc
++++ b/db/epoch/partition_map.cc
+@@ -142,13 +142,38 @@
+         "epoch slab: ordered_prefix_bytes too small to split f^H ranges");
+   }
+   out->bottom_splits_.clear();
+-  out->uniform_split_bytes_ = nbytes;
+-  out->bottom_splits_.reserve(fh - 1);
+-  const uint64_t prefix_domain = uint64_t{1} << (8 * nbytes);
+-  for (uint64_t j = 1; j < fh; j++) {
+-    const uint64_t split = static_cast<uint64_t>(
+-        (static_cast<unsigned __int128>(j) * prefix_domain) / fh);
+-    out->bottom_splits_.push_back(EncodeBeBytes(split, nbytes));
++  // Experimental full-key router. The boundary list is encoded into the
++  // existing creation record along with the router identity. Use one set of
++  // keys for point routing, compaction clipping and every stage interval.
++  if (out->route_router_name_ == "OrderedBoundaries.v1") {
++    if (out->mode_ != PathAssignmentMode::kOrderedPrefix ||
++        out->ordered_prefix_bytes_ != 0 ||
++        out->route_router_->overrides_route_assignment()) {
++      return Status::InvalidArgument("ordered full-key boundaries required");
++    }
++    out->uniform_split_bytes_ = 0;
++    Slice bytes(out->route_router_config_);
++    for (uint64_t j = 1; j < fh; ++j) {
++      Slice split;
++      if (!GetLengthPrefixedSlice(&bytes, &split) || split.empty() ||
++          (!out->bottom_splits_.empty() &&
++           split.compare(out->bottom_splits_.back()) <= 0)) {
++        return Status::InvalidArgument("invalid ordered boundary list");
++      }
++      out->bottom_splits_.emplace_back(split.data(), split.size());
++    }
++    if (!bytes.empty()) {
++      return Status::InvalidArgument("excess ordered boundaries");
++    }
++  } else {
++    out->uniform_split_bytes_ = nbytes;
++    out->bottom_splits_.reserve(fh - 1);
++    const uint64_t prefix_domain = uint64_t{1} << (8 * nbytes);
++    for (uint64_t j = 1; j < fh; j++) {
++      const uint64_t split = static_cast<uint64_t>(
++          (static_cast<unsigned __int128>(j) * prefix_domain) / fh);
++      out->bottom_splits_.push_back(EncodeBeBytes(split, nbytes));
++    }
+   }
+ 
+   // Materialize bottom ranges: range 0 = [-inf, S_1), middle ranges, last
+@@ -351,7 +376,8 @@
+     out->route_router_name_.assign(name.data(), name.size());
+     out->route_router_config_.assign(config.data(), config.size());
+   }
+-  if (out->mode_ == PathAssignmentMode::kOrderedPrefix) {
++  if (out->mode_ == PathAssignmentMode::kOrderedPrefix &&
++      out->route_router_name_ != "OrderedBoundaries.v1") {
+     for (uint32_t nb = 1; nb <= 8 && out->uniform_split_bytes_ == 0;
+          ++nb) {
+       bool uniform = true;

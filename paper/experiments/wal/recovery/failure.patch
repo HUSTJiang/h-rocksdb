@@ -1,0 +1,82 @@
+--- a/db/epoch/epoch_new_path_test.cc
++++ b/db/epoch/epoch_new_path_test.cc
+@@ -292,13 +292,12 @@
+   db->reset(raw);
+ }
+ 
+-// Inject at the filesystem interface actually used by the MANIFEST writer,
+-// rather than changing a VersionSet/preflight Status. SST/WAL writes delegate.
++// Inject at the filesystem interface used by MANIFEST writes and WAL creation.
+ class ManifestFaultFS : public FileSystemWrapper {
+  public:
+   enum class Fault {
+     kNone, kAppend, kSync, kSyncedButError,
+-    kCurrentRename, kCurrentRenamedButError
++    kCurrentRename, kCurrentRenamedButError, kCreateWal
+   };
+   ManifestFaultFS() : FileSystemWrapper(FileSystem::Default()) {}
+   const char* Name() const override { return "ManifestFaultFS"; }
+@@ -323,6 +322,10 @@
+   IOStatus NewWritableFile(const std::string& path, const FileOptions& options,
+                           std::unique_ptr<FSWritableFile>* result,
+                           IODebugContext* dbg) override {
++    if (path.size() > 4 && path.compare(path.size() - 4, 4, ".log") == 0 &&
++        Consume(Fault::kCreateWal)) {
++      return IOStatus::IOError("WAL creation filesystem fault");
++    }
+     IOStatus status = target()->NewWritableFile(path, options, result, dbg);
+     const auto slash = path.find_last_of('/');
+     if (status.ok() && path.compare(slash == std::string::npos ? 0 : slash + 1,
+@@ -2329,8 +2332,8 @@
+ // A single unflushed WAL spans several memtables when reopened with a
+ // smaller buffer. Each spill has its own point files and possibly a tombstone
+ // file. Check both the installed view and the next MANIFEST-only recovery.
+-TEST(EpochNewPathTest, WalRecoveryPreservesEveryFlushInReplayOrder) {
+-  const auto path = TestPath("wal_multi_spill");
++void CheckReplaySpills(bool fail_open) {
++  const auto path = TestPath(fail_open ? "wal_spill_retry" : "wal_multi_spill");
+   Options options = EpochOptions();
+   options.write_buffer_size = 8U << 20;
+   options.avoid_flush_during_shutdown = true;
+@@ -2357,11 +2360,25 @@
+     ASSERT_OK(db->Put(write, key(i), payload(i)));
+   }
+   ASSERT_OK(db->FlushWAL(true));
+-  ASSERT_EQ(0U, EpochImpl(db.get())->epoch_engine()->GetMetrics().flush_build_count);
++  const auto* engine_before = EpochImpl(db.get())->epoch_engine();
++  ASSERT_EQ(0U, engine_before->GetMetrics().flush_build_count);
+   db.reset();
+ 
+   options.create_if_missing = false;
+   options.write_buffer_size = 128U << 10;
++  if (fail_open) {
++    // Fail between replay and the recovery MANIFEST commit. No pending
++    // output marker may access DBImpl after the failed open destroys it.
++    auto fs = std::make_shared<ManifestFaultFS>();
++    auto env = NewCompositeEnv(fs);
++    Options fault_options = options;
++    fault_options.env = env.get();
++    fs->Arm(ManifestFaultFS::Fault::kCreateWal, {});
++    raw = nullptr;
++    ASSERT_TRUE(OpenEpochDB(fault_options, path, &raw).IsIOError());
++    ASSERT_EQ(nullptr, raw);
++    ASSERT_EQ(1U, fs->failures());
++  }
+   for (int pass = 0; pass < 2; ++pass) {
+     SCOPED_TRACE(pass);
+     ASSERT_OK(OpenEpochDB(options, path, &raw));
+@@ -2384,6 +2401,14 @@
+   ASSERT_OK(DestroyDB(path, options));
+ }
+ 
++TEST(EpochNewPathTest, WalRecoveryPreservesEveryFlushInReplayOrder) {
++  CheckReplaySpills(false);
++}
++
++TEST(EpochNewPathTest, WalRecoveryPreservesEveryFlushAcrossOpenFailure) {
++  CheckReplaySpills(true);
++}
++
+ TEST(EpochNewPathTest, ReopenAfterDeleteRange) {
+   const std::string path = TestPath("reopen_range"); std::unique_ptr<DB> db; OpenFresh(path, &db);
+   ASSERT_OK(db->Put(WriteOptions(), "a", "1")); ASSERT_OK(db->Put(WriteOptions(), "z", "2")); ASSERT_OK(db->Flush(FlushOptions()));

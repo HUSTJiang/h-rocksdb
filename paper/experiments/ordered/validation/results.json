@@ -1,0 +1,50 @@
+{
+  "inputs": {
+    "ordered/validation/iterate.cc": "b05f8610d389476896b57a851e5b009a80dc32fba50ad51bab59b52cc3881d87",
+    "writers/validation/check.cc": "d940c3d2fde678cd602a1ee94fbfe31a243d1aac77f8246c6f5d519e2acd38e3",
+    "ordered/validation/verify.py": "513da6dccd162ca0517fe1307a1b912807544aad8c31a7bc956b5dd28cfda990",
+    "ordered/ordered.patch": "51d313dce98ee41d5cb03fa035fde0e595296b653887d07323605a10fbb10d8c",
+    "writers/validation/validation.json": "a59587da266bed874d360b2854bd1b69b4eea6e379e012a652afa1b4aa81dac8",
+    "point/adapter.h": "5c0a97781e6621c05ef9e08806710622f67f48a1dbf830f038485a6696cdce33",
+    "ycsb/compiler.json": "591775ae5c6c2a4f8ea2d45cae7d675e9d88d7f7951a7cd748503626f8221f23"
+  },
+  "adapter": "70f4ac831bcfd4a76f8ec126bababdee32eb96e094a3c3a1eefa844216dabfcc",
+  "arms": [
+    {
+      "name": "hash",
+      "library": "56136a7543aab40052dbe725b697f970b0a733c32710344cc1926a10b05bf7ea",
+      "programs": {
+        "iteration": {
+          "executable": "669af2fd3d5e4cedfb69a127921b171f0b591f65b5dfb8119186b53b8fce5619",
+          "stdout": "PASS tables=12 entries=3560 iterators=72 walks=96 seeks=128592 prev_seeks=128592 checks=798380\n",
+          "stderr": "PREV active=117823 frozen=117457\n",
+          "status": 0
+        },
+        "versions": {
+          "executable": "610612e851a7c1155c3e9e8f18c071efeaa1538ee65b27606d6db0d70445d2e0",
+          "stdout": "PASS puts=2348 deletes=583 snapshots=2 gets=17808 snapshot_gets=10464 scans=34 rows=14197 drains=6 opens=4\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=hash concurrent=0 yield=100\nrepresentation=HashLinkListRepFactory whole_transform=1\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=hash concurrent=0 yield=100\nrepresentation=HashLinkListRepFactory whole_transform=1\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=hash concurrent=0 yield=100\nrepresentation=HashLinkListRepFactory whole_transform=1\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=hash concurrent=0 yield=100\nrepresentation=HashLinkListRepFactory whole_transform=1\n",
+          "status": 0
+        }
+      }
+    },
+    {
+      "name": "sorted",
+      "library": "1146c7cfb8cb1e36c9d501a78a78fba69a1318b4e7cde9a844d96761d86eae8d",
+      "programs": {
+        "iteration": {
+          "executable": "1b44e0c57e5e6551b34766bffb9869c8d658ae168f79f6016d4511d15fe465ab",
+          "stdout": "PASS tables=12 entries=3560 iterators=72 walks=96 seeks=128592 prev_seeks=128592 checks=798380\n",
+          "stderr": "PREV active=117497 frozen=0\n",
+          "status": 0
+        },
+        "versions": {
+          "executable": "319d0bc53c2a3ee89ab418386b379e97f1e7e735f89ad662c695210b2947c14b",
+          "stdout": "PASS puts=2348 deletes=583 snapshots=2 gets=17808 snapshot_gets=10464 scans=34 rows=14197 drains=6 opens=4\n",
+          "stderr": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=hash concurrent=0 yield=100\nrepresentation=HashLinkListRepFactory whole_transform=1\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=hash concurrent=0 yield=100\nrepresentation=HashLinkListRepFactory whole_transform=1\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=hash concurrent=0 yield=100\nrepresentation=HashLinkListRepFactory whole_transform=1\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\ntrial=both block=1024 restart=4 bloom=1 pipe=0\npolicy=hash concurrent=0 yield=100\nrepresentation=HashLinkListRepFactory whole_transform=1\n",
+          "status": 0
+        }
+      }
+    }
+  ]
+}

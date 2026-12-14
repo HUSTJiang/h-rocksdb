@@ -1,0 +1,30 @@
+{
+  "ownership.cc": "16e5fa40fbbbee38934cf59dfaf2272cf383bc62956051f0111043b3ad9b508a",
+  "test.py": "30f0077dd9f9805f0341e7100cc1c45b057c33330a8ef106a31cc4c722be6d18",
+  "versions": {
+    "copy": {
+      "library": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024",
+      "binary": "ec3af13d34bcb966ca8b5fd6b381280a8121ff38eacd9648a03c3a18308e02e8",
+      "mmap": "mmap passed 4096 snapshot reads, 16384 latest reads, retained value after close and reopen, and CRC rejection\n",
+      "buffered": "buffered passed 4096 snapshot reads, 16384 latest reads, retained value after close and reopen, and CRC rejection\n"
+    },
+    "borrow": {
+      "library": "757d6d51934b2b9366319b5677b021ed16115fef2fdf612db5030d828cd0ac62",
+      "binary": "cf9b9f2ff599b6dd9e9d985dc29d11d7ba5a4c7aa73475eea3b37b8801cb54ff",
+      "mmap": "mmap passed 4096 snapshot reads, 16384 latest reads, retained value after close and reopen, and CRC rejection\n",
+      "buffered": "buffered passed 4096 snapshot reads, 16384 latest reads, retained value after close and reopen, and CRC rejection\n"
+    },
+    "copy-audit": {
+      "library": "29eb159f2621b838d99109dbee40ec8161e71ac4b3a3f8d57957829c3e6eb90b",
+      "binary": "7d6d3b96bc066910cb34ba67102e662fdda8e79962670cacf3dc3ce2ad34f253",
+      "mmap": "mmap passed 4096 snapshot reads, 16384 latest reads, retained value after close and reopen, and CRC rejection\nFRAME_CENSUS total=8194 bytes=33921688 mapped=8194 mapped_bytes=33921688 borrowed=0 borrowed_bytes=0 verify=8194\n",
+      "buffered": "buffered passed 4096 snapshot reads, 16384 latest reads, retained value after close and reopen, and CRC rejection\nFRAME_CENSUS total=8194 bytes=33921688 mapped=0 mapped_bytes=0 borrowed=0 borrowed_bytes=0 verify=8194\n"
+    },
+    "borrow-audit": {
+      "library": "2c0ffd72186e0822c596988171faf6962b1b5bc0e092a657455b823a3a2c2dec",
+      "binary": "32f527dc439c8bf6b447f1430f29526a78dbd23060f518d5c37861b31337f3a4",
+      "mmap": "mmap passed 4096 snapshot reads, 16384 latest reads, retained value after close and reopen, and CRC rejection\nFRAME_CENSUS total=8194 bytes=33921688 mapped=8194 mapped_bytes=33921688 borrowed=8194 borrowed_bytes=33921688 verify=8194\n",
+      "buffered": "buffered passed 4096 snapshot reads, 16384 latest reads, retained value after close and reopen, and CRC rejection\nFRAME_CENSUS total=8194 bytes=33921688 mapped=0 mapped_bytes=0 borrowed=0 borrowed_bytes=0 verify=8194\n"
+    }
+  }
+}

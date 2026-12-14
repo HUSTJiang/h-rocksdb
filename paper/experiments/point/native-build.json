@@ -1,0 +1,92 @@
+{
+  "compiler": "c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "compile_args": [
+    "/usr/bin/c++",
+    "-DGFLAGS=1",
+    "-DGFLAGS_IS_A_DLL=0",
+    "-DHAVE_PCLMUL",
+    "-DHAVE_SSE42",
+    "-DOS_LINUX",
+    "-DROCKSDB_FALLOCATE_PRESENT",
+    "-DROCKSDB_LIB_IO_POSIX",
+    "-DROCKSDB_MALLOC_USABLE_SIZE",
+    "-DROCKSDB_NO_DYNAMIC_EXTENSION",
+    "-DROCKSDB_PLATFORM_POSIX",
+    "-DROCKSDB_PTHREAD_ADAPTIVE_MUTEX",
+    "-DROCKSDB_RANGESYNC_PRESENT",
+    "-DROCKSDB_SCHED_GETCPU_PRESENT",
+    "-I${EXACT_SOURCE_ROOT}",
+    "-I${EXACT_SOURCE_ROOT}/include",
+    "-isystem",
+    "${EXACT_SOURCE_ROOT}/third-party/gtest-1.8.1/fused-src",
+    "-W",
+    "-Wextra",
+    "-Wall",
+    "-pthread",
+    "-Wsign-compare",
+    "-Wshadow",
+    "-Wno-unused-parameter",
+    "-Wno-unused-variable",
+    "-Woverloaded-virtual",
+    "-Wnon-virtual-dtor",
+    "-Wno-missing-field-initializers",
+    "-Wno-strict-aliasing",
+    "-Wno-invalid-offsetof",
+    "-Wno-redundant-move",
+    "-Wno-error=redundant-move",
+    "-Wno-error=format",
+    "-Wno-error=shadow",
+    "-Wno-sign-compare",
+    "-Wno-unused-but-set-variable",
+    "-Wno-error=maybe-uninitialized",
+    "-Wno-error=reorder",
+    "-Wno-error=attributes",
+    "-fno-omit-frame-pointer",
+    "-momit-leaf-frame-pointer",
+    "-march=native",
+    "-Werror",
+    "-fno-builtin-memcmp",
+    "-O3",
+    "-DNDEBUG",
+    "-fno-rtti",
+    "-o",
+    "${OBJECT}",
+    "-c",
+    "${SOURCE}"
+  ],
+  "link_args": [
+    "/usr/bin/c++",
+    "-pthread",
+    "-o",
+    "${EXE}",
+    "${OBJECTS}",
+    "${ENGINE_ARCHIVE}",
+    "-lgflags"
+  ],
+  "sources": {
+    "route": {
+      "unpatched_tool_sha256": "67b1608804e9eaf8fbdd305c1f7015929da2f8f8f5ec833a8db243fc1e051fae",
+      "audited_tool_sha256": "196dc7f289b567ffd3a6bfb8db9644ca31d43662abd66774f69687cb40b8fbae"
+    },
+    "upstream": {
+      "unpatched_tool_sha256": "5f15d8347ea950c05ce1fc140db5692eb272dff2e830cf1780bcf9759c9e8c05",
+      "audited_tool_sha256": "a01fa4281cface77c51092821711f7016854631c32e90bef08b7a8e7f8fe806a"
+    },
+    "baseline_route": {
+      "unpatched_tool_sha256": "a0b038c9c4007ab07544c88e049714d69478fb3621a47840f615fc915f224893",
+      "audited_tool_sha256": "3cc73af3e183c7982604181d474472b6b194c6ac538d43cf5d783ff9a55f35b4"
+    }
+  },
+  "checked_api_trace": {
+    "seed": 7,
+    "paper_read_seed": 17,
+    "num": 4096,
+    "key": 16,
+    "value": 64,
+    "sha256_key_value_by_put": "e9c572b8b512d672d161efd1815e296f489a72be9a4b9f227e5b75ba3f01e23f",
+    "sha256_key_by_get": "cbe628ab2b0b91d345e6a61b1bd231bb31cf3f0fdd17588169a6b2cb2d52fed1",
+    "command": "python3 verify_trace.py",
+    "route_cf": 1,
+    "upstream_cf": 0
+  }
+}

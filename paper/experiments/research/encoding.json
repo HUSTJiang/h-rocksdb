@@ -1,0 +1,19 @@
+{
+  "binary": "af2ee32d0a5f5c4f2be7d3522d82ad38eb9de1a07155b0d19db813a29d49f1d6",
+  "compiler": "13.3.0",
+  "flags": [
+    "-std=c++17",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-pthread",
+    "-fno-rtti",
+    "-DROCKSDB_PLATFORM_POSIX",
+    "-DROCKSDB_LIB_IO_POSIX",
+    "-DOS_LINUX"
+  ],
+  "library": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024",
+  "source": "8733b8fa1c73a2b495eb4bba2e74cbe908ab58a562235f28efd67287e659ea10",
+  "table": "fb585e7ea1dbc5f6dca1b2a65228d80523109fdd58c092fdd53b8b3eec36970c"
+}

@@ -1,0 +1,11 @@
+--- a/msstz.c
++++ b/msstz.c
+@@ -389,7 +389,7 @@
+     const u64 t0 = time_nsec();
+ 
+     const struct t_build_cfg cfg = {.seq = seq, .run = run,
+-      .max_pages = z->cfg.max_pages, .del = split, .ckeys = z->cfg.ckeys};
++      .max_pages = z->cfg.max_pages, .del = split, .ckeys = z->cfg.ckeys, .bt_bloom = z->cfg.bt_bloom, .leaf_bloom = z->cfg.leaf_bloom};
+     const u64 sizex = vzfs->t_build_at(z->dfd, miter, &cfg, NULL, kz);
+     // TODO: what if it generates multiple runs?
+     const u64 dt = time_diff_nsec(t0);

@@ -1,0 +1,34 @@
+{
+  "80": {
+    "client_flags": [
+      "g++",
+      "-std=c++17",
+      "-O3",
+      "-march=native",
+      "-DNDEBUG",
+      "-pthread",
+      "-DVALUE_BYTES=80"
+    ],
+    "common_sha256": "32a79e7f227bae2e9f979a92cb9658e72ece17340952504edc584ed9df226494",
+    "binaries": {
+      "route": "c76f394449f1428df53bd6278ef13657c1865afcba5c24ca0cd9e62822bdcff5",
+      "upstream": "db231b73e948a53e3a7686131757bcff0b557ec1259de98a26f7a26009c02c7c"
+    }
+  },
+  "256": {
+    "client_flags": [
+      "g++",
+      "-std=c++17",
+      "-O3",
+      "-march=native",
+      "-DNDEBUG",
+      "-pthread",
+      "-DVALUE_BYTES=256"
+    ],
+    "common_sha256": "1919b30ccc898902c0968d8a89ac2d342e8a2c4dd7463727f7cb0bb4b9a71bf0",
+    "binaries": {
+      "route": "39c8dd3dc7d3dd8b8a85b3655a0bb3fef3a28f7ae9e62be6c86ef681e56b8d8a",
+      "upstream": "d24d35991b0998fdcbb169e9116c1e287770fc0c810982134ead301fb96dfd41"
+    }
+  }
+}

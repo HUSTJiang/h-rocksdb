@@ -1,0 +1,54 @@
+--- a/db/epoch/epoch_engine.cc
++++ b/db/epoch/epoch_engine.cc
+@@ -3,6 +3,9 @@
+ // RouteReadTable SSTs and immutable read-source proofs share Version lifetime.
+ 
+ #include "db/epoch/epoch_engine.h"
++
++// Only changed between trials when all worker threads have joined.
++bool route_resume_proven_owner = false;
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -2283,6 +2286,7 @@
+     }
+     bool skip_upper = false;
+     uint64_t already_probed = 0;
++    size_t prefix_checked = 0;
+     if (test_use_read_source_ && read_source) {
+       const auto probe = read_source->LookupIdentity(
+           read_source->requires_identity() ?
+@@ -2303,11 +2307,13 @@
+         s = lookup(probe.file_number, true);
+         if (!s.ok()) return s;
+         if (st.Terminal()) return FinishGet(&st);
+-        already_probed = probe.file_number;
+-        // The proven singleton was the entire upper set. A negative reader
+-        // result has already checked its point/range evidence; walking every
+-        // level just to skip this same file repeats route and list lookups.
+-        skip_upper = read_source->singleton();
++        if (route_resume_proven_owner) {
++          prefix_checked = static_cast<size_t>(probe.canonical_position) + 1;
++          skip_upper = prefix_checked == read_source->canonical_sources();
++        } else {
++          already_probed = probe.file_number;
++          skip_upper = read_source->singleton();
++        }
+       }
+       if (probe.branch != ReadSourceProjection::Branch::kCleanMiss &&
+           probe.branch != ReadSourceProjection::Branch::kProven)
+@@ -2319,7 +2325,13 @@
+       for (uint32_t level = 0; level < snap->num_levels(); ++level) {
+         const auto& files =
+             snap->PartitionFiles(level, snap->PathPartition(route, level));
+-        for (auto it = files.rbegin(); it != files.rend(); ++it) {
++        if (prefix_checked >= files.size()) {
++          prefix_checked -= files.size();
++          continue;
++        }
++        auto it = files.rbegin() + prefix_checked;
++        prefix_checked = 0;
++        for (; it != files.rend(); ++it) {
+           if (it->file_number == already_probed) continue;
+           SampledAdd(metrics_.get_fallback_sst_probes);
+           if constexpr (trace_enabled) ++trace->upper_attempts;

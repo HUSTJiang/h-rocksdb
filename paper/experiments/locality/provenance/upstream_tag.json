@@ -1,0 +1,24 @@
+{
+  "node_id": "TA_kwDOAGnPe9oAKDcwODgyYjMyODliNzI4ZDAyMDgzYjEzZDljMzE0NGQ2ZTIzN2Y1Yjg",
+  "sha": "70882b3289b728d02083b13d9c3144d6e237f5b8",
+  "url": "https://api.github.com/repos/meta/rocksdb/git/tags/70882b3289b728d02083b13d9c3144d6e237f5b8",
+  "tagger": {
+    "name": "Levi Tamasi",
+    "email": "ltamasi@fb.com",
+    "date": "2023-04-20T21:55:51Z"
+  },
+  "object": {
+    "sha": "6a436150417120a3f9732d65a2a5c2b8d19b60fc",
+    "type": "commit",
+    "url": "https://api.github.com/repos/meta/rocksdb/git/commits/6a436150417120a3f9732d65a2a5c2b8d19b60fc"
+  },
+  "tag": "v8.1.1",
+  "message": "Tag v8.1.1 for public release\n",
+  "verification": {
+    "verified": false,
+    "reason": "unsigned",
+    "signature": null,
+    "payload": null,
+    "verified_at": null
+  }
+}

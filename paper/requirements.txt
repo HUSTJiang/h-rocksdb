@@ -1,0 +1,7 @@
+# Versions used for figure comparisons and the two clean PDF builds
+matplotlib==3.11.2
+numpy==2.5.5
+fonttools==4.69.1
+pypdf==7.3.1
+pypdfium2==5.15.2
+Pillow==13.0.0

@@ -1,0 +1,115 @@
+--- a/versioned_hash_memtable.cc
++++ b/versioned_hash_memtable.cc
+@@ -97,16 +97,13 @@
+ class Rep final : public MemTableRep {
+   struct Revision {
+     std::atomic<Revision*> older{nullptr};
++    // Only heads participate in the bucket's collision chain. Keep old
++    // links valid for readers that acquired a head before replacement.
++    std::atomic<Revision*> next_key{nullptr};
+     const char* data() const { return reinterpret_cast<const char*>(this + 1); }
+   };
+ 
+-  struct Group {
+-    Group(Revision* r, Group* n) : first(r), next(n) {}
+-    std::atomic<Revision*> first;
+-    Group* const next;
+-  };
+-
+-  using Bucket = std::atomic<Group*>;
++  using Bucket = std::atomic<Revision*>;
+   const KeyComparator& cmp_;
+   const size_t buckets_;
+   Bucket* const heads_;
+@@ -118,16 +115,22 @@
+     return n < 128 ? Slice(p + 1, n - 8)
+                    : ExtractUserKey(GetLengthPrefixedSlice(p));
+   }
++  // CompareKeySeq, used by MemTable::KeyComparator, ignores the type
++  // byte. The full user keys have already compared equal.
++  static uint64_t Sequence(const Revision* p) {
++    const Slice internal = GetLengthPrefixedSlice(p->data());
++    return GetInternalKeySeqno(internal);
++  }
+   Bucket& Index(const Slice& key) const {
+     return heads_[GetSliceHash64(key) & (buckets_ - 1)];
+   }
+   Revision* SeekVersion(const Slice& internal) const {
+     const Slice user = ExtractUserKey(internal);
+-    for (auto* g = Index(user).load(std::memory_order_acquire); g;
+-         g = g->next) {
+-      auto* p = g->first.load(std::memory_order_acquire);
++    for (auto* p = Index(user).load(std::memory_order_acquire); p;
++         p = p->next_key.load(std::memory_order_acquire)) {
+       if (User(p->data()) != user) continue;
+-      while (p && cmp_(p->data(), internal) < 0) {
++      const uint64_t seq = GetInternalKeySeqno(internal);
++      while (p && Sequence(p) > seq) {
+         p = p->older.load(std::memory_order_acquire);
+       }
+       return p;
+@@ -161,8 +164,8 @@
+       heads.reserve(rep.distinct_.load(std::memory_order_relaxed));
+       for (size_t i = 0; i < rep.buckets_; ++i) {
+         auto* g = rep.heads_[i].load(std::memory_order_acquire);
+-        for (; g; g = g->next) {
+-          heads.emplace_back(g->first.load(std::memory_order_acquire));
++        for (; g; g = g->next_key.load(std::memory_order_acquire)) {
++          heads.emplace_back(g);
+         }
+       }
+       Sort(
+@@ -213,33 +216,41 @@
+     return p;
+   }
+   void Insert(KeyHandle h) override {
+-    // One writer owns the bucket chains. Publish a fully initialized
+-    // revision or group once. Readers hold the arena alive and acquire
+-    // each mutable link before they inspect the record it names.
++    // Publish exactly one initially unreachable row. The bucket links
++    // enumerate distinct keys. The older links enumerate a single key.
+     auto* row = static_cast<Revision*>(h);
+     const auto user = User(row->data());
+     auto& bucket = Index(user);
+     auto* first = bucket.load(std::memory_order_relaxed);
+     count_.store(count_.load(std::memory_order_relaxed) + 1,
+                  std::memory_order_relaxed);
+-    for (auto* g = first; g; g = g->next) {
+-      auto* link = &g->first;
+-      auto* cur = link->load(std::memory_order_relaxed);
+-      if (User(cur->data()) != user) continue;
+-      // Normal serial writes prepend. Replay can supply an older version.
+-      while (cur && cmp_(cur->data(), row->data()) < 0) {
++    auto* link = &bucket;
++    for (auto* head = first; head;
++         head = link->load(std::memory_order_relaxed)) {
++      if (User(head->data()) != user) {
++        link = &head->next_key;
++        continue;
++      }
++      // The latest version inherits the old head's successor. Older
++      // revisions inserted during replay never enter the bucket chain.
++      auto* cur = head;
++      const auto seq = Sequence(row);
++      while (cur && Sequence(cur) > seq) {
+         link = &cur->older;
+         cur = link->load(std::memory_order_relaxed);
+       }
++      if (cur == head) {
++        row->next_key.store(head->next_key.load(std::memory_order_relaxed),
++                            std::memory_order_relaxed);
++      }
+       row->older.store(cur, std::memory_order_relaxed);
+       link->store(row, std::memory_order_release);
+       return;
+     }
+-    auto* g =
+-        new (allocator_->AllocateAligned(sizeof(Group))) Group(row, first);
+     distinct_.store(distinct_.load(std::memory_order_relaxed) + 1,
+                     std::memory_order_relaxed);
+-    bucket.store(g, std::memory_order_release);
++    row->next_key.store(first, std::memory_order_relaxed);
++    bucket.store(row, std::memory_order_release);
+   }
+   bool Contains(const char* key) const override {
+     auto* p = SeekVersion(GetLengthPrefixedSlice(key));

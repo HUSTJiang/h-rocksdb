@@ -1,0 +1,84 @@
+diff --git a/table/epoch_slab/read_source_projection.cc b/table/epoch_slab/read_source_projection.cc
+index a6b3846..c462066 100644
+--- a/table/epoch_slab/read_source_projection.cc
++++ b/table/epoch_slab/read_source_projection.cc
+@@ -349,14 +349,29 @@ uint32_t ReadPackedClasses::Owner(uint32_t class_id) const {
+ }
+ uint32_t ReadPackedClasses::Remap(uint32_t class_id, uint32_t handle,
+                                  const std::vector<uint8_t>& accepted) {
+-  assert(handle && handle <= Mask(options_.handle_bits));
++  assert(handle);
++  return RewriteOwner(class_id, handle, accepted);
++}
++uint32_t ReadPackedClasses::RewriteOwner(
++    uint32_t class_id, uint32_t replacement,
++    const std::vector<uint8_t>& accepted) {
++  assert(replacement <= Mask(options_.handle_bits));
+   OwnerPosition position;
+   const uint32_t old = LocateOwner(class_id, &position);
+   if (!old || old >= accepted.size() || !accepted[old]) return 0;
+-  if (position.stash != SIZE_MAX)
+-    stash_[position.stash].handle = handle;
+-  else
+-    WriteSlot(position.bucket, position.slot, position.tag, handle);
++  if (position.stash == SIZE_MAX) {
++    WriteSlot(position.bucket, position.slot, replacement ? position.tag : 0,
++              replacement);
++  } else if (replacement) {
++    stash_[position.stash].handle = replacement;
++  } else {
++    stash_[position.stash] = stash_.back();
++    stash_.pop_back();
++  }
++  if (!replacement) {
++    assert(entries_ > 0);
++    --entries_;
++  }
+   return old;
+ }
+ ReadPackedClasses::Probe ReadPackedClasses::Lookup(uint32_t class_id) const {
+@@ -978,13 +993,24 @@ Status ReadSourceProjectionEditor::Compact(
+       return status;
+     }
+   }
+-  // Input capsules cover every class still owned by a consumed source,
+-  // including entries omitted by tombstone GC. Convert these to markers before
+-  // reusing local source codes. This is O(input evidence), not an O(route
+-  // capacity) catalog renumbering on every small compaction.
++  // For a certified suffix, a remaining input owner rules out the
++  // entire retained prefix. All outputs have already claimed their classes,
++  // and no older upper file survives. An intervening flush owns its class
++  // under a different code and therefore fails the same conditional update.
++  // Otherwise an unvisited file might still carry an alias. Keep a marker.
++  const bool erase = preserve && !ended && image_->point_complete_ &&
++                     image_->classes_.available() &&
++                     !image_->classes_.has_dirty() &&
++                     std::all_of(input_handles.begin(), input_handles.end(),
++                                 [&](uint32_t handle) {
++                                   return image_->sources_[handle - 2].flags &
++                                          kProven;
++                                 });
++  // Walk only the input evidence, including identities omitted by GC.
++  // Missing evidence disables the entire projection below.
+   for (const auto& input : consumed) {
+     status = VisitEvidence(scope, input, [&](uint32_t class_id) {
+-      image_->classes_.Remap(class_id, 1, accepted);
++      image_->classes_.RewriteOwner(class_id, erase ? 0 : 1, accepted);
+     });
+     if (!status.ok()) {
+       LosePointCoverage();
+diff --git a/table/epoch_slab/read_source_projection.h b/table/epoch_slab/read_source_projection.h
+index de0fd7d..5a4aad5 100644
+--- a/table/epoch_slab/read_source_projection.h
++++ b/table/epoch_slab/read_source_projection.h
+@@ -141,6 +141,10 @@ class ReadPackedClasses {
+   const std::shared_ptr<ReadProjectionArena>& arena() const { return arena_; }
+ 
+  private:
++  friend class ReadSourceProjectionEditor;
++  // Only the editor can prove absence and supply zero as a replacement.
++  uint32_t RewriteOwner(uint32_t class_id, uint32_t replacement,
++                        const std::vector<uint8_t>& accepted);
+   struct OwnerPosition {
+     uint32_t bucket = 0;
+     uint32_t slot = 0;

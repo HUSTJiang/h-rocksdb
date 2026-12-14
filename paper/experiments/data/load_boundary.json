@@ -1,0 +1,61 @@
+{
+  "date": "2026-12-01",
+  "purpose": "Single-load resource-limit observation",
+  "records": 8000000,
+  "key_bytes": 32,
+  "value_bytes": 80,
+  "load_seed": 2711,
+  "read_seed": 2801,
+  "memory_limit_bytes": 268435456,
+  "swap_limit_bytes": 0,
+  "route": {
+    "phase": "load.log",
+    "systemd_unit": "run-r028518d9da374504be9fa0f1d8a22b67.scope",
+    "systemd_result": "oom-kill",
+    "events": {
+      "oom_kill": 1
+    },
+    "events_oom_kill_is_lower_bound": true,
+    "last": {
+      "memory.current": 268169216,
+      "memory.peak": 268435456,
+      "memory.swap.current": 0,
+      "anon": 223047680,
+      "file": 38895616,
+      "pgmajfault": 273525,
+      "oom": 0,
+      "oom_kill": 0
+    }
+  },
+  "route_systemd": {
+    "Result": "oom-kill",
+    "MemoryMax": "268435456",
+    "MemorySwapMax": "0",
+    "InvocationID": "eea203474bdb4e80a043fb086a443b75"
+  },
+  "upstream": {
+    "scope": {
+      "events": {
+        "low": "0",
+        "high": "0",
+        "max": "293259",
+        "oom": "0",
+        "oom_kill": "0",
+        "oom_group_kill": "0"
+      },
+      "last": {
+        "memory.current": 261681152,
+        "memory.peak": 268435456,
+        "memory.swap.current": 0,
+        "anon": 8032256,
+        "file": 249675776,
+        "pgmajfault": 18275129,
+        "oom": 0,
+        "oom_kill": 0
+      }
+    },
+    "sst_bytes_after_load": 988522248,
+    "load_s": 26.57065185898682
+  },
+  "paired_read_rate": null
+}

@@ -1,0 +1,35 @@
+--- a/versioned_hash_memtable.cc
++++ b/versioned_hash_memtable.cc
+@@ -118,6 +118,12 @@
+     return n < 128 ? Slice(p + 1, n - 8)
+                    : ExtractUserKey(GetLengthPrefixedSlice(p));
+   }
++  // CompareKeySeq, used by MemTable::KeyComparator, ignores the type
++  // byte. The full user keys have already compared equal.
++  static uint64_t Sequence(const Revision* p) {
++    const Slice internal = GetLengthPrefixedSlice(p->data());
++    return GetInternalKeySeqno(internal);
++  }
+   Bucket& Index(const Slice& key) const {
+     return heads_[GetSliceHash64(key) & (buckets_ - 1)];
+   }
+@@ -127,7 +133,8 @@
+          g = g->next) {
+       auto* p = g->first.load(std::memory_order_acquire);
+       if (User(p->data()) != user) continue;
+-      while (p && cmp_(p->data(), internal) < 0) {
++      const uint64_t seq = GetInternalKeySeqno(internal);
++      while (p && Sequence(p) > seq) {
+         p = p->older.load(std::memory_order_acquire);
+       }
+       return p;
+@@ -227,7 +234,8 @@
+       auto* cur = link->load(std::memory_order_relaxed);
+       if (User(cur->data()) != user) continue;
+       // Normal serial writes prepend. Replay can supply an older version.
+-      while (cur && cmp_(cur->data(), row->data()) < 0) {
++      const auto seq = Sequence(row);
++      while (cur && Sequence(cur) > seq) {
+         link = &cur->older;
+         cur = link->load(std::memory_order_relaxed);
+       }

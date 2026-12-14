@@ -1,0 +1,7 @@
+fixture,file,runs,keys,tags,dbits
+remix-7307-hit,1305.remix,5,1000000,1,0
+remix-7307-miss,1305.remix,5,1000000,1,0
+remix-7321-hit,1305.remix,5,1000000,1,0
+remix-7321-miss,1305.remix,5,1000000,1,0
+remix-7331-hit,1305.remix,5,1000000,1,0
+remix-7331-miss,1305.remix,5,1000000,1,0

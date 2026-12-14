@@ -1,0 +1,482 @@
+[
+  {
+    "engine": "route",
+    "binary": "route_candidate",
+    "cache": 0,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "2f493b0a4c05426bd15012d3a423f79554b0ddc66d0792e7cd54c1f35907b62c",
+    "tests": [
+      [
+        "C",
+        8,
+        56360960,
+        131
+      ]
+    ],
+    "load": 731,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-route-c0-r4-m1-C-131"
+  },
+  {
+    "engine": "upstream",
+    "binary": "upstream",
+    "cache": 64,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "04dfa286b813453a24ec6eec8ae2b0b68011d9f0aa968f837d0f15372ae60f59",
+    "tests": [
+      [
+        "C",
+        8,
+        56360960,
+        131
+      ]
+    ],
+    "load": 731,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-upstream-c64-r4-m1-C-131"
+  },
+  {
+    "engine": "upstream",
+    "binary": "upstream",
+    "cache": 0,
+    "restart": 16,
+    "block": 4096,
+    "sha256": "04dfa286b813453a24ec6eec8ae2b0b68011d9f0aa968f837d0f15372ae60f59",
+    "tests": [
+      [
+        "B",
+        8,
+        44892160,
+        131
+      ]
+    ],
+    "load": 731,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-upstream-c0-r16-m1-B-131"
+  },
+  {
+    "engine": "route",
+    "binary": "route_candidate",
+    "cache": 0,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "2f493b0a4c05426bd15012d3a423f79554b0ddc66d0792e7cd54c1f35907b62c",
+    "tests": [
+      [
+        "B",
+        8,
+        44892160,
+        131
+      ]
+    ],
+    "load": 731,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-route-c0-r4-m1-B-131"
+  },
+  {
+    "engine": "route",
+    "binary": "route_candidate",
+    "cache": 0,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "2f493b0a4c05426bd15012d3a423f79554b0ddc66d0792e7cd54c1f35907b62c",
+    "tests": [
+      [
+        "A",
+        8,
+        13762560,
+        131
+      ]
+    ],
+    "load": 731,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-route-c0-r4-m1-A-131"
+  },
+  {
+    "engine": "upstream",
+    "binary": "upstream",
+    "cache": 64,
+    "restart": 16,
+    "block": 4096,
+    "sha256": "04dfa286b813453a24ec6eec8ae2b0b68011d9f0aa968f837d0f15372ae60f59",
+    "tests": [
+      [
+        "A",
+        8,
+        13762560,
+        131
+      ]
+    ],
+    "load": 731,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-upstream-c64-r16-m1-A-131"
+  },
+  {
+    "engine": "upstream",
+    "binary": "upstream",
+    "cache": 64,
+    "restart": 16,
+    "block": 4096,
+    "sha256": "04dfa286b813453a24ec6eec8ae2b0b68011d9f0aa968f837d0f15372ae60f59",
+    "tests": [
+      [
+        "A",
+        8,
+        13762560,
+        173
+      ]
+    ],
+    "load": 773,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-upstream-c64-r16-m1-A-173"
+  },
+  {
+    "engine": "route",
+    "binary": "route_candidate",
+    "cache": 0,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "2f493b0a4c05426bd15012d3a423f79554b0ddc66d0792e7cd54c1f35907b62c",
+    "tests": [
+      [
+        "A",
+        8,
+        13762560,
+        173
+      ]
+    ],
+    "load": 773,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-route-c0-r4-m1-A-173"
+  },
+  {
+    "engine": "route",
+    "binary": "route_candidate",
+    "cache": 0,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "2f493b0a4c05426bd15012d3a423f79554b0ddc66d0792e7cd54c1f35907b62c",
+    "tests": [
+      [
+        "B",
+        8,
+        44892160,
+        173
+      ]
+    ],
+    "load": 773,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-route-c0-r4-m1-B-173"
+  },
+  {
+    "engine": "upstream",
+    "binary": "upstream",
+    "cache": 0,
+    "restart": 16,
+    "block": 4096,
+    "sha256": "04dfa286b813453a24ec6eec8ae2b0b68011d9f0aa968f837d0f15372ae60f59",
+    "tests": [
+      [
+        "B",
+        8,
+        44892160,
+        173
+      ]
+    ],
+    "load": 773,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-upstream-c0-r16-m1-B-173"
+  },
+  {
+    "engine": "upstream",
+    "binary": "upstream",
+    "cache": 64,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "04dfa286b813453a24ec6eec8ae2b0b68011d9f0aa968f837d0f15372ae60f59",
+    "tests": [
+      [
+        "C",
+        8,
+        56360960,
+        173
+      ]
+    ],
+    "load": 773,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-upstream-c64-r4-m1-C-173"
+  },
+  {
+    "engine": "route",
+    "binary": "route_candidate",
+    "cache": 0,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "2f493b0a4c05426bd15012d3a423f79554b0ddc66d0792e7cd54c1f35907b62c",
+    "tests": [
+      [
+        "C",
+        8,
+        56360960,
+        173
+      ]
+    ],
+    "load": 773,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-route-c0-r4-m1-C-173"
+  },
+  {
+    "engine": "route",
+    "binary": "route_candidate",
+    "cache": 0,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "2f493b0a4c05426bd15012d3a423f79554b0ddc66d0792e7cd54c1f35907b62c",
+    "tests": [
+      [
+        "C",
+        8,
+        56360960,
+        211
+      ]
+    ],
+    "load": 811,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-route-c0-r4-m1-C-211"
+  },
+  {
+    "engine": "upstream",
+    "binary": "upstream",
+    "cache": 64,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "04dfa286b813453a24ec6eec8ae2b0b68011d9f0aa968f837d0f15372ae60f59",
+    "tests": [
+      [
+        "C",
+        8,
+        56360960,
+        211
+      ]
+    ],
+    "load": 811,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-upstream-c64-r4-m1-C-211"
+  },
+  {
+    "engine": "upstream",
+    "binary": "upstream",
+    "cache": 0,
+    "restart": 16,
+    "block": 4096,
+    "sha256": "04dfa286b813453a24ec6eec8ae2b0b68011d9f0aa968f837d0f15372ae60f59",
+    "tests": [
+      [
+        "B",
+        8,
+        44892160,
+        211
+      ]
+    ],
+    "load": 811,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-upstream-c0-r16-m1-B-211"
+  },
+  {
+    "engine": "route",
+    "binary": "route_candidate",
+    "cache": 0,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "2f493b0a4c05426bd15012d3a423f79554b0ddc66d0792e7cd54c1f35907b62c",
+    "tests": [
+      [
+        "B",
+        8,
+        44892160,
+        211
+      ]
+    ],
+    "load": 811,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-route-c0-r4-m1-B-211"
+  },
+  {
+    "engine": "route",
+    "binary": "route_candidate",
+    "cache": 0,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "2f493b0a4c05426bd15012d3a423f79554b0ddc66d0792e7cd54c1f35907b62c",
+    "tests": [
+      [
+        "A",
+        8,
+        13762560,
+        211
+      ]
+    ],
+    "load": 811,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-route-c0-r4-m1-A-211"
+  },
+  {
+    "engine": "upstream",
+    "binary": "upstream",
+    "cache": 64,
+    "restart": 16,
+    "block": 4096,
+    "sha256": "04dfa286b813453a24ec6eec8ae2b0b68011d9f0aa968f837d0f15372ae60f59",
+    "tests": [
+      [
+        "A",
+        8,
+        13762560,
+        211
+      ]
+    ],
+    "load": 811,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "final-upstream-c64-r16-m1-A-211"
+  },
+  {
+    "engine": "route",
+    "binary": "r2/route",
+    "cache": 0,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "c782727c55fe1a71f06c450143ebe098a9fe9b8694320e5846a66658e91e9475",
+    "tests": [
+      [
+        "C",
+        8,
+        56360960,
+        401
+      ]
+    ],
+    "load": 1401,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "s401-route-r4"
+  },
+  {
+    "engine": "upstream",
+    "binary": "r2/upstream",
+    "cache": 64,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "c92d7d236ddcb0e3506f5da414a2431d95271f1d3549c5c001eb8cc18cd57802",
+    "tests": [
+      [
+        "C",
+        8,
+        56360960,
+        401
+      ]
+    ],
+    "load": 1401,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "s401-upstream-r4"
+  },
+  {
+    "engine": "route",
+    "binary": "r2/route",
+    "cache": 0,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "c782727c55fe1a71f06c450143ebe098a9fe9b8694320e5846a66658e91e9475",
+    "tests": [
+      [
+        "C",
+        8,
+        56360960,
+        443
+      ]
+    ],
+    "load": 1443,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "s443-route-r4"
+  },
+  {
+    "engine": "upstream",
+    "binary": "r2/upstream",
+    "cache": 64,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "c92d7d236ddcb0e3506f5da414a2431d95271f1d3549c5c001eb8cc18cd57802",
+    "tests": [
+      [
+        "C",
+        8,
+        56360960,
+        443
+      ]
+    ],
+    "load": 1443,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "s443-upstream-r4"
+  },
+  {
+    "engine": "route",
+    "binary": "r2/route",
+    "cache": 0,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "c782727c55fe1a71f06c450143ebe098a9fe9b8694320e5846a66658e91e9475",
+    "tests": [
+      [
+        "C",
+        8,
+        56360960,
+        487
+      ]
+    ],
+    "load": 1487,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "s487-route-r4"
+  },
+  {
+    "engine": "upstream",
+    "binary": "r2/upstream",
+    "cache": 64,
+    "restart": 4,
+    "block": 4096,
+    "sha256": "c92d7d236ddcb0e3506f5da414a2431d95271f1d3549c5c001eb8cc18cd57802",
+    "tests": [
+      [
+        "C",
+        8,
+        56360960,
+        487
+      ]
+    ],
+    "load": 1487,
+    "warm": 1048576,
+    "mmap": 1,
+    "id": "s487-upstream-r4"
+  }
+]

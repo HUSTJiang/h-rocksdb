@@ -1,0 +1,13 @@
+# Experiment digests cover the original bytes, including mixed CSV line endings.
+experiments/** -text
+*.csv whitespace=cr-at-eol
+
+# Preserve patch context, upstream workloads and unedited replay records.
+*.patch whitespace=-blank-at-eol
+*.spec whitespace=-blank-at-eol
+experiments/arce/preflight/same_files.log whitespace=-blank-at-eol
+
+# These are supplied TeX files and exported vector graphics.
+acmart.cls whitespace=-blank-at-eol
+ACM-Reference-Format.bst whitespace=-blank-at-eol
+figures/*.svg whitespace=-blank-at-eol

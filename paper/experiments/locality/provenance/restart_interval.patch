@@ -1,0 +1,122 @@
+--- a/include/rocksdb/route_read_table.h
++++ b/include/rocksdb/route_read_table.h
+@@ -122,5 +122,9 @@
+ };
+ 
+ TableFactory* NewRouteReadTableFactory(const RouteReadTableOptions& options);
++// DATA restart offsets are self-describing in each block. The interval controls
++// new output files only and is safe to change when reopening an existing DB.
++TableFactory* NewRouteReadTableFactory(const RouteReadTableOptions& options,
++                                       int block_restart_interval);
+ 
+ }  // namespace ROCKSDB_NAMESPACE
+--- a/table/epoch_slab/read_table.cc
++++ b/table/epoch_slab/read_table.cc
+@@ -482,18 +482,20 @@
+ class RouteBuilder final : public TableBuilder {
+  public:
+   RouteBuilder(const TableBuilderOptions& b, const RouteReadTableOptions& o,
+-               WritableFileWriter* file)
++               WritableFileWriter* file, int block_restart_interval)
+       : options_(o),
+         ioptions_(b.ioptions),
+         comparator_(b.internal_comparator),
+         file_(file),
+         directory_(comparator_.user_comparator()),
+-        data_(16),
++        data_(std::max(1, block_restart_interval)),
+         ranges_(1),
+         compression_(b.compression_type),
+         compression_options_(b.compression_opts),
+         compression_context_(compression_) {
+     status_ = ValidateOptions(o, comparator_.user_comparator());
++    if (block_restart_interval <= 0)
++      status_ = Status::InvalidArgument("Route block_restart_interval must be positive");
+     if (b.ioptions.merge_operator || b.compression_opts.max_dict_bytes != 0 ||
+         b.compression_opts.parallel_threads > 1) {
+       status_ = Status::NotSupported(
+@@ -1439,7 +1441,8 @@
+ 
+ class RouteFactory final : public TableFactory {
+  public:
+-  explicit RouteFactory(RouteReadTableOptions o) : options_(std::move(o)) {
++  RouteFactory(RouteReadTableOptions o, int block_restart_interval)
++      : options_(std::move(o)), encoding_{block_restart_interval} {
+     DisableCaches();
+     static const std::unordered_map<std::string, OptionTypeInfo> types = {
+         {"block_size",
+@@ -1474,6 +1477,11 @@
+              {0, OptionType::kUInt64T, OptionVerificationType::kNormal,
+               OptionTypeFlags::kNone})}};
+     RegisterOptions(&options_, &types);
++    static const std::unordered_map<std::string, OptionTypeInfo> encoding_types = {
++        {"block_restart_interval",
++         {offsetof(EncodingOptions, block_restart_interval), OptionType::kInt,
++          OptionVerificationType::kNormal, OptionTypeFlags::kNone}}};
++    RegisterOptions("RouteDataEncoding", &encoding_, &encoding_types);
+   }
+   const char* Name() const override { return "RouteReadTable"; }
+   Status PrepareOptions(const ConfigOptions& config) override {
+@@ -1482,11 +1490,15 @@
+   }
+   Status ValidateOptions(const DBOptions&,
+                          const ColumnFamilyOptions& cf) const override {
++    if (encoding_.block_restart_interval <= 0)
++      return Status::InvalidArgument("Route block_restart_interval must be positive");
+     return epoch::ValidateOptions(options_, cf.comparator);
+   }
+   std::string GetPrintableOptions() const override {
+     return "  Route DATA block cache: disabled (forced)\n"
+-           "  Native filter/index: disabled (forced)\n";
++           "  Native filter/index: disabled (forced)\n"
++           "  Route DATA block_restart_interval: " +
++           std::to_string(encoding_.block_restart_interval) + "\n";
+   }
+   using TableFactory::NewTableReader;
+   Status NewTableReader(const ReadOptions& ro, const TableReaderOptions& r,
+@@ -1500,7 +1512,7 @@
+   }
+   TableBuilder* NewTableBuilder(const TableBuilderOptions& b,
+                                 WritableFileWriter* file) const override {
+-    return new RouteBuilder(b, options_, file);
++    return new RouteBuilder(b, options_, file, encoding_.block_restart_interval);
+   }
+   bool IsDeleteRangeSupported() const override { return true; }
+ 
+@@ -1532,7 +1544,11 @@
+     options_.cache_index_and_filter_blocks = false;
+   }
+ 
++  struct EncodingOptions {
++    int block_restart_interval;
++  };
+   RouteReadTableOptions options_;
++  EncodingOptions encoding_;
+ };
+ }  // namespace
+ 
+@@ -1646,7 +1662,12 @@
+ }  // namespace epoch
+ 
+ TableFactory* NewRouteReadTableFactory(const RouteReadTableOptions& options) {
+-  return new epoch::RouteFactory(options);
++  return NewRouteReadTableFactory(options, 16);
++}
++
++TableFactory* NewRouteReadTableFactory(const RouteReadTableOptions& options,
++                                       int block_restart_interval) {
++  return new epoch::RouteFactory(options, block_restart_interval);
+ }
+ uint32_t RouteReadDataBlockCounter::ThreadSlot() {
+   static std::atomic<uint32_t> next{0};
+--- a/tools/db_bench_tool.cc
++++ b/tools/db_bench_tool.cc
+@@ -5276,7 +5276,7 @@
+       for (auto& key : table_options.hash_keys) key = random_hash_keys();
+       route_read_counters_ = std::make_shared<RouteReadTableCounters>();
+       table_options.counters = route_read_counters_;
+-      opts->table_factory.reset(NewRouteReadTableFactory(table_options));
++      opts->table_factory.reset(NewRouteReadTableFactory(table_options, FLAGS_block_restart_interval));
+     }
+ 
+     // Configure Epoch-Slab before InitializeOptionsGeneral().  That helper

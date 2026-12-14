@@ -1,0 +1,927 @@
+{
+  "reason": "The original client retained its reference while waiting on a striped lock. This can block quiescence needed by compaction. The stalled RemixDB A client was stopped after its log stopped advancing. The first four B windows use the superseded client. All five arms and the corrected-client preflight are excluded from the reported results. Every formal arm was scheduled again from an empty directory.",
+  "protocol": {
+    "registered_utc": "2026-12-12T05:09:22.469391+00:00",
+    "settings": {
+      "records": 1000000,
+      "warm": 1048576,
+      "ops": {
+        "B": 8388608,
+        "A": 4194304
+      },
+      "threads": 8,
+      "fixed_warm_seed": 11,
+      "cache_mib": 0,
+      "restart_rocks": 4,
+      "restart_route": 4,
+      "budget_mib": 256,
+      "swap_mib": 0,
+      "cpus": "0-15"
+    },
+    "cells": [
+      {
+        "tag": "B-14009-route",
+        "engine": "route",
+        "workload": "B",
+        "load": 14009,
+        "read": 18013,
+        "position": 1,
+        "ops": 8388608
+      },
+      {
+        "tag": "B-14009-upstream",
+        "engine": "upstream",
+        "workload": "B",
+        "load": 14009,
+        "read": 18013,
+        "position": 2,
+        "ops": 8388608
+      },
+      {
+        "tag": "B-14009-disco",
+        "engine": "disco",
+        "workload": "B",
+        "load": 14009,
+        "read": 18013,
+        "position": 3,
+        "ops": 8388608
+      },
+      {
+        "tag": "B-14009-remix",
+        "engine": "remix",
+        "workload": "B",
+        "load": 14009,
+        "read": 18013,
+        "position": 4,
+        "ops": 8388608
+      },
+      {
+        "tag": "A-14009-remix",
+        "engine": "remix",
+        "workload": "A",
+        "load": 14009,
+        "read": 18013,
+        "position": 1,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14009-disco",
+        "engine": "disco",
+        "workload": "A",
+        "load": 14009,
+        "read": 18013,
+        "position": 2,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14009-upstream",
+        "engine": "upstream",
+        "workload": "A",
+        "load": 14009,
+        "read": 18013,
+        "position": 3,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14009-route",
+        "engine": "route",
+        "workload": "A",
+        "load": 14009,
+        "read": 18013,
+        "position": 4,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14033-route",
+        "engine": "route",
+        "workload": "A",
+        "load": 14033,
+        "read": 18043,
+        "position": 1,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14033-remix",
+        "engine": "remix",
+        "workload": "A",
+        "load": 14033,
+        "read": 18043,
+        "position": 2,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14033-disco",
+        "engine": "disco",
+        "workload": "A",
+        "load": 14033,
+        "read": 18043,
+        "position": 3,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14033-upstream",
+        "engine": "upstream",
+        "workload": "A",
+        "load": 14033,
+        "read": 18043,
+        "position": 4,
+        "ops": 4194304
+      },
+      {
+        "tag": "B-14033-upstream",
+        "engine": "upstream",
+        "workload": "B",
+        "load": 14033,
+        "read": 18043,
+        "position": 1,
+        "ops": 8388608
+      },
+      {
+        "tag": "B-14033-disco",
+        "engine": "disco",
+        "workload": "B",
+        "load": 14033,
+        "read": 18043,
+        "position": 2,
+        "ops": 8388608
+      },
+      {
+        "tag": "B-14033-remix",
+        "engine": "remix",
+        "workload": "B",
+        "load": 14033,
+        "read": 18043,
+        "position": 3,
+        "ops": 8388608
+      },
+      {
+        "tag": "B-14033-route",
+        "engine": "route",
+        "workload": "B",
+        "load": 14033,
+        "read": 18043,
+        "position": 4,
+        "ops": 8388608
+      },
+      {
+        "tag": "B-14071-disco",
+        "engine": "disco",
+        "workload": "B",
+        "load": 14071,
+        "read": 18077,
+        "position": 1,
+        "ops": 8388608
+      },
+      {
+        "tag": "B-14071-remix",
+        "engine": "remix",
+        "workload": "B",
+        "load": 14071,
+        "read": 18077,
+        "position": 2,
+        "ops": 8388608
+      },
+      {
+        "tag": "B-14071-route",
+        "engine": "route",
+        "workload": "B",
+        "load": 14071,
+        "read": 18077,
+        "position": 3,
+        "ops": 8388608
+      },
+      {
+        "tag": "B-14071-upstream",
+        "engine": "upstream",
+        "workload": "B",
+        "load": 14071,
+        "read": 18077,
+        "position": 4,
+        "ops": 8388608
+      },
+      {
+        "tag": "A-14071-upstream",
+        "engine": "upstream",
+        "workload": "A",
+        "load": 14071,
+        "read": 18077,
+        "position": 1,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14071-route",
+        "engine": "route",
+        "workload": "A",
+        "load": 14071,
+        "read": 18077,
+        "position": 2,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14071-remix",
+        "engine": "remix",
+        "workload": "A",
+        "load": 14071,
+        "read": 18077,
+        "position": 3,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14071-disco",
+        "engine": "disco",
+        "workload": "A",
+        "load": 14071,
+        "read": 18077,
+        "position": 4,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14099-disco",
+        "engine": "disco",
+        "workload": "A",
+        "load": 14099,
+        "read": 18119,
+        "position": 1,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14099-upstream",
+        "engine": "upstream",
+        "workload": "A",
+        "load": 14099,
+        "read": 18119,
+        "position": 2,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14099-route",
+        "engine": "route",
+        "workload": "A",
+        "load": 14099,
+        "read": 18119,
+        "position": 3,
+        "ops": 4194304
+      },
+      {
+        "tag": "A-14099-remix",
+        "engine": "remix",
+        "workload": "A",
+        "load": 14099,
+        "read": 18119,
+        "position": 4,
+        "ops": 4194304
+      },
+      {
+        "tag": "B-14099-remix",
+        "engine": "remix",
+        "workload": "B",
+        "load": 14099,
+        "read": 18119,
+        "position": 1,
+        "ops": 8388608
+      },
+      {
+        "tag": "B-14099-route",
+        "engine": "route",
+        "workload": "B",
+        "load": 14099,
+        "read": 18119,
+        "position": 2,
+        "ops": 8388608
+      },
+      {
+        "tag": "B-14099-upstream",
+        "engine": "upstream",
+        "workload": "B",
+        "load": 14099,
+        "read": 18119,
+        "position": 3,
+        "ops": 8388608
+      },
+      {
+        "tag": "B-14099-disco",
+        "engine": "disco",
+        "workload": "B",
+        "load": 14099,
+        "read": 18119,
+        "position": 4,
+        "ops": 8388608
+      }
+    ],
+    "environment": {
+      "E2_DISCO_CACHE": "0",
+      "REMIX_CACHE_MIB": "0",
+      "E2_DISCO_BLOOM": "0"
+    },
+    "runner_sha256": "cf7261d31fcd1b6e1de98399dd38cadb3d0ace2bd03bb0484df84f24cafb9595",
+    "common_sha256": "d847370e585cd9ba8316fd561a2fabd843cc2baf4bfcc8e962d9e21e2949cbb9",
+    "specs": {
+      "C": "4e49831d364f32dab4d04010e86b7ce17a88d6a3246da9495aeb395d6f2c3d76",
+      "B": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+      "A": "ff6346d61dba7e4b7e78af80eb14214f74cb482c5ee01be297bc7fabcf72a888"
+    },
+    "build": {
+      "loaded_with": {
+        "ycsb": "785b78126f609a224bc8132450fd172f9d6c9978",
+        "peer": {
+          "author_commit": "a2c6e0fa6c1c2ab12c590a5dceef98265d3006b6",
+          "adapter_sha256": "68374faf75d75d5bf81a515b4ee492ec768c86197e8026c91ce65c0dcd8246a7",
+          "client_sha256": "42241f7d72a9ec5637b4cf896af7898d77405db88886ae088f1cfb9ddf6c4b6f",
+          "table_bloom_variant": false,
+          "library_sha256": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+          "disco_sha256": "21513eaa795a3fea472c495d0edc2eec112032d5f9bace94b982a733d948a952",
+          "remix_sha256": "1fca686c40f105c2a93f4597ba6da7af40d0449a7d52a043990d8923abfc3e58"
+        },
+        "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+        "libraries": {
+          "route": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024",
+          "upstream": "06884c17a5d1da0ec20c00c354a904efdb302cf2a52b50cbfce66254ecb13d7d"
+        },
+        "files": {
+          "common.o": "42241f7d72a9ec5637b4cf896af7898d77405db88886ae088f1cfb9ddf6c4b6f",
+          "disco.so": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+          "rocks_adapter.cc": "fec1bb9ad7cc272baba6d9bf96c7996c3df70201ee811d8f01bb7777a31be59a",
+          "disco_get": "21513eaa795a3fea472c495d0edc2eec112032d5f9bace94b982a733d948a952",
+          "remix_get": "1fca686c40f105c2a93f4597ba6da7af40d0449a7d52a043990d8923abfc3e58",
+          "route_get": "7025ca51f0ac27871b83a03f12bd96928e67fc538678d69389cb7915a5f7fa8c",
+          "upstream_get": "15111c947ab53aabb967e849075bdc3075a6e019b394721abf5de1b394fb6bf1"
+        },
+        "sources": {
+          "peers/client.cc": "8e54cb9f3eb22be8a8a8ce6e7603717c787cfd3eb11f71b87cfd3376068489bc",
+          "peers/build.py": "6888e3e86323dc4c5d701fd8936dabbde689b3840d6996e46c747b82bc9a82d0",
+          "point/adapter.h": "5c0a97781e6621c05ef9e08806710622f67f48a1dbf830f038485a6696cdce33",
+          "point/rocks_adapter.cc": "2a9e48c417fab02a098d2d80fc684385dd8b075682a4e62dd5a7d61615e7e269",
+          "point/disco_adapter.c": "68374faf75d75d5bf81a515b4ee492ec768c86197e8026c91ce65c0dcd8246a7",
+          "point/remix_open.c": "bce88e715b69c9c747e33cda901fe24dc3b08e37138361d3cab7a1b9f0dd41e6",
+          "point/link_remix.py": "c36e72b5800e5ec12b1b9d28e6169ddb90f2454309a1e3e1c4f087d509cd062a",
+          "ycsb/compact/workloadc.spec": "4e49831d364f32dab4d04010e86b7ce17a88d6a3246da9495aeb395d6f2c3d76",
+          "ycsb/compact/core.patch": "82f41185a39b5dcd7a1df9d4e22cc1efcb1f141268187e39d1422a31b2f37eda",
+          "ycsb/compiler.json": "591775ae5c6c2a4f8ea2d45cae7d675e9d88d7f7951a7cd748503626f8221f23"
+        }
+      },
+      "adapter_inputs": {
+        "route.o": "c5e8abe191db2d7c55ef1df8683e4a1668cfa49979ead587b2f526a14f61e9e2",
+        "upstream.o": "2f171e8fa8320be00360b65c3669baeaee72c6fe50de5a43a2377fff611d3546",
+        "remix_open.o": "8cafdd8b5a3a273331f5e836d44bf04c6f5cc06b8d846bc93c14ae2b87c9a7fb",
+        "disco.so": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+        "core_workload.o": "802b841fbf0ed64fab9759e8cd193fa35f8d147ddbef58244d70ca12b1d0c5b1"
+      },
+      "sources": {
+        "client.cc": "8c2efcb4a969737dbe2408d0d79c2e089bc7d433a7f0f971ed86c254ed4214cc",
+        "build.py": "3afc25c61c51df34fd8ec963cbed0c993a60548637cba5d05a2df79cb39255e1"
+      },
+      "files": {
+        "common.o": "b6e1d94a390aa5d465c41dfee48ed9cfa040761a5f13068a406cacedac7394c3",
+        "disco_mix": "5bcbb1a1aae4123ddb5a56fa08437c49348007eb01b9ac77a926d7b04ddee430",
+        "remix_mix": "4212b6c2ba5b69b713213f74f8769df099b4efac3f4a5bb2c47d39045f98ab46",
+        "route_mix": "1b3d119f584f7ae032649c2ba5c0d9630ede9ea00604c5c89091c21af087287f",
+        "upstream_mix": "7e3eb86bf6bcaa65dfb6274537921df2ab0253094a73321ff23dd73460c1f18f"
+      }
+    }
+  },
+  "attempts": [
+    {
+      "cell": {
+        "tag": "B-14009-route",
+        "engine": "route",
+        "workload": "B",
+        "load": 14009,
+        "read": 18013,
+        "position": 1,
+        "ops": 8388608
+      },
+      "logs": {
+        "load": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\noracle=13532037597664185659 rows=1000000\n",
+        "run": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nE2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\noracle=13532037597664185659 rows=1000000\nwarm reads=1048576 writes=0 ns=307769681 drained_ns=307769793\nwarm worker=0 reads=131072 writes=0 digest=4389635560918336643 overlap=0\nwarm worker=1 reads=131072 writes=0 digest=5624531186113412739 overlap=0\nwarm worker=2 reads=131072 writes=0 digest=10300703451499099523 overlap=0\nwarm worker=3 reads=131072 writes=0 digest=6961379280982520195 overlap=0\nwarm worker=4 reads=131072 writes=0 digest=17942729783455112835 overlap=0\nwarm worker=5 reads=131072 writes=0 digest=15795922982073817731 overlap=0\nwarm worker=6 reads=131072 writes=0 digest=11177059359313984899 overlap=0\nwarm worker=7 reads=131072 writes=0 digest=12657961315103764611 overlap=0\ntimed reads=7969967 writes=418641 ns=2603323032 drained_ns=2626400588\ntimed worker=0 reads=996341 writes=52235 digest=1289172206330244191 overlap=8483\ntimed worker=1 reads=996054 writes=52522 digest=13145516892036369205 overlap=8678\ntimed worker=2 reads=996334 writes=52242 digest=12714022987204252203 overlap=8823\ntimed worker=3 reads=996252 writes=52324 digest=3620965951126427051 overlap=8649\ntimed worker=4 reads=995857 writes=52719 digest=10208339614125104700 overlap=8511\ntimed worker=5 reads=996505 writes=52071 digest=12371907996159105142 overlap=8926\ntimed worker=6 reads=996334 writes=52242 digest=9957549152119204789 overlap=8704\ntimed worker=7 reads=996290 writes=52286 digest=10244991687842285674 overlap=8664\nread histogram 1:1021050 2:3419159 3:1526110 4:1698948 5:263369 6:15741 7:7367 8:4562 9:5021 10:3646 11:1510 12:564 13:355 14:266 15:354 16:315 17:129 18:195 19:202 20:335 21:239 22:72 23:10 24:12 25:26 26:21 27:27 28:26 29:16 30:11 31:9 32:11 33:6 34:7 35:11 36:5 37:7 38:3 39:6 40:3 41:4 42:4 43:7 44:6 45:2 46:4 47:3 48:3 49:3 50:5 51:1 52:1 53:4 54:6 55:1 56:3 57:2 58:2 59:1 60:3 61:2 62:4 63:2 64:3 65:2 66:1 67:1 68:1 69:1 70:3 71:1 73:1 74:1 76:1 77:4 78:3 79:1 80:1 82:4 84:2 86:1 87:3 89:2 90:2 92:1 93:1 94:2 95:2 96:1 97:1 98:4 99:1 100:5 101:1 102:1 103:1 104:1 105:1 106:3 107:1 108:3 109:3 110:1 111:2 113:2 114:2 115:4 116:1 117:2 118:2 119:1 120:1 122:3 123:2 124:3 125:1 126:2 127:1 128:1 130:1 142:1 147:1 152:1 153:1 155:1 157:1 161:1 165:2 168:1 172:1 175:1 176:2 178:1 181:3 182:2 187:1 189:1 190:2 191:1 193:1 194:1 196:2 201:1 202:1 203:3 204:1 206:1 209:2 211:1 213:1 215:1 216:1 217:1 218:2 219:1 221:3 224:1 225:1 226:1 232:1 236:1 237:1 242:1 250:1 1121:1 1158:1 1190:1 1372:1 1773:1 1802:1 1818:1\nwrite histogram 4:758 5:11998 6:73957 7:74685 8:52700 9:44059 10:40962 11:35427 12:24365 13:13480 14:8836 15:7198 16:6472 17:5638 18:4703 19:3566 20:2537 21:1689 22:1207 23:906 24:654 25:494 26:387 27:291 28:214 29:187 30:145 31:110 32:94 33:69 34:75 35:45 36:53 37:43 38:29 39:24 40:27 41:28 42:20 43:13 44:17 45:8 46:9 47:12 48:17 49:11 50:7 51:13 52:14 53:10 54:19 55:8 56:5 57:10 58:15 59:7 60:13 61:7 62:17 63:7 64:6 65:13 66:10 67:3 68:9 69:4 70:7 71:3 72:5 73:2 74:5 75:3 77:2 78:2 79:2 80:1 81:1 82:1 83:4 84:1 85:1 88:2 99:1 100:1 101:1 104:1 112:1 114:1 115:1 116:1 119:2 126:1 128:1 134:1 140:1 142:1 143:1 144:1 153:1 154:1 155:1 156:1 158:2 162:1 163:1 164:1 165:1 167:3 172:1 173:1 176:1 179:1 184:1 185:2 187:1 189:2 192:1 193:1 194:1 198:1 203:1 206:2 211:1 217:1 219:1 221:1 223:1 224:3 225:1 227:3 228:2 229:2 232:2 233:1 235:1 236:1 237:4 238:1 239:1 241:1 242:1 243:2 244:4 245:1 247:2 248:1 249:3 251:1 255:2 257:1 259:1 260:5 261:3 262:1 263:2 266:1 267:1 268:1 269:2 270:2 271:2 272:4 274:2 275:2 276:1 277:1 279:2 281:1 282:1 283:2 284:2 285:2 286:1 289:2 290:1 291:2 292:1 294:1 295:1 296:1 297:3 301:1 303:2 304:1 305:1 306:1 307:1 309:1 310:1 313:1 317:1 322:1 1571:1 1681:1 1697:1 1739:1 1744:1 1751:2 1757:1 1766:1 1772:1 1773:1 1804:1 1817:1 1824:1 1859:1 1892:1 1896:1 1897:1 1999:1 2000:5\nverified=1000000\n"
+      },
+      "statuses": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 244301824,
+          "log_sha256": "3ddde5ff3db85af202efcc73b2130f388128d1f26ad6be6f284c45290c327d30"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 251125760,
+          "log_sha256": "9a0fb1009727d3f8b8b62559b17f77ae4525d71d062569254cf32885ea642cd8"
+        }
+      },
+      "completion": {
+        "cell": {
+          "tag": "B-14009-route",
+          "engine": "route",
+          "workload": "B",
+          "load": 14009,
+          "read": 18013,
+          "position": 1,
+          "ops": 8388608
+        },
+        "oracle": "13532037597664185659",
+        "metadata": {
+          "load": {
+            "status": 0,
+            "memory_events": {
+              "low": "0",
+              "high": "0",
+              "max": "0",
+              "oom": "0",
+              "oom_kill": "0",
+              "oom_group_kill": "0"
+            },
+            "peak": 244301824,
+            "log_sha256": "3ddde5ff3db85af202efcc73b2130f388128d1f26ad6be6f284c45290c327d30",
+            "inventory_sha256": "45c6b673a1196d2f3caf580af68c270d7cf2a915267fc3f3c12d40714b7f0d0c",
+            "immutable_bytes": 129397550
+          },
+          "run": {
+            "status": 0,
+            "memory_events": {
+              "low": "0",
+              "high": "0",
+              "max": "0",
+              "oom": "0",
+              "oom_kill": "0",
+              "oom_group_kill": "0"
+            },
+            "peak": 251125760,
+            "log_sha256": "9a0fb1009727d3f8b8b62559b17f77ae4525d71d062569254cf32885ea642cd8",
+            "inventory_sha256": "c9d7c9fe87efdc43d2016432415913da3d87ad6e8ce41db52b5e7afb94ee2e99",
+            "immutable_bytes": 144926931
+          }
+        }
+      }
+    },
+    {
+      "cell": {
+        "tag": "B-14009-upstream",
+        "engine": "upstream",
+        "workload": "B",
+        "load": 14009,
+        "read": 18013,
+        "position": 2,
+        "ops": 8388608
+      },
+      "logs": {
+        "load": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\noracle=13532037597664185659 rows=1000000\n",
+        "run": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nE2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\noracle=13532037597664185659 rows=1000000\nwarm reads=1048576 writes=0 ns=453253639 drained_ns=453253795\nwarm worker=0 reads=131072 writes=0 digest=4389635560918336643 overlap=0\nwarm worker=1 reads=131072 writes=0 digest=5624531186113412739 overlap=0\nwarm worker=2 reads=131072 writes=0 digest=10300703451499099523 overlap=0\nwarm worker=3 reads=131072 writes=0 digest=6961379280982520195 overlap=0\nwarm worker=4 reads=131072 writes=0 digest=17942729783455112835 overlap=0\nwarm worker=5 reads=131072 writes=0 digest=15795922982073817731 overlap=0\nwarm worker=6 reads=131072 writes=0 digest=11177059359313984899 overlap=0\nwarm worker=7 reads=131072 writes=0 digest=12657961315103764611 overlap=0\ntimed reads=7969967 writes=418641 ns=3098211371 drained_ns=3254986270\ntimed worker=0 reads=996341 writes=52235 digest=1289172206330244191 overlap=7284\ntimed worker=1 reads=996054 writes=52522 digest=13145516892036369205 overlap=7185\ntimed worker=2 reads=996334 writes=52242 digest=12714022987204252203 overlap=7237\ntimed worker=3 reads=996252 writes=52324 digest=3620965951126427051 overlap=7232\ntimed worker=4 reads=995857 writes=52719 digest=10208339614125104700 overlap=7227\ntimed worker=5 reads=996505 writes=52071 digest=12371907996159105142 overlap=7304\ntimed worker=6 reads=996334 writes=52242 digest=9957549152119204789 overlap=7277\ntimed worker=7 reads=996290 writes=52286 digest=10244991687842285674 overlap=7449\nread histogram 1:687939 2:3631294 3:470024 4:1081690 5:1593829 6:401859 7:60189 8:18987 9:5256 10:5133 11:5180 12:3192 13:1372 14:688 15:392 16:320 17:412 18:327 19:335 20:124 21:234 22:411 23:221 24:67 25:31 26:10 27:23 28:27 29:30 30:22 31:15 32:15 33:5 34:9 35:3 36:3 37:5 38:6 39:5 40:4 41:6 42:6 43:5 44:6 45:4 46:6 47:9 48:6 49:3 50:5 51:6 52:3 54:6 55:6 57:2 58:3 59:5 60:5 61:4 62:3 63:2 64:4 65:2 66:5 67:2 68:5 69:3 71:4 72:7 73:2 74:1 75:2 76:4 77:3 78:3 79:1 80:1 81:2 82:2 83:1 84:3 85:3 86:4 87:3 88:1 89:2 90:2 91:1 92:3 93:2 94:3 95:1 96:2 97:1 98:3 100:2 102:3 103:1 104:4 106:2 107:2 108:1 109:6 111:3 112:2 113:3 115:1 116:5 117:2 119:1 120:3 122:1 123:1 124:2 125:2 126:5 127:1 129:1 130:1 133:2 134:2 135:2 139:2 142:3 143:1 147:1 148:1 151:1 153:1 156:1 158:1 162:1 163:1 166:1 167:2 171:1 184:1 189:1 202:1 208:1 222:1 229:1 243:1 333:1 478:1 503:1 1230:1\nwrite histogram 4:748 5:12702 6:68319 7:88383 8:49963 9:42747 10:36060 11:33595 12:24969 13:15407 14:9591 15:6682 16:5637 17:4882 18:4388 19:3737 20:2898 21:2025 22:1404 23:975 24:711 25:561 26:431 27:286 28:227 29:193 30:148 31:111 32:91 33:80 34:69 35:56 36:44 37:41 38:26 39:23 40:23 41:28 42:16 43:11 44:9 45:8 46:11 47:12 48:7 49:10 50:9 51:6 52:4 53:14 54:10 55:7 56:15 57:5 58:10 59:3 60:10 61:2 62:5 63:8 64:1 65:3 66:2 67:1 68:1 69:2 70:3 73:2 74:1 75:2 76:1 79:2 81:2 83:1 84:1 85:1 86:1 87:1 89:1 91:3 93:1 96:1 97:2 98:1 99:1 102:1 112:1 119:1 122:2 123:1 130:1 131:1 140:1 144:1 145:1 150:1 151:1 157:1 160:2 169:1 175:2 179:2 180:1 182:1 185:1 188:1 196:3 200:1 201:1 203:1 204:1 205:3 208:2 211:2 212:2 213:2 214:1 216:1 217:2 218:2 219:1 220:1 223:1 224:1 225:3 227:1 228:1 229:1 230:2 231:4 232:3 235:3 236:2 237:2 238:2 240:1 241:1 242:2 243:2 244:1 245:1 246:2 247:2 250:1 252:1 253:2 254:1 255:1 260:1 261:1 262:1 263:1 265:4 266:1 267:4 268:2 269:1 271:2 273:1 274:1 276:2 278:1 279:1 280:1 282:1 284:1 287:1 289:1 290:1 291:1 424:1 425:1 427:1 429:1 438:1 449:2 459:1 552:1 586:1 687:1 701:1 709:1 714:1 729:1 744:1 788:1 843:1 852:1 873:1 875:1 877:1 878:1 884:1\nverified=1000000\n"
+      },
+      "statuses": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 189685760,
+          "log_sha256": "dcdfd7e5bf9946ff53096718558e45c0644598bd4acbba03f9135dd64f7d59dc"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "0",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 215212032,
+          "log_sha256": "f95288f40328a2fb26ebd27d80992c61321db9ea02b9ea55b3539a5b4c44f3f5"
+        }
+      },
+      "completion": {
+        "cell": {
+          "tag": "B-14009-upstream",
+          "engine": "upstream",
+          "workload": "B",
+          "load": 14009,
+          "read": 18013,
+          "position": 2,
+          "ops": 8388608
+        },
+        "oracle": "13532037597664185659",
+        "metadata": {
+          "load": {
+            "status": 0,
+            "memory_events": {
+              "low": "0",
+              "high": "0",
+              "max": "0",
+              "oom": "0",
+              "oom_kill": "0",
+              "oom_group_kill": "0"
+            },
+            "peak": 189685760,
+            "log_sha256": "dcdfd7e5bf9946ff53096718558e45c0644598bd4acbba03f9135dd64f7d59dc",
+            "inventory_sha256": "71bf2670be0cf183708d9bc6d92cd0d46e6b0afd6bb48f76381f8d33ee5065a1",
+            "immutable_bytes": 124776259
+          },
+          "run": {
+            "status": 0,
+            "memory_events": {
+              "low": "0",
+              "high": "0",
+              "max": "0",
+              "oom": "0",
+              "oom_kill": "0",
+              "oom_group_kill": "0"
+            },
+            "peak": 215212032,
+            "log_sha256": "f95288f40328a2fb26ebd27d80992c61321db9ea02b9ea55b3539a5b4c44f3f5",
+            "inventory_sha256": "9af767a043c31308c8b0b8ff7efbba8eccadf798acb5834d2e2d1e3b2eb602a0",
+            "immutable_bytes": 137240559
+          }
+        }
+      }
+    },
+    {
+      "cell": {
+        "tag": "B-14009-disco",
+        "engine": "disco",
+        "workload": "B",
+        "load": 14009,
+        "read": 18013,
+        "position": 3,
+        "ops": 8388608
+      },
+      "logs": {
+        "load": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\ndisco drained=1 mt_bytes=0 head=32\noracle=13532037597664185659 rows=1000000\n",
+        "run": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\ndisco drained=1 mt_bytes=0 head=38\ndisco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\noracle=13532037597664185659 rows=1000000\nwarm reads=1048576 writes=0 ns=254726159 drained_ns=254726216\nwarm worker=0 reads=131072 writes=0 digest=4389635560918336643 overlap=0\nwarm worker=1 reads=131072 writes=0 digest=5624531186113412739 overlap=0\nwarm worker=2 reads=131072 writes=0 digest=10300703451499099523 overlap=0\nwarm worker=3 reads=131072 writes=0 digest=6961379280982520195 overlap=0\nwarm worker=4 reads=131072 writes=0 digest=17942729783455112835 overlap=0\nwarm worker=5 reads=131072 writes=0 digest=15795922982073817731 overlap=0\nwarm worker=6 reads=131072 writes=0 digest=11177059359313984899 overlap=0\nwarm worker=7 reads=131072 writes=0 digest=12657961315103764611 overlap=0\ntimed reads=7969967 writes=418641 ns=1469141801 drained_ns=1687225159\ntimed worker=0 reads=996341 writes=52235 digest=1289172206330244191 overlap=1810\ntimed worker=1 reads=996054 writes=52522 digest=13145516892036369205 overlap=1812\ntimed worker=2 reads=996334 writes=52242 digest=12714022987204252203 overlap=1720\ntimed worker=3 reads=996252 writes=52324 digest=3620965951126427051 overlap=1807\ntimed worker=4 reads=995857 writes=52719 digest=10208339614125104700 overlap=1738\ntimed worker=5 reads=996505 writes=52071 digest=12371907996159105142 overlap=1749\ntimed worker=6 reads=996334 writes=52242 digest=9957549152119204789 overlap=1760\ntimed worker=7 reads=996290 writes=52286 digest=10244991687842285674 overlap=1828\nread histogram 1:5119238 2:934993 3:1666674 4:225121 5:11414 6:2933 7:3193 8:1428 9:613 10:306 11:208 12:185 13:231 14:388 15:355 16:249 17:229 18:301 19:352 20:368 21:166 22:130 23:127 24:122 25:106 26:84 27:64 28:49 29:29 30:36 31:28 32:27 33:23 34:12 35:16 36:15 37:14 38:7 39:9 40:9 41:8 42:7 43:3 44:6 45:8 46:6 47:6 48:4 49:9 52:2 55:2 56:3 58:1 61:1 62:2 63:3 64:5 66:2 67:2 68:1 73:1 75:1 76:2 79:1 80:1 82:1 105:1 129:1 148:1 170:1 172:1 310:1 318:2 321:1 928:1 1008:1 1503:1 1713:1 1733:1 1761:1 1770:1 1782:1 2000:10\nwrite histogram 1:1982 2:388694 3:21410 4:942 5:567 6:754 7:267 8:844 9:616 10:220 11:150 12:96 13:61 14:54 15:39 16:43 17:33 18:61 19:39 20:61 21:83 22:141 23:167 24:148 25:160 26:151 27:146 28:120 29:106 30:85 31:59 32:40 33:44 34:30 35:16 36:19 37:12 38:11 39:8 40:6 41:5 42:7 43:4 44:2 45:5 46:5 47:5 48:6 49:1 50:2 51:1 53:2 54:1 55:2 56:3 57:1 58:3 59:1 60:1 64:2 66:4 67:4 68:1 70:2 71:2 73:2 74:2 75:1 79:1 80:2 82:1 136:1 139:1 151:1 153:1 188:1 211:1 274:1 279:1 323:1 326:1 329:1 343:1 347:1 355:1 421:1 436:1 454:1 561:1 563:1 1021:1 1046:1 1090:1 1110:1 1143:1 1167:1 1334:1 1783:1 1789:1 1932:1 2000:46\nverified=1000000\n"
+      },
+      "statuses": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "129",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "407818b29fa5e0d573ef0145c9713e5e7b40f3ab82b344a081d3b0cb1e8a6680"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "129",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "03665eb13cb274c1a6c3c023c2748c7c3bf021510a6088a49014a3d2f99cba9a"
+        }
+      },
+      "completion": {
+        "cell": {
+          "tag": "B-14009-disco",
+          "engine": "disco",
+          "workload": "B",
+          "load": 14009,
+          "read": 18013,
+          "position": 3,
+          "ops": 8388608
+        },
+        "oracle": "13532037597664185659",
+        "metadata": {
+          "load": {
+            "status": 0,
+            "memory_events": {
+              "low": "0",
+              "high": "0",
+              "max": "129",
+              "oom": "0",
+              "oom_kill": "0",
+              "oom_group_kill": "0"
+            },
+            "peak": 268435456,
+            "log_sha256": "407818b29fa5e0d573ef0145c9713e5e7b40f3ab82b344a081d3b0cb1e8a6680",
+            "inventory_sha256": "a34444355c9b0d459e8f15b5fed9e02f2fce8ddca14d64ab09b73cddc1c9d108",
+            "immutable_bytes": 125358632
+          },
+          "run": {
+            "status": 0,
+            "memory_events": {
+              "low": "0",
+              "high": "0",
+              "max": "129",
+              "oom": "0",
+              "oom_kill": "0",
+              "oom_group_kill": "0"
+            },
+            "peak": 268435456,
+            "log_sha256": "03665eb13cb274c1a6c3c023c2748c7c3bf021510a6088a49014a3d2f99cba9a",
+            "inventory_sha256": "8ebd9bab5d6017f2361c75a91c3a1c50cdac8e3d110a51849583ae8fdebe24c2",
+            "immutable_bytes": 144712288
+          }
+        }
+      }
+    },
+    {
+      "cell": {
+        "tag": "B-14009-remix",
+        "engine": "remix",
+        "workload": "B",
+        "load": 14009,
+        "read": 18013,
+        "position": 4,
+        "ops": 8388608
+      },
+      "logs": {
+        "load": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\ndisco drained=1 mt_bytes=0 head=32\noracle=13532037597664185659 rows=1000000\n",
+        "run": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\ndisco drained=1 mt_bytes=0 head=38\nregistry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\noracle=13532037597664185659 rows=1000000\nwarm reads=1048576 writes=0 ns=329635512 drained_ns=329635574\nwarm worker=0 reads=131072 writes=0 digest=4389635560918336643 overlap=0\nwarm worker=1 reads=131072 writes=0 digest=5624531186113412739 overlap=0\nwarm worker=2 reads=131072 writes=0 digest=10300703451499099523 overlap=0\nwarm worker=3 reads=131072 writes=0 digest=6961379280982520195 overlap=0\nwarm worker=4 reads=131072 writes=0 digest=17942729783455112835 overlap=0\nwarm worker=5 reads=131072 writes=0 digest=15795922982073817731 overlap=0\nwarm worker=6 reads=131072 writes=0 digest=11177059359313984899 overlap=0\nwarm worker=7 reads=131072 writes=0 digest=12657961315103764611 overlap=0\ntimed reads=7969967 writes=418641 ns=1577942422 drained_ns=1710997398\ntimed worker=0 reads=996341 writes=52235 digest=1289172206330244191 overlap=1494\ntimed worker=1 reads=996054 writes=52522 digest=13145516892036369205 overlap=1524\ntimed worker=2 reads=996334 writes=52242 digest=12714022987204252203 overlap=1440\ntimed worker=3 reads=996252 writes=52324 digest=3620965951126427051 overlap=1387\ntimed worker=4 reads=995857 writes=52719 digest=10208339614125104700 overlap=1438\ntimed worker=5 reads=996505 writes=52071 digest=12371907996159105142 overlap=1436\ntimed worker=6 reads=996334 writes=52242 digest=9957549152119204789 overlap=1460\ntimed worker=7 reads=996290 writes=52286 digest=10244991687842285674 overlap=1491\nread histogram 1:5034712 2:621844 3:1100203 4:911354 5:252215 6:34308 7:4182 8:2996 9:2342 10:1199 11:455 12:315 13:279 14:333 15:322 16:363 17:349 18:342 19:235 20:369 21:343 22:188 23:102 24:105 25:79 26:67 27:57 28:39 29:33 30:29 31:21 32:19 33:17 34:14 35:5 36:8 37:4 38:6 39:3 40:1 41:5 42:3 43:9 44:2 45:2 46:1 47:3 48:4 49:6 50:6 51:7 52:4 53:5 54:3 55:3 56:1 57:1 58:1 59:1 60:1 61:1 63:3 64:1 65:1 66:1 67:1 68:1 69:2 70:1 71:4 72:1 75:3 77:2 78:1 80:2 83:1 86:3 89:2 104:1 250:1 305:1 321:1 336:1 338:1 342:1 376:1 1575:1 1576:1 1977:1\nwrite histogram 1:5181 2:392173 3:14697 4:1099 5:667 6:555 7:614 8:738 9:463 10:209 11:116 12:61 13:46 14:58 15:50 16:28 17:44 18:72 19:104 20:116 21:158 22:163 23:157 24:170 25:150 26:126 27:97 28:107 29:70 30:55 31:37 32:25 33:24 34:18 35:16 36:7 37:11 38:4 39:5 41:4 42:3 43:2 44:2 46:6 47:2 48:2 49:2 50:2 52:1 54:3 57:4 58:1 59:4 60:3 61:1 62:1 63:1 64:1 65:2 67:1 68:3 70:2 71:2 72:3 75:3 76:1 78:1 79:1 86:1 87:2 91:1 95:1 96:1 97:1 109:1 116:1 147:1 185:2 276:1 292:1 306:1 308:1 309:1 311:1 316:1 319:1 333:1 337:1 341:1 343:1 368:1 387:1 394:2 395:1 402:1 403:1 406:1 411:1 494:1 499:1 640:1 703:1 731:1 761:1 800:1 1533:1 1575:1 1588:1 1598:2 1605:1 2000:40\nverified=1000000\n"
+      },
+      "statuses": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "108",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "dc3264a696b1a2efbfb2700fda88aa1adec9b47969a341fd7d9e122240d2c381"
+        },
+        "run": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "108",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "5ffed039d84cf73a456d0cc4ddf9ff1b8d1201172dcd5ac7834cbea4e8e432c8"
+        }
+      },
+      "completion": {
+        "cell": {
+          "tag": "B-14009-remix",
+          "engine": "remix",
+          "workload": "B",
+          "load": 14009,
+          "read": 18013,
+          "position": 4,
+          "ops": 8388608
+        },
+        "oracle": "13532037597664185659",
+        "metadata": {
+          "load": {
+            "status": 0,
+            "memory_events": {
+              "low": "0",
+              "high": "0",
+              "max": "108",
+              "oom": "0",
+              "oom_kill": "0",
+              "oom_group_kill": "0"
+            },
+            "peak": 268435456,
+            "log_sha256": "dc3264a696b1a2efbfb2700fda88aa1adec9b47969a341fd7d9e122240d2c381",
+            "inventory_sha256": "ed1783d2fc1b3c2732ec81f7e28286de1864212c32ca949723a2dd6303499624",
+            "immutable_bytes": 121016872
+          },
+          "run": {
+            "status": 0,
+            "memory_events": {
+              "low": "0",
+              "high": "0",
+              "max": "108",
+              "oom": "0",
+              "oom_kill": "0",
+              "oom_group_kill": "0"
+            },
+            "peak": 268435456,
+            "log_sha256": "5ffed039d84cf73a456d0cc4ddf9ff1b8d1201172dcd5ac7834cbea4e8e432c8",
+            "inventory_sha256": "53f05cf58ac2d54f03783c14cb4cac9c4596655bfc4dccdd026df0d658c18a50",
+            "immutable_bytes": 139014752
+          }
+        }
+      }
+    },
+    {
+      "cell": {
+        "tag": "A-14009-remix",
+        "engine": "remix",
+        "workload": "A",
+        "load": 14009,
+        "read": 18013,
+        "position": 1,
+        "ops": 4194304
+      },
+      "logs": {
+        "load": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\ndisco drained=1 mt_bytes=0 head=32\noracle=13532037597664185659 rows=1000000\n",
+        "run": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\n"
+      },
+      "statuses": {
+        "load": {
+          "status": 0,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "108",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "dc3264a696b1a2efbfb2700fda88aa1adec9b47969a341fd7d9e122240d2c381"
+        },
+        "run": {
+          "status": -15,
+          "memory_events": {
+            "low": "0",
+            "high": "0",
+            "max": "108",
+            "oom": "0",
+            "oom_kill": "0",
+            "oom_group_kill": "0"
+          },
+          "peak": 268435456,
+          "log_sha256": "25b1f4390035a2fc97e555ca2226ce1e35df679335999f7e377d165246a90758"
+        }
+      },
+      "stalled_process_and_compaction_tail": "    PID     TID STAT     ELAPSED     TIME WCHAN  COMMAND\n3076680 3076680 SLl        01:23 00:00:00 futex_ main\n3076680 3076681 RLl        01:22 00:01:22 -      xdb_comp\n3076680 3076690 SLl        01:22 00:00:00 futex_ main\n3076680 3076691 SLl        01:22 00:00:09 hrtime main\n3076680 3076692 SLl        01:22 00:00:09 hrtime main\n3076680 3076693 SLl        01:22 00:00:10 hrtime main\n3076680 3076694 SLl        01:22 00:00:11 -      main\n3076680 3076695 SLl        01:22 00:00:10 hrtime main\n3076680 3076696 SLl        01:22 00:00:10 hrtime main\n3076680 3076697 SLl        01:22 00:00:10 hrtime main\n3076680 3076698 SLl        01:22 00:00:00 io_wq_ iou-wrk-3076691\n3076680 3076699 SLl        01:22 00:00:00 io_wq_ iou-wrk-3076690\n3076680 3076700 SLl        01:22 00:00:00 io_wq_ iou-wrk-3076697\n3076680 3076701 SLl        01:22 00:00:00 io_wq_ iou-wrk-3076692\n3076680 3076702 SLl        01:22 00:00:00 io_wq_ iou-wrk-3076681\n3076680 3076712 SLl        01:22 00:00:00 io_wq_ iou-wrk-3076694\n3076680 3076720 SLl        01:22 00:00:00 io_wq_ iou-wrk-3076693\n3076680 3076735 SLl        01:21 00:00:00 io_wq_ iou-wrk-3076696\n\n2026-12-12-13-10-09+0800 2b9c3dc2 msstz_yq_consume dt-ms 115 ssty-build 15 06 ysz 3273084 xkv 1120612 xsz 132477096 valid 1000000\n2026-12-12-13-10-09+0800 2b9c3dc2 msstz_yq_consume minor compaction, run0 5 run1 6, rate 1095.205023 Mbps\n2026-12-12-13-10-09+0800 3eb78d86 msstz_comp_harvest v 37 nr 1 ssty-size 3273084 sst-meta-size 168 sst-data-size 131149824\n2026-12-12-13-10-09+0800 3eb78d86 msstz_comp_stat dt-s 0.144230 dw-mb 6 mbps 46 dr-mb 0 mbps 0 append 0 major 0 partial 0 minor 1\n2026-12-12-13-10-09+0800 3eb78d86 msstz_comp_stat n0 1 dta 4/7  64% dtc (20+115)/136  99%\n"
+    }
+  ],
+  "client_change": "--- v1/client.cc\n+++ v2/client.cc\n@@ -73,7 +73,7 @@\n \n class Binding final : public ycsbc::DB {\n  public:\n-  Binding(void* db, Oracle& oracle) : worker_(e2_thread(db)), oracle_(oracle) {\n+  Binding(void* db, Oracle& oracle) : db_(db), worker_(e2_thread(db)), oracle_(oracle) {\n     check(worker_ != nullptr, \"worker handle\");\n   }\n   ~Binding() override { e2_unthread(worker_); }\n@@ -106,7 +106,17 @@\n     check(value.size() == 80 && value.find_first_not_of(value[0]) == string::npos,\n           \"whole field replacement\");\n     {\n-      std::lock_guard<std::mutex> lock(oracle_.stripes[id % oracle_.stripes.size()]);\n+      std::unique_lock<std::mutex> lock(oracle_.stripes[id % oracle_.stripes.size()],\n+                                        std::try_to_lock);\n+      if (!lock.owns_lock()) {\n+        // An idle xdb reference can prevent compaction from reaching a\n+        // quiescent state while the lock holder is waiting for space.\n+        // All bindings drop the handle before they block on a writer.\n+        e2_unthread(worker_);\n+        lock.lock();\n+        worker_ = e2_thread(db_);\n+        check(worker_ != nullptr, \"renewed worker handle\");\n+      }\n       const uint64_t prior = oracle_.state[id].fetch_or(Oracle::busy);\n       check(!(prior & Oracle::busy) && e2_put(worker_, bytes(key), bytes(value)) == 1, \"put\");\n       oracle_.state[id] = (prior & ~uint64_t(511)) + 512 + value[0];\n@@ -123,6 +133,7 @@\n   Sample sample;\n \n  private:\n+  void* db_;\n   void* worker_;\n   Oracle& oracle_;\n };\n",
+  "corrected_preflight": {
+    "protocol": {
+      "registered_utc": "2026-12-12T05:12:04.193597+00:00",
+      "settings": {
+        "records": 1000000,
+        "warm": 1048576,
+        "ops": {
+          "B": 8388608,
+          "A": 4194304
+        },
+        "threads": 8,
+        "fixed_warm_seed": 11,
+        "cache_mib": 0,
+        "restart_rocks": 4,
+        "restart_route": 4,
+        "budget_mib": 256,
+        "swap_mib": 0,
+        "cpus": "0-15"
+      },
+      "cells": [
+        {
+          "tag": "A-46-remix",
+          "engine": "remix",
+          "workload": "A",
+          "load": 46,
+          "read": 47,
+          "position": 1,
+          "ops": 4194304
+        }
+      ],
+      "environment": {
+        "E2_DISCO_CACHE": "0",
+        "REMIX_CACHE_MIB": "0",
+        "E2_DISCO_BLOOM": "0"
+      },
+      "runner_sha256": "ba75150df1eb3fcea693a34958cf9e52c494f1a58aa5c4c6ef0efcdbea266bda",
+      "common_sha256": "d847370e585cd9ba8316fd561a2fabd843cc2baf4bfcc8e962d9e21e2949cbb9",
+      "specs": {
+        "C": "4e49831d364f32dab4d04010e86b7ce17a88d6a3246da9495aeb395d6f2c3d76",
+        "B": "8cb7fdd99d0804a32fa1bcaa95122de896bb532ddc2cbfcd81bf790b651b7d1f",
+        "A": "ff6346d61dba7e4b7e78af80eb14214f74cb482c5ee01be297bc7fabcf72a888"
+      },
+      "build": {
+        "loaded_with": {
+          "ycsb": "785b78126f609a224bc8132450fd172f9d6c9978",
+          "peer": {
+            "author_commit": "a2c6e0fa6c1c2ab12c590a5dceef98265d3006b6",
+            "adapter_sha256": "68374faf75d75d5bf81a515b4ee492ec768c86197e8026c91ce65c0dcd8246a7",
+            "client_sha256": "42241f7d72a9ec5637b4cf896af7898d77405db88886ae088f1cfb9ddf6c4b6f",
+            "table_bloom_variant": false,
+            "library_sha256": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+            "disco_sha256": "21513eaa795a3fea472c495d0edc2eec112032d5f9bace94b982a733d948a952",
+            "remix_sha256": "1fca686c40f105c2a93f4597ba6da7af40d0449a7d52a043990d8923abfc3e58"
+          },
+          "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+          "libraries": {
+            "route": "39f50d2d85c9970477532e26264857cb4a538de7aeb70596686a56a31b5a6024",
+            "upstream": "06884c17a5d1da0ec20c00c354a904efdb302cf2a52b50cbfce66254ecb13d7d"
+          },
+          "files": {
+            "common.o": "42241f7d72a9ec5637b4cf896af7898d77405db88886ae088f1cfb9ddf6c4b6f",
+            "disco.so": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+            "rocks_adapter.cc": "fec1bb9ad7cc272baba6d9bf96c7996c3df70201ee811d8f01bb7777a31be59a",
+            "disco_get": "21513eaa795a3fea472c495d0edc2eec112032d5f9bace94b982a733d948a952",
+            "remix_get": "1fca686c40f105c2a93f4597ba6da7af40d0449a7d52a043990d8923abfc3e58",
+            "route_get": "7025ca51f0ac27871b83a03f12bd96928e67fc538678d69389cb7915a5f7fa8c",
+            "upstream_get": "15111c947ab53aabb967e849075bdc3075a6e019b394721abf5de1b394fb6bf1"
+          },
+          "sources": {
+            "peers/client.cc": "8e54cb9f3eb22be8a8a8ce6e7603717c787cfd3eb11f71b87cfd3376068489bc",
+            "peers/build.py": "6888e3e86323dc4c5d701fd8936dabbde689b3840d6996e46c747b82bc9a82d0",
+            "point/adapter.h": "5c0a97781e6621c05ef9e08806710622f67f48a1dbf830f038485a6696cdce33",
+            "point/rocks_adapter.cc": "2a9e48c417fab02a098d2d80fc684385dd8b075682a4e62dd5a7d61615e7e269",
+            "point/disco_adapter.c": "68374faf75d75d5bf81a515b4ee492ec768c86197e8026c91ce65c0dcd8246a7",
+            "point/remix_open.c": "bce88e715b69c9c747e33cda901fe24dc3b08e37138361d3cab7a1b9f0dd41e6",
+            "point/link_remix.py": "c36e72b5800e5ec12b1b9d28e6169ddb90f2454309a1e3e1c4f087d509cd062a",
+            "ycsb/compact/workloadc.spec": "4e49831d364f32dab4d04010e86b7ce17a88d6a3246da9495aeb395d6f2c3d76",
+            "ycsb/compact/core.patch": "82f41185a39b5dcd7a1df9d4e22cc1efcb1f141268187e39d1422a31b2f37eda",
+            "ycsb/compiler.json": "591775ae5c6c2a4f8ea2d45cae7d675e9d88d7f7951a7cd748503626f8221f23"
+          }
+        },
+        "adapter_inputs": {
+          "route.o": "c5e8abe191db2d7c55ef1df8683e4a1668cfa49979ead587b2f526a14f61e9e2",
+          "upstream.o": "2f171e8fa8320be00360b65c3669baeaee72c6fe50de5a43a2377fff611d3546",
+          "remix_open.o": "8cafdd8b5a3a273331f5e836d44bf04c6f5cc06b8d846bc93c14ae2b87c9a7fb",
+          "disco.so": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+          "core_workload.o": "802b841fbf0ed64fab9759e8cd193fa35f8d147ddbef58244d70ca12b1d0c5b1"
+        },
+        "sources": {
+          "client.cc": "53fa4f815fa85dc5d6a6129e446fedaf84ea2caa702e7e86fc994b0bc14e3dfb",
+          "build.py": "3afc25c61c51df34fd8ec963cbed0c993a60548637cba5d05a2df79cb39255e1"
+        },
+        "files": {
+          "common.o": "5708c52b6f26591301cdddee8b8bdeafa545f87f478706dcc2086a462118692f",
+          "disco_mix": "86455950a32d51867339039213185621b02f9bdfa92ef1de3b8b5813f7bb88f3",
+          "remix_mix": "3461bf9b9806cc9bac4ae3a75118f377ebb11c36e961329a41761eddf3d28d62",
+          "route_mix": "b6b7a95281cb4653d8bc259fa524ee212c36aad0aede1defd061824c25603668",
+          "upstream_mix": "8174b70046a594451ab85ff9ce494e8053b73918b28867a92018723f64909434"
+        }
+      }
+    },
+    "data": [
+      {
+        "cell": {
+          "tag": "A-46-remix",
+          "engine": "remix",
+          "workload": "A",
+          "load": 46,
+          "read": 47,
+          "position": 1,
+          "ops": 4194304
+        },
+        "oracle": "291297123776145365",
+        "metadata": {
+          "load": {
+            "status": 0,
+            "memory_events": {
+              "low": "0",
+              "high": "0",
+              "max": "109",
+              "oom": "0",
+              "oom_kill": "0",
+              "oom_group_kill": "0"
+            },
+            "peak": 268435456,
+            "log_sha256": "7bf50bc50304e238f8694d75a4c86c398d767e0525c11414dcd22bbc0a8b4b75",
+            "inventory_sha256": "810206a1e004760ce51486457cdf9f2ad3df5660a7008badad0c9ea3baae7ef6",
+            "immutable_bytes": 121016872
+          },
+          "run": {
+            "status": 0,
+            "memory_events": {
+              "low": "0",
+              "high": "0",
+              "max": "1158",
+              "oom": "0",
+              "oom_kill": "0",
+              "oom_group_kill": "0"
+            },
+            "peak": 268435456,
+            "log_sha256": "084c73c6fab78b2fa58907e0ad93a801e103e63088976409170cbfe3b99ed80e",
+            "inventory_sha256": "8cf8c0cfdffa4c1c6ab6bc7670a3266ebfcaa4829395a8afe9b88b7cc5083728",
+            "immutable_bytes": 172319356
+          }
+        },
+        "load": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\ndisco drained=1 mt_bytes=0 head=32\noracle=291297123776145365 rows=1000000\n",
+        "run": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\ndisco drained=1 mt_bytes=0 head=62\noracle=291297123776145365 rows=1000000\nwarm reads=1048576 writes=0 ns=299783612 drained_ns=299783836\nwarm worker=0 reads=131072 writes=0 digest=4389635560918336643 overlap=0\nwarm worker=1 reads=131072 writes=0 digest=5624531186113412739 overlap=0\nwarm worker=2 reads=131072 writes=0 digest=10300703451499099523 overlap=0\nwarm worker=3 reads=131072 writes=0 digest=6961379280982520195 overlap=0\nwarm worker=4 reads=131072 writes=0 digest=17942729783455112835 overlap=0\nwarm worker=5 reads=131072 writes=0 digest=15795922982073817731 overlap=0\nwarm worker=6 reads=131072 writes=0 digest=11177059359313984899 overlap=0\nwarm worker=7 reads=131072 writes=0 digest=12657961315103764611 overlap=0\ntimed reads=2098749 writes=2095555 ns=5721369388 drained_ns=6002877062\ntimed worker=0 reads=262217 writes=262071 digest=6608300998739049035 overlap=3951\ntimed worker=1 reads=262376 writes=261912 digest=15599309314368802742 overlap=3494\ntimed worker=2 reads=262966 writes=261322 digest=11599502609014536590 overlap=3786\ntimed worker=3 reads=262022 writes=262266 digest=10569856132819285875 overlap=3739\ntimed worker=4 reads=262371 writes=261917 digest=12778418866549438962 overlap=3894\ntimed worker=5 reads=261676 writes=262612 digest=8906494912662659174 overlap=3879\ntimed worker=6 reads=262427 writes=261861 digest=12960150816287656532 overlap=3783\ntimed worker=7 reads=262694 writes=261594 digest=7048613280665311461 overlap=3890\nread histogram 1:493039 2:847893 3:188099 4:119987 5:121253 6:100474 7:76303 8:56473 9:36754 10:22295 11:13134 12:6993 13:3107 14:1463 15:965 16:805 17:624 18:542 19:451 20:382 21:345 22:259 23:226 24:216 25:181 26:197 27:176 28:125 29:158 30:126 31:137 32:120 33:96 34:89 35:91 36:91 37:93 38:91 39:88 40:68 41:81 42:73 43:62 44:57 45:53 46:61 47:65 48:53 49:50 50:39 51:49 52:44 53:37 54:44 55:40 56:26 57:32 58:27 59:39 60:25 61:22 62:27 63:21 64:40 65:71 66:76 67:83 68:148 69:281 70:372 71:379 72:349 73:243 74:192 75:133 76:95 77:69 78:73 79:56 80:40 81:35 82:33 83:35 84:20 85:25 86:34 87:35 88:23 89:24 90:19 91:22 92:22 93:20 94:25 95:13 96:13 97:8 98:7 99:10 100:21 101:11 102:8 103:8 104:10 105:14 106:10 107:13 108:8 109:8 110:4 111:5 112:8 113:5 114:5 115:4 116:2 117:1 118:5 119:1 120:2 121:2 122:1 123:6 124:4 125:6 126:7 127:8 128:12 129:7 130:4 131:6 132:5 133:15 134:16 135:19 136:13 137:10 138:12 139:7 140:10 141:9 142:7 143:6 144:2 145:5 146:4 147:2 148:4 149:5 150:3 151:2 152:3 153:3 154:2 155:4 156:1 157:2 158:2 159:5 160:6 161:3 162:9 163:7 164:4 165:4 166:4 167:2 168:2 169:3 170:2 171:1 172:1 173:1 175:1 176:3 177:3 178:2 179:2 181:2 182:1 183:1 184:1 185:2 187:2 188:2 189:1 190:1 193:2 195:1 196:2 198:2 199:1 200:2 201:1 203:1 204:2 205:1 206:3 207:1 209:2 210:1 211:3 213:1 216:1 217:2 220:1 222:3 223:2 224:1 226:1 227:1 229:1 230:1 234:1 235:1 236:1 239:1 241:1 243:1 244:3 256:1 260:1 261:1 266:2 268:1 269:1 271:1 273:1 275:1 278:1 279:1 282:1 286:1 292:1 295:1 301:1 307:1 311:1 312:1 313:1 322:2 323:2 326:1 331:1 335:1 341:1 342:1 346:1 349:1 353:1 359:1 361:1 384:1 389:1 399:1 403:1 404:1 409:2 411:1 415:2 422:1 429:2 430:1 463:1 465:1 468:1 471:1 484:1 486:1 489:1 496:1 506:1 580:1 597:1 630:1 663:1 676:1 718:1 742:1 746:1 750:1 767:1 794:1 799:1 1440:1 1578:1 1606:1 2000:1\nwrite histogram 1:4365 2:756092 3:779457 4:362454 5:95485 6:36186 7:15872 8:8048 9:4925 10:3589 11:2887 12:2482 13:2041 14:1575 15:1319 16:1172 17:927 18:898 19:715 20:707 21:709 22:685 23:670 24:649 25:595 26:588 27:535 28:525 29:449 30:387 31:377 32:367 33:337 34:333 35:266 36:287 37:258 38:247 39:238 40:259 41:250 42:243 43:246 44:260 45:213 46:210 47:205 48:221 49:166 50:164 51:172 52:160 53:158 54:118 55:147 56:156 57:147 58:124 59:106 60:98 61:96 62:101 63:106 64:101 65:85 66:92 67:99 68:77 69:80 70:72 71:63 72:55 73:44 74:56 75:52 76:48 77:36 78:35 79:27 80:29 81:31 82:25 83:19 84:23 85:24 86:17 87:14 88:28 89:22 90:10 91:23 92:13 93:12 94:7 95:8 96:10 97:11 98:6 99:7 100:9 101:6 102:6 103:4 104:7 105:3 106:6 107:5 108:2 109:8 110:2 111:1 112:4 113:3 114:2 115:3 117:6 118:2 119:2 120:1 121:4 122:2 123:2 124:2 125:1 126:5 127:1 128:2 1registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\n30:1 131:2 132:1 133:2 135:1 137:1 139:1 141:2 147:1 148:1 151:1 153:1 154:1 158:1 161:1 163:1 171:1 182:1 195:1 199:2 211:1 224:1 249:1 350:1 381:1 393:1 440:1 741:1 747:1 956:1 969:1 979:1 981:1 993:1 1016:1 1019:1 1026:1 1219:1 1565:1 1571:1 1635:1 1637:1 2000:223\nverified=1000000\n"
+      }
+    ]
+  }
+}

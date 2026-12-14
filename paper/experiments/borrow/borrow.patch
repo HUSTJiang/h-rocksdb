@@ -1,0 +1,91 @@
+--- a/table/epoch_slab/read_table.cc
++++ b/table/epoch_slab/read_table.cc
+@@ -422,7 +422,8 @@
+                          const ReadOptions& ro, Extent e,
+                          BlockContents* contents,
+                          uint32_t* checksum = nullptr,
+-                         char* scratch = nullptr, size_t scratch_size = 0) {
++                         char* scratch = nullptr, size_t scratch_size = 0,
++                         bool borrow_mmap = false) {
+   if (e.size < kTrailerSize || e.size > std::numeric_limits<size_t>::max())
+     return Status::Corruption("Route SST frame size");
+   // Read fills the entire frame before any byte is examined. Value-initialized
+@@ -442,9 +443,26 @@
+   if (!s.ok()) return s;
+   if (result.size() != e.size)
+     return Status::Corruption("Route SST truncated frame");
++  const size_t payload_size = static_cast<size_t>(e.size) - kTrailerSize;
++  // The default POSIX non-direct reader returns either caller scratch or a
++  // slice of its read-only mapping. The pinned reader stays live throughout
++  // this synchronous point lookup. The output value is copied by PinSelf.
++  if (borrow_mmap && scratch && !owned && result.data() != bytes &&
++      static_cast<unsigned char>(result[payload_size]) == kNoCompression) {
++    const char* frame = result.data();
++    if (ro.verify_checksums &&
++        crc32c::Unmask(DecodeFixed32(frame + payload_size + 1)) !=
++            crc32c::Value(frame, payload_size + 1)) {
++      return Status::Corruption("Route SST frame checksum");
++    }
++    *contents = BlockContents(Slice(frame, payload_size));
++#ifndef NDEBUG
++    contents->has_trailer = true;
++#endif
++    return Status::OK();
++  }
+   if (result.data() != bytes)
+     memcpy(bytes, result.data(), result.size());
+-  const size_t payload_size = static_cast<size_t>(e.size) - kTrailerSize;
+   if (checksum)
+     *checksum = crc32c::Unmask(DecodeFixed32(bytes + payload_size + 1));
+   if (ro.verify_checksums &&
+@@ -921,7 +939,12 @@
+         comparator_(r.internal_comparator),
+         file_(std::move(file)),
+         directory_(comparator_.user_comparator()),
+-        expected_cf_id_(r.column_family_id) {}
++        expected_cf_id_(r.column_family_id) {
++    borrow_mmap_ = ioptions_.allow_mmap_reads && !ioptions_.use_direct_reads &&
++                   ioptions_.env == Env::Default() &&
++                   ioptions_.fs.get() == FileSystem::Default().get() &&
++                   file_ && !file_->use_direct_io();
++  }
+   Status Open(const ReadOptions& ro, uint64_t size) {
+     if (!admission_identity_)
+       return Status::NotSupported("Route reader identity space exhausted");
+@@ -1058,7 +1081,8 @@
+   }
+   Status LoadDataContents(const ReadOptions& ro, uint32_t id,
+                           BlockContents* contents, char* scratch = nullptr,
+-                          size_t scratch_size = 0) {
++                          size_t scratch_size = 0,
++                          bool direct_latest = false) {
+     ReadHeadDirectory::Block e;
+     Status s = directory_.PhysicalBlock(id, &e);
+     if (!s.ok()) return s;
+@@ -1067,7 +1091,8 @@
+       return Status::Incomplete("Route SST data requires IO");
+     if (options_.counters) ++options_.counters->data_block_requests;
+     return ReadFrameContents(file_.get(), ioptions_, ro, {e.offset, e.size},
+-                             contents, nullptr, scratch, scratch_size);
++                             contents, nullptr, scratch, scratch_size,
++                             direct_latest && borrow_mmap_);
+   }
+   Status LoadFrame(const ReadOptions& ro, Extent e,
+                    std::unique_ptr<Block>* block,
+@@ -1196,7 +1221,7 @@
+     char frame_scratch[8192 + 256];
+     BlockContents contents;
+     s = LoadDataContents(ro, id, &contents, frame_scratch,
+-                         sizeof(frame_scratch));
++                         sizeof(frame_scratch), true);
+     if (!s.ok()) return s;
+     char key_scratch[256];
+     IterKey decoded;
+@@ -1337,6 +1362,7 @@
+   ReadHeadDirectory directory_;
+   ReadAmq amq_;
+   const uint64_t admission_identity_ = NextReaderIdentity();
++  bool borrow_mmap_ = false;
+   ReadHashProtocol protocol_;
+   ReadHashProtocol rehash_protocol_;
+   uint64_t coefficient_nonce_ = 0;

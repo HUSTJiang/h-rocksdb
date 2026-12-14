@@ -1,0 +1,596 @@
+{
+  "plan": {
+    "cases": [
+      {
+        "engine": "remix",
+        "count": 1,
+        "sync": false
+      },
+      {
+        "engine": "remix",
+        "count": 1,
+        "sync": true
+      },
+      {
+        "engine": "disco",
+        "count": 1,
+        "sync": false
+      },
+      {
+        "engine": "disco",
+        "count": 1,
+        "sync": true
+      },
+      {
+        "engine": "remix",
+        "count": 509,
+        "sync": false
+      },
+      {
+        "engine": "remix",
+        "count": 509,
+        "sync": true
+      },
+      {
+        "engine": "disco",
+        "count": 509,
+        "sync": false
+      },
+      {
+        "engine": "disco",
+        "count": 509,
+        "sync": true
+      },
+      {
+        "engine": "remix",
+        "count": 513,
+        "sync": false
+      },
+      {
+        "engine": "remix",
+        "count": 513,
+        "sync": true
+      },
+      {
+        "engine": "disco",
+        "count": 513,
+        "sync": false
+      },
+      {
+        "engine": "disco",
+        "count": 513,
+        "sync": true
+      },
+      {
+        "engine": "remix",
+        "count": 2049,
+        "sync": false
+      },
+      {
+        "engine": "remix",
+        "count": 2049,
+        "sync": true
+      },
+      {
+        "engine": "disco",
+        "count": 2049,
+        "sync": false
+      },
+      {
+        "engine": "disco",
+        "count": 2049,
+        "sync": true
+      },
+      {
+        "engine": "remix",
+        "count": 16387,
+        "sync": false
+      },
+      {
+        "engine": "remix",
+        "count": 16387,
+        "sync": true
+      },
+      {
+        "engine": "disco",
+        "count": 16387,
+        "sync": false
+      },
+      {
+        "engine": "disco",
+        "count": 16387,
+        "sync": true
+      },
+      {
+        "engine": "remix",
+        "count": 65537,
+        "sync": false
+      },
+      {
+        "engine": "remix",
+        "count": 65537,
+        "sync": true
+      },
+      {
+        "engine": "disco",
+        "count": 65537,
+        "sync": false
+      },
+      {
+        "engine": "disco",
+        "count": 65537,
+        "sync": true
+      },
+      {
+        "engine": "remix",
+        "count": 130001,
+        "sync": false
+      },
+      {
+        "engine": "remix",
+        "count": 130001,
+        "sync": true
+      },
+      {
+        "engine": "disco",
+        "count": 130001,
+        "sync": false
+      },
+      {
+        "engine": "disco",
+        "count": 130001,
+        "sync": true
+      }
+    ],
+    "env": {
+      "E2_DISCO_CACHE": "0",
+      "REMIX_CACHE_MIB": "0",
+      "E2_DISCO_BLOOM": "0"
+    },
+    "build": {
+      "sources": {
+        "wal/peers_exit.py": "30727ee843d438ca1ea4558e196dcb5d73c2c6a2383130d9e3284b1e59fe4fe4",
+        "wal/exit.cc": "7c22d147937679dea4e8899881ee385ec684f5a6e1c7690c02d5eb86932f04e2",
+        "wal/reopen.py": "f43c3f9978b91e63a40f2d578a783343701b8b6c61cdddb7c7896e4e5bdfdb26",
+        "point/adapter.h": "5c0a97781e6621c05ef9e08806710622f67f48a1dbf830f038485a6696cdce33"
+      },
+      "generated": "02670a8f8a68f87004623524dbbc9a837abfa757d27dec8652015f823772edd3",
+      "adapters": {
+        "disco.so": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+        "remix_open.o": "8cafdd8b5a3a273331f5e836d44bf04c6f5cc06b8d846bc93c14ae2b87c9a7fb"
+      },
+      "binaries": {
+        "remix": "a7c870abbde89beb1e4518d160ceeee97cd82c401f7a5d3f4da18d455cafeceb",
+        "disco": "2fdc9630ecac734d5ac3b01274d51b23368d6dd5ba567b902d5347690484b7e8"
+      },
+      "flags": [
+        "-O2",
+        "-std=c++17",
+        "-pthread"
+      ],
+      "compiler": "13.3.0"
+    }
+  },
+  "results": [
+    {
+      "case": {
+        "engine": "remix",
+        "count": 1,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nacked=1 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=0 missing=1\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "remix",
+        "count": 1,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nfinal_sync=1\nacked=1 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=1 missing=0\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 1,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nacked=1 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=0 missing=1\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 1,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nfinal_sync=1\nacked=1 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=1 missing=0\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "remix",
+        "count": 509,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nacked=509 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=0 missing=509\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "remix",
+        "count": 509,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nfinal_sync=1\nacked=509 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=509 missing=0\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 509,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nacked=509 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=0 missing=509\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 509,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nfinal_sync=1\nacked=509 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=509 missing=0\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "remix",
+        "count": 513,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nacked=513 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=0 missing=513\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "remix",
+        "count": 513,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nfinal_sync=1\nacked=513 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=513 missing=0\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 513,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nacked=513 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=0 missing=513\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 513,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nfinal_sync=1\nacked=513 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=513 missing=0\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "remix",
+        "count": 2049,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nacked=2049 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=0 missing=2049\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "remix",
+        "count": 2049,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nfinal_sync=1\nacked=2049 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=2049 missing=0\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 2049,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nacked=2049 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=0 missing=2049\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 2049,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nfinal_sync=1\nacked=2049 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=2049 missing=0\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "remix",
+        "count": 16387,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nacked=16387 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=0 missing=16387\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "remix",
+        "count": 16387,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nfinal_sync=1\nacked=16387 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=16387 missing=0\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 16387,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nacked=16387 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=0 missing=16387\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 16387,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nfinal_sync=1\nacked=16387 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=16387 missing=0\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "remix",
+        "count": 65537,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nacked=65537 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=65536 missing=1\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "remix",
+        "count": 65537,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nfinal_sync=1\nacked=65537 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=65537 missing=0\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 65537,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nacked=65537 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=65536 missing=1\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 65537,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nfinal_sync=1\nacked=65537 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=65537 missing=0\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "remix",
+        "count": 130001,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nacked=130001 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=116072 missing=13929\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "remix",
+        "count": 130001,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nfinal_sync=1\nacked=130001 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0\nrecovered=130001 missing=0\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 130001,
+        "sync": false
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nacked=130001 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=116072 missing=13929\n"
+      }
+    },
+    {
+      "case": {
+        "engine": "disco",
+        "count": 130001,
+        "sync": true
+      },
+      "put": {
+        "status": 85,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nfinal_sync=1\nacked=130001 shared=0\n"
+      },
+      "read": {
+        "status": 0,
+        "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=130001 missing=0\n"
+      }
+    }
+  ]
+}

@@ -1,0 +1,104 @@
+{
+  "seeds": [
+    [
+      9113,
+      9281
+    ],
+    [
+      9151,
+      9293
+    ],
+    [
+      9181,
+      9311
+    ]
+  ],
+  "cells": [
+    [
+      80,
+      1000000,
+      [
+        2000000,
+        2000000
+      ],
+      256000
+    ],
+    [
+      80,
+      2000000,
+      [
+        750000,
+        1500000
+      ],
+      160000
+    ],
+    [
+      80,
+      3000000,
+      [
+        120000,
+        700000
+      ],
+      65536
+    ],
+    [
+      256,
+      500000,
+      [
+        2000000,
+        2000000
+      ],
+      256000
+    ],
+    [
+      256,
+      4000000,
+      [
+        120000,
+        150000
+      ],
+      65536
+    ]
+  ],
+  "threads": 8,
+  "memory_mib": 256,
+  "swap_mib": 0,
+  "warm_and_timed": "distribution-matched warmup; two separate fixed-count timed segments",
+  "hot": "95 percent of requests to the first 1 percent of numeric IDs",
+  "comparisons": "paired by load seed, read seed, value size, record count and distribution",
+  "failure": "Record a cgroup-confirmed load OOM as unavailable throughput. Retain the peer.",
+  "executable_provenance": {
+    "80": {
+      "client_flags": [
+        "g++",
+        "-std=c++17",
+        "-O3",
+        "-march=native",
+        "-DNDEBUG",
+        "-pthread",
+        "-DVALUE_BYTES=80"
+      ],
+      "common_sha256": "32a79e7f227bae2e9f979a92cb9658e72ece17340952504edc584ed9df226494",
+      "binaries": {
+        "route": "c76f394449f1428df53bd6278ef13657c1865afcba5c24ca0cd9e62822bdcff5",
+        "upstream": "db231b73e948a53e3a7686131757bcff0b557ec1259de98a26f7a26009c02c7c"
+      }
+    },
+    "256": {
+      "client_flags": [
+        "g++",
+        "-std=c++17",
+        "-O3",
+        "-march=native",
+        "-DNDEBUG",
+        "-pthread",
+        "-DVALUE_BYTES=256"
+      ],
+      "common_sha256": "1919b30ccc898902c0968d8a89ac2d342e8a2c4dd7463727f7cb0bb4b9a71bf0",
+      "binaries": {
+        "route": "39c8dd3dc7d3dd8b8a85b3655a0bb3fef3a28f7ae9e62be6c86ef681e56b8d8a",
+        "upstream": "d24d35991b0998fdcbb169e9116c1e287770fc0c810982134ead301fb96dfd41"
+      }
+    }
+  }
+}

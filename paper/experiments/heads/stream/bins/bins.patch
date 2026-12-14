@@ -1,0 +1,63 @@
+--- a/memtable/versioned_hash_memtable.cc
++++ b/memtable/versioned_hash_memtable.cc
+@@ -38,7 +38,7 @@
+ // prefix. Resolve every tie with the original internal key comparator.
+ template <class Head, class User, class Less>
+ void Sort(std::vector<Head>& v, User user, Less less) {
+-  if (v.size() < 2048) {
++  if (v.size() < 2048 || v.size() > UINT32_MAX) {
+     std::sort(v.begin(), v.end(), less);
+     return;
+   }
+@@ -52,8 +52,10 @@
+     std::sort(v.begin(), v.end(), less);
+     return;
+   }
+-  unsigned bits = 7;
+-  while (bits < 12 && (v.size() >> bits) > 24) ++bits;
++  // Two 32-bit cursors double the bin count at the same 64 KiB cap.
++  // Above 2^32 - 1 heads the comparison sort above needs no cursors.
++  unsigned bits = 8;
++  while (bits < 13 && (v.size() >> (bits - 1)) > 24) ++bits;
+   // All words agree above the most significant differing bit. Only
+   // contiguous bits below that boundary are used for partitioning.
+   unsigned shift = 0;
+@@ -66,28 +68,29 @@
+     return static_cast<size_t>((h.prefix >> shift) & (bins - 1));
+   };
+   struct Region {
+-    size_t next = 0, end = 0;
++    uint32_t next = 0, end = 0;
+   };
+   std::vector<Region> ranges(bins);
+   for (const auto& h : v) ++ranges[bin(h)].end;
+-  size_t offset = 0;
++  uint32_t offset = 0;
+   for (auto& r : ranges) {
+     r.next = offset;
+     offset += r.end;
+     r.end = offset;
+   }
+-  // Within each bin, [begin, next) has already been placed. A swap
+-  // fills one unplaced slot in the destination even across a cycle.
++  // Keep the displaced head in a local until the cycle returns to i.
++  // Each destination advances its own cursor exactly once per placement.
+   size_t begin = 0;
+   for (size_t i = 0; i < bins; ++i) {
+     auto& r = ranges[i];
+     while (r.next != r.end) {
+-      const size_t j = bin(v[r.next]);
+-      if (j == i) {
+-        ++r.next;
+-      } else {
+-        std::swap(v[r.next], v[ranges[j].next++]);
++      Head carry = v[r.next];
++      size_t j = bin(carry);
++      while (j != i) {
++        std::swap(carry, v[ranges[j].next++]);
++        j = bin(carry);
+       }
++      v[r.next++] = carry;
+     }
+     std::sort(v.begin() + begin, v.begin() + r.end, less);
+     begin = r.end;
