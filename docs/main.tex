@@ -1,0 +1,1662 @@
+% RouteLSM research manuscript, revised from the supplied experimental update.
+% 中文：本文依据已提供的工作稿、实验总结和新增正式实验结果修订。
+% English prose is followed by Chinese translation comments.
+% 中文：英文正文段落后附中文翻译注释，中文不进入排版输出。
+\documentclass[sigconf, nonacm]{acmart}
+
+%%% do not modify the following VLDB block %%
+%%% VLDB block start %%%
+\usepackage{pvldb}
+%%% VLDB block end %%%
+
+\usepackage{amsmath}
+\usepackage[english]{babel}
+\usepackage{booktabs,array}
+\usepackage{graphicx}
+\usepackage{xspace}
+\hyphenation{SSTs hits still}
+\newcommand{\sys}{RouteLSM\xspace}
+\newcommand{\proven}{\textsc{Proven}\xspace}
+\newcommand{\cleanmiss}{\textsc{CleanMiss}\xspace}
+\newcommand{\fallback}{\textsc{Fallback}\xspace}
+\newcommand{\marker}{\textsc{Marker}\xspace}
+\newcommand{\code}[1]{\texttt{#1}}
+\renewcommand\vldbdoi{XX.XX/XXX.XX}
+\renewcommand\vldbpages{XXX-XXX}
+\renewcommand\vldbavailabilityurl{}
+
+\begin{document}
+\title{RouteLSM: Compact Source Navigation for Overlapping SSTables}
+% 中文标题：RouteLSM：面向重叠 SST 文件的紧凑来源导航。
+
+% AUTHOR TODO: replace with real authors, affiliations, and email addresses.
+% PVLDB 2027 uses single-blind reviewing.
+% 中文待填：PVLDB 2027 为单盲评审，投稿前填写真实作者、机构和邮箱。
+\author{Author information to be completed}
+\affiliation{
+  \institution{Affiliation to be completed}
+  \city{City to be completed}
+  \country{Country to be completed}
+}
+\renewcommand{\shortauthors}{Author information to be completed}
+
+\begin{abstract}
+Point lookups in log-structured merge-trees can spend substantial CPU
+time enumerating overlapping files even when membership filters avoid
+almost all data-block accesses. We present \sys, a compact source
+navigation layer for point-oriented workloads. It projects key classes
+onto their earliest upper source and separates two privileges:
+excluding the upper source set and authorizing a preferred probe.
+File-level membership and record-visibility checks determine the final
+answer. Conditional ownership updates and immutable publication
+maintain these privileges across flushes and compactions, while
+conservative markers retain uncertainty when files are retired.
+In a controlled eight-source configuration, navigation eliminates
+\(98.7\%\) of upper-source attempts on negative lookups, reduces reader
+CPU per request by \(53.9\%\), and raises throughput to \(2.162\times\)
+that of the same engine with navigation disabled.
+With one million 32-byte keys and 80-byte values, eight workers, and
+a 256\,MiB total memory limit, the complete engine reaches
+\(1.458\times\) the throughput of RocksDB 8.1.1 on warm uniform hits
+and \(1.506\times\) on YCSB C. With the same prototype files and its
+reader shortcut enabled, turning on source lookup improves throughput
+by 6.3\% and 10.1\%, respectively, and by 40.6\% on a stream with
+about 90\% misses. On YCSB A with 50\% updates, whole-engine throughput
+is near parity. In partial-compaction trials, storing only the first
+source reduces peak projection state by 26--45\% relative to a
+file-membership mask, at the cost of more CPU for projection edits.
+% 中文：即使成员过滤器避免了几乎全部数据块访问，LSM 树的点查询仍可能花费
+% 大量 CPU 枚举重叠文件。本文提出面向点访问负载的紧凑来源导航层 RouteLSM，
+% 将键类投影到最早上层来源，并区分两种权限：排除上层来源集合与授权优先探测。
+% 最终答案由文件级成员判断和记录可见性检查决定。条件所有权更新及不可变
+% 发布在刷盘和归并中维护这些权限，文件退休时用保守 marker 保留不确定性。
+% 在受控八来源负查询中，导航减少 98.7% 的来源尝试和 53.9% 的读线程 CPU，吞吐为 2.162 倍。
+% 百万 K32/V80、八线程与 256 MiB 总内存下，相较 RocksDB 8.1.1，
+% 整机均匀命中和 YCSB C 吞吐达 1.458 / 1.506 倍。同库固定 reader 短路径，
+% 单开来源的相应比值为 1.063 / 1.101；约 90% 缺失负载为 1.406。YCSB A 中两引擎接近。
+% 与保存全部文件成员位置的掩码相比，两种部分归并调度下首来源节省约 26%–45% 的投影峰值状态，维护 CPU 更高。
+\end{abstract}
+
+\maketitle
+%%% do not modify the following VLDB block %%
+%%% VLDB block start %%%
+\vldbtopmatter
+%%% VLDB block end %%%
+
+\section{Introduction}
+\label{sec:intro}
+
+Persistent key-value stores frequently retrieve records by their
+complete keys. Primary-key interfaces, exemplified by
+Dynamo~\cite{decandia2007dynamo}, make point access a natural target
+for specialization. Production RocksDB workloads exhibit diverse
+operation mixes and key-space locality~\cite{cao2020workloads},
+so a storage optimization must account for the work induced by each
+lookup. We target point-oriented workloads that do not require
+accelerated global ordered scans, while retaining sorted files for
+compaction and record-version processing.
+% 中文：持久化键值存储经常根据完整键读取记录。以 Dynamo 为例的主键接口
+% 使点访问成为自然的专门优化对象。生产 RocksDB 负载具有不同的操作组合和
+% 键空间局部性，因此存储优化需要考虑每类查询实际产生的工作。本文面向
+% 不要求加速全局有序扫描的点访问负载，同时保留有序文件用于归并和版本处理。
+
+An LSM-tree absorbs writes through buffering and batched
+reorganization~\cite{oneil1996lsm}. A point lookup must then locate its
+record among potentially overlapping sources. Per-file approximate
+membership queries (AMQs) avoid unnecessary data accesses, but still
+require the engine to select files, consult their metadata, and probe
+their filters. This distinction matters for cached reads, where CPU
+costs can dominate the work remaining after filtering; CPU and memory
+have become important optimization targets in
+RocksDB~\cite{dong2021rocksdb}. Improving filter allocation
+addresses false-positive I/O~\cite{dayan2017monkey}, whereas
+cross-source navigation can remove the preceding enumeration itself.
+% 中文：LSM 树通过缓冲和批量整理吸收写入，点查询随后必须在可能重叠的来源
+% 中定位记录。逐文件近似成员查询可避免无用的数据访问，但引擎仍需选择文件、
+% 访问元数据和探测过滤器。对于缓存命中的读取，这一区别尤其重要，因为过滤
+% 后剩余工作可能主要消耗 CPU；CPU 和内存也已成为 RocksDB 的重要优化目标。
+% 过滤器分配优化处理误报带来的 I/O，跨来源导航则可消除其前面的枚举工作。
+
+Existing cross-source structures already exploit this opportunity.
+Chucky compresses run information in a succinct filter;
+GRF maintains global filtering and routing information across file
+versions~\cite{dayan2021chucky,wang2024grf}.
+REMIX and Disco index multiple sorted runs to support efficient
+navigation~\cite{zhong2021remix,zhong2025disco}.
+These systems establish source selection as a useful optimization.
+Our question is how little source information a point reader needs,
+and which conditions allow that information to remain useful during
+file replacement.
+% 中文：已有跨来源结构已经利用了这一机会。Chucky 在简洁过滤器中压缩运行段
+% 信息；GRF 跨文件版本维护全局过滤和路由信息；REMIX 与 Disco 为多个有序
+% 运行段建立导航索引。这些系统证明了来源选择的优化价值。本文研究点读取
+% 最少需要保留哪些来源信息，以及在什么条件下这些信息能在文件替换中持续有效。
+
+We make two representation choices. First, we cover the overlapping
+upper tier, where candidate ambiguity is concentrated. Non-overlapping
+bottom files already admit a single range-directory candidate.
+Second, we represent key classes rather than complete keys.
+If a class records its earliest source in canonical lookup order,
+an alias may move a preferred probe earlier than the requested key's
+true first source, but cannot move it past that source.
+Membership and visibility remain the responsibility of the file reader.
+This separation enables compact navigation without treating an
+approximate identity as a returned record.
+% 中文：我们作出两个表示选择。首先只覆盖候选歧义集中的重叠上层，范围不重叠
+% 的底层已有目录可选出单个候选。其次表示键类而非完整键。如果类记录规范
+% 读取顺序中的最早来源，碰撞可以将优先探测提前，却不会越过目标键真实的
+% 首来源。成员关系和可见性仍由文件 reader 判断。这种分离允许紧凑导航，
+% 而不把近似身份当作已经找到的记录。
+
+The principal challenge is maintenance. A compaction can consume a
+class owner while an unconsumed file still contains an alias.
+A newer flush can acquire ownership before that compaction is installed,
+and old readers can retain earlier file sets. \sys addresses these
+cases through conditional ownership updates, explicit uncertainty
+markers, and immutable source images published with their file views.
+When evidence no longer authorizes exclusion or a preferred probe,
+the reader follows the complete canonical traversal.
+% 中文：主要挑战在于维护。归并可能消费某个类的所有者，而未消费文件中仍有
+% 碰撞成员；更新的刷盘可能在归并安装前取得所有权，旧读者还可能保留先前
+% 文件集合。RouteLSM 通过条件所有权更新、显式不确定性 marker，以及随文件
+% 视图发布的不可变来源图像处理这些情况。证据不再允许排除或优先探测时，
+% 读取沿完整规范序列执行。
+
+Our measurements show where this design is most effective. With eight
+upper sources and 16-byte keys/256-byte values, navigation reduces
+negative-lookup upper attempts from \(8\) to \(0.108\) per Get and
+raises throughput to \(2.162\times\) the source-disabled rate. A mixed workload with \(90\%\)
+negative requests reaches \(1.689\times\); oldest-source and bottom hits
+reach \(1.217\times\) and \(1.199\times\). The benefit diminishes for
+single-source lookups and newest-source hits, which perform little
+source enumeration. Under concurrent updates, the complete source/direct
+configuration improves read throughput by \(10.3\%\)--\(14.7\%\)
+across the evaluated write rates, including the cost of in-memory
+source maintenance.
+% 中文：测量展示了该设计最有效的情形。八个上层来源、16 B 键和 256 B 值时，
+% 来源导航将每次负查询的上层尝试从 8 降至 0.108，吞吐提高至 2.162 倍。
+% 90% 负查询混合负载达到 1.689 倍；最旧来源与底层命中分别达到 1.217
+% 和 1.199 倍。单来源和最新来源命中本来只需较少枚举，因此收益减小。
+% 并发更新下，完整 source/direct 配置在所测写速率下提高读取吞吐
+% 10.3%–14.7%，其中包含内存来源维护成本。
+
+We also ask how much of this advantage survives natural database
+loading and a common total memory limit. Across six paired fresh
+databases, warm uniform hits and YCSB C improve by \(45.8\%\) and
+\(50.6\%\) over tuned RocksDB 8.1.1. On matching prototype files
+with the reader shortcut disabled, source lookup alone gives
+\(0.993\times\) and \(1.038\times\). Its effect increases when an
+authorized candidate can also use the shortcut, or when upper-set
+exclusion resolves a negative lookup. The whole-engine comparison
+and the same-file experiment thus answer different questions.
+% 中文：六对新库的均匀命中与 YCSB C 整机吞吐分别提高 45.8% 和 50.6%。
+% 固定原型文件且关闭短路径时，仅开来源的效果为 0.993 和 1.038 倍；命中与 reader 授权有交互。
+
+We make the following contributions:
+% 中文：本文的贡献如下。
+\begin{itemize}
+  \item A class-level first-source model that separates upper-set
+  exclusion, preferred probing, and record validation, with a
+  correctness argument relative to canonical lookup.
+  % 中文：提出类级首来源模型，区分上层排除、优先探测和记录验证，并相对于
+  % 规范读取给出正确性论证。
+  \item A RocksDB-based implementation with conditional ownership
+  maintenance, conservative retirement, and file-view-consistent
+  publication and handle reuse.
+  % 中文：基于 RocksDB 实现条件所有权维护、保守退休，以及与文件视图一致
+  % 的发布和句柄复用。
+  \item An evaluation of candidate count, request mix, class precision,
+  concurrent maintenance, and resource costs that explains both the
+  strongest gains and the boundaries of the design.
+  % 中文：评估候选数、请求组合、类精度、并发维护和资源成本，解释最显著收益
+  % 及设计的适用边界。
+\end{itemize}
+
+\section{Background and Problem}
+\label{sec:background}
+
+\subsection{Source Selection in a Pinned File View}
+
+A source in \sys is an independently probed SSTable; a sorted run may
+contain several SSTables. For a logical route in a pinned file view
+\(V\), let \(\mathcal{U}_V=(S_0,\ldots,S_{m-1})\) denote its upper
+sources in canonical lookup order. Shallower stages precede deeper
+stages, and newer files precede older files within a partition.
+The bottom files have disjoint user-key ranges. The first upper
+source of a complete key \(k\), when present, is
+\begin{equation}
+ h_V(k)=\min\{i\mid k\text{ has a point record in }S_i\}.
+ \label{eq:first}
+\end{equation}
+Point records include values and point deletions. Source membership
+does not determine visibility: a snapshot sequence or callback may
+hide the first record.
+% 中文：RouteLSM 的来源是可独立探测的 SST；一个有序运行段可能包含多个 SST。
+% 对固定文件视图 V 中的一条逻辑 route，上层来源 U_V 按规范顺序排列：
+% 浅层先于深层，同一分区内新文件先于旧文件。底层用户键范围互不重叠。
+% 当完整键 k 在上层存在时，h_V(k) 为第一个包含其点记录的来源。
+% 点记录包括值和点删除。来源成员关系不决定可见性，快照序列号或回调可能
+% 隐藏首条记录。
+
+\subsection{Class-Level First Sources}
+
+A persisted hash namespace produces a 32-bit identity \(I_{32}(k)\).
+Reversible mixing and truncation yield a \(b\)-bit class \(c_b(k)\),
+with \(b=22\) by default. Both identity collisions and class folding
+can alias complete keys, so even \(b=32\) is not a complete-key index.
+For a represented class with complete coverage and valid source order,
+define
+\begin{equation}
+ g_V(c)=\min\{i\mid \exists x\in S_i:\ c_b(x)=c\}.
+ \label{eq:classfirst}
+\end{equation}
+Every upper key then satisfies
+\begin{equation}
+ g_V(c_b(k))\le h_V(k).
+ \label{eq:conservative}
+\end{equation}
+Thus, an alias can nominate an earlier file but cannot skip the key's
+first source.
+% 中文：持久化哈希命名空间产生 32 位身份 I32(k)，可逆混合和截断得到
+% b 位类 c_b(k)，默认 b=22。身份碰撞和类折叠都可使完整键共享条目，
+% 所以即使 b=32 也不是完整键索引。在覆盖完整且来源顺序有效时，已表示类
+% 的 g_V(c) 是第一个含该类成员的来源。因此每个上层键满足类首来源不晚于
+% 完整键首来源：碰撞可能提名前面的文件，但不会越过目标键的首来源。
+
+The projection exports two privileges. \cleanmiss permits exclusion
+of the upper point-record set when coverage proves class absence.
+\proven authorizes a preferred source \(S_j\) when ownership and order
+certify \(j=g_V(c_b(k))\); a singleton is authorized separately because
+it has no preceding upper source. Untrusted state uses canonical
+traversal. Explicit historical snapshots bypass the projection, and
+range-deletion evidence and visibility callbacks retain their own
+eligibility checks. A pinned file view is therefore distinct from a
+historical record snapshot.
+% 中文：投影导出两种权限。覆盖证据证明类不存在时，CleanMiss 允许排除上层
+% 点记录集合；所有权和顺序认证 j=g_V(c_b(k)) 时，Proven 授权优先来源 S_j。
+% 单来源单独获得授权，因为其前面没有其他上层来源。不可信状态使用规范
+% 遍历。显式历史快照绕过投影，范围删除证据和可见性回调保留各自的资格检查。
+% 因此固定文件视图与历史记录快照是不同概念。
+
+\subsection{Storage Organization}
+
+The prototype retains sorted SSTs and stable logical routes.
+With fanout \(f\) and upper height \(H\), it has \(P=f^{H-1}\) routes.
+Its ordered partitioner derives a partition value from the leading
+eight key bytes, independently of the projection's hashed identity.
+Upper compactions distribute records to child partitions.
+A sink compaction merges an upper input group with bottom files
+overlapping that group's minimum--maximum key interval, preserving
+non-overlapping bottom ranges. The projection is maintained above
+this organization; changing source metadata does not itself change
+physical compaction selection.
+% 中文：原型保留有序 SST 和稳定逻辑 route。扇出 f、上层高度 H 对应
+% P=f^(H-1) 条 route。有序分区器根据键前八字节产生分区值，与投影的哈希
+% 身份独立。上层归并向子分区分发记录；sink 将一组上层输入与其最小至最大
+% 键区间重叠的底层文件归并，保持底层范围互不重叠。来源投影在此组织上维护，
+% 修改来源元数据本身不会改变物理归并输入选择。
+
+\section{Motivation}
+\label{sec:motivation}
+
+\subsection{Candidate Work Remains after Filtering}
+
+Consider a warm-cache lookup over eight overlapping upper SSTs,
+containing 64,000 distinct keys, above 192,000 bottom keys.
+With 16-byte keys and 256-byte values, a negative lookup without source
+navigation attempts all eight upper files. Yet separate counter runs
+at the same geometry observe only \(0.002667\) logical DATA requests per
+Get. Figure~\ref{fig:motivation}(a) contrasts these costs with navigation
+enabled. Upper attempts fall to \(0.107556\) per Get, while the measured
+reader CPU/Get ratio is \(0.460642\). Logical DATA requests remain rare
+at \(0.002222\) per Get. The opportunity is therefore to avoid
+candidate processing on a path that is already effectively filtered.
+% 中文：考虑暖缓存下八个重叠上层 SST 的查询，上层包含 64,000 个不同键，
+% 底层包含 192,000 个键。16 B 键、256 B 值时，未开启来源导航的负查询
+% 尝试全部八个上层文件；相同几何配置的独立计数运行却只观测到每 Get
+% 0.002667 次逻辑 DATA 请求。图中开启导航后，上层尝试降至 0.107556，
+% reader CPU/Get 比为 0.460642，而逻辑 DATA 请求仍很少，为 0.002222。
+% 因此优化机会在于省去已经被有效过滤的路径上的候选处理。
+% EVIDENCE: READ-CANDIDATE-MOTIVATION-001 and independent
+% READ-CANDIDATE-DIAG-001; counter runs are not throughput samples.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/motivation_cost.pdf}
+\caption{Two opportunities for compact navigation.
+(a) Eight-source negative lookups: each metric is normalized to source
+navigation disabled; logical DATA requests are measured in separate
+counter runs and are not device I/O.
+(b) Space--precision trade-off with 300,000 upper keys in three sources.
+Memory covers the local representation and catalog. Full-key structures
+are static representation references. Points are three-seed medians.}
+% 中文：紧凑导航的两个机会。(a) 八来源负查询，各指标相对关闭来源导航归一化；
+% 逻辑 DATA 请求来自独立计数运行，不是设备 I/O。(b) 三来源、300,000 个上层
+% 键的空间与精度取舍；内存仅含局部表示和目录，完整键结构是静态表示参照。
+% 数据点为三个种子的中位数。
+\Description{A normalized cost comparison showing sharply reduced source
+attempts and reader CPU, alongside a scatter plot of local bytes per
+upper key and exact first-source accuracy for four class widths and
+two static full-key representations.}
+\label{fig:motivation}
+\end{figure*}
+
+The amount of avoidable work depends on the lookup. A negative query
+must rule out every candidate, whereas a newest-source hit can finish
+after the first attempt. Bottom and oldest-source hits lie between
+these cases because they require a real record read after source
+selection. Section~\ref{sec:candidates} evaluates all these positions
+while varying source count, rather than assuming that a single
+average request characterizes the workload.
+% 中文：可省去的工作量取决于查询类型。负查询必须排除全部候选，最新来源
+% 命中却可在第一次尝试后完成；底层和最旧来源命中还需在选源后读取真实
+% 记录，因而收益介于两者之间。后文在改变来源数时共同评估这些命中位置，
+% 不将单一平均请求视为整个负载的代表。
+
+\subsection{Precision Need Not Match Complete Keys}
+
+A source selector can leave ambiguity for downstream validation.
+Figure~\ref{fig:motivation}(b) reconstructs class representations from
+the same upper files and compares them with exact complete-key
+first-source truth. At \(b=22\), the local structure occupies
+\(1.626\) bytes per distinct upper key and identifies the exact first
+source for \(97.673\%\) of upper keys. Increasing \(b\) from 18 to 24
+raises accuracy from \(71.659\%\) to \(99.407\%\), with local cost
+increasing from \(0.867\) to \(1.943\) bytes/key. Negative-query upper
+exclusion improves from \(31.802\%\) to \(98.238\%\).
+% 中文：来源选择器可以把歧义留给后续验证。图中从同一批上层文件重建类表示，
+% 并与完整键精确首来源真值比较。b=22 时，局部结构每个不同上层键占
+% 1.626 B，对 97.673% 的上层键给出精确首来源。b 从 18 增至 24 时，
+% 准确率从 71.659% 升至 99.407%，局部成本从 0.867 增至 1.943 B/键；
+% 负查询上层排除率从 31.802% 升至 98.238%。
+% EVIDENCE: corrected M2-MOTIVATION-002, u=300,000.
+
+The exact references are a sorted array of 16-byte keys with 4-byte
+source IDs and an open-addressed table with the same payload.
+They occupy \(20.003\) and \(34.967\) bytes/key, respectively.
+These are static space references, not complete alternative engines.
+The accounting excludes shared readers, AMQs, block directories, and
+on-disk capsules. Class density \(\lambda=u/2^b\), for \(u\) distinct
+upper keys including deletion members, describes aliasing separately
+from the physical table's load factor. This permits precision to be
+chosen independently of bucket capacity and file-AMQ precision.
+% 中文：精确参照分别是保存 16 B 键和 4 B 来源编号的排序数组，以及同载荷
+% 的开放寻址表，成本分别为 20.003 和 34.967 B/键。它们是静态空间参照，
+% 不是完整替代引擎。核算不包含共享 reader、AMQ、块目录和磁盘 capsule。
+% 类密度 lambda=u/2^b 中 u 为含删除成员的不同上层键数；它描述碰撞，
+% 与物理表装载率分离，使精度可以独立于桶容量和文件 AMQ 精度选择。
+
+\subsection{Maintenance Must Preserve the Meaning of a Candidate}
+
+Compaction changes the interpretation of source information. If a
+class owner is consumed, another live source may still contain the
+class; removing its entry would turn uncertainty into a false
+negative. A newer flush may also claim that class before the planned
+compaction is installed. A useful compact representation must
+preserve the newer owner, distinguish retired ownership from absence,
+and remain consistent for readers retaining old file views.
+These requirements lead to the conditional maintenance protocol below.
+% 中文：归并会改变来源信息的含义。类所有者被消费后，其他活来源可能仍含
+% 该类；删除条目会把不确定性变为错误负结果。更新刷盘还可能在计划归并
+% 安装前取得该类所有权。因此紧凑表示必须保护更新的所有者，区分失效归属
+% 与不存在，并为保留旧文件视图的读者维持一致性。这些要求导向下述条件维护协议。
+
+\section{Design and Correctness}
+\label{sec:design}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/design_overview.pdf}
+\caption{\sys architecture. A route's immutable image couples class
+ownership with the catalog of its overlapping upper files. Source
+navigation precedes file membership and complete-record validation;
+the bottom remains range-directed. Writers prepare a private image
+and publish it with the corresponding file view. Existing readers
+retain their earlier file/image pair. A nonterminal preferred probe
+returns to the complete canonical traversal, skipping only files
+already fully processed.}
+% 中文：RouteLSM 架构。每条 route 的不可变图像将类所有权与重叠上层文件
+% 目录绑定。来源导航先于文件成员判断和完整记录验证，底层继续由范围目录
+% 定位。写入方准备私有图像，并与对应文件视图一起发布；已有读者保留旧的
+% 文件与图像组合。未终结的优先探测回到完整规范遍历，仅跳过已经完成处理
+% 的文件。
+\Description{A structural diagram of partitioned upper SSTables,
+non-overlapping bottom files, a compact class table and local source
+catalog, file-level validation, and immutable publication retaining
+old reader views.}
+\label{fig:architecture}
+\end{figure*}
+
+\subsection{Navigation and Record Validation}
+
+Figure~\ref{fig:architecture} separates source selection from the
+record reader. A lookup pins its file view and record context.
+Explicit historical snapshots use the complete historical path.
+Other requests process memtables and dedicated range-deletion sources
+before consulting the route image. Mixed-file range evidence that
+cannot be safely bypassed disables source navigation for that route.
+A trusted \cleanmiss skips the upper point sources; a \proven result
+selects a preferred file; all other states use canonical traversal.
+% 中文：图中将来源选择与记录 reader 分离。查询固定文件视图和记录上下文，
+% 显式历史快照使用完整历史路径。其他请求先处理内存表和专用范围删除来源，
+% 再查询 route 图像。无法安全绕过的混合文件范围删除证据会禁用该 route
+% 的来源导航。可信 CleanMiss 跳过上层点来源，Proven 选出优先文件，
+% 其余状态使用规范遍历。
+
+A selected file first probes its AMQ. Admitted candidates proceed
+through the head-block directory and complete-key, record-type, and
+visibility checks. A per-file miss is nonterminal. If a preferred
+probe does not finish the lookup, traversal resumes over the
+\emph{complete canonical sequence}, skipping only files already fully
+processed. It does not start at an arbitrary suffix after the
+preferred candidate. This preserves the normal handling of aliases,
+invisible records, and older visible versions.
+% 中文：选中的文件先探测 AMQ，通过后再检查链头块目录、完整键、记录类型
+% 和可见性。单文件未命中不终结查询。优先探测未完成时，重新沿完整规范序列
+% 遍历，只跳过已经完整处理的文件，而不是从候选之后任意截取后缀。这样
+% 保留碰撞、不可见记录和旧可见版本的通常处理方式。
+
+The file AMQ reuses Ribbon's static retrieval
+infrastructure~\cite{dillinger2022ribbon}, with point deletions included
+as members. The directory stores physical block extents and searchable
+fences for blocks starting a user-key version chain. A continuation-only
+block has an extent but no new head fence. A separate \emph{direct}
+shortcut avoids parts of general reader setup when eligibility and
+visibility conditions hold. It is reachable through both preferred
+and canonical probing. If it requests the full reader, that processing
+must finish before the file is marked complete. Direct is a reader
+optimization; evaluated I/O remains buffered.
+% 中文：文件 AMQ 复用 Ribbon 静态 retrieval 基础设施，点删除也纳入成员。
+% 目录保存物理块 extent，并为开始用户键版本链的块保存可搜索 fence；
+% 纯续链块有 extent，但没有新的链头 fence。独立 direct 短路径在资格和
+% 可见性条件成立时省去部分通用 reader 初始化，既可由优先探测进入，也可
+% 由规范遍历进入。若其要求完整 reader，必须完成处理后才能标记文件完成。
+% direct 是 reader 优化，所测 I/O 仍为 buffered。
+
+\subsection{Compact Source Images}
+
+Each image contains a packed class table and a local source catalog.
+A class has two reflected candidate buckets, each with four slots.
+The slot tag and bucket position recover class identity; its local
+handle resolves through the catalog to a file and canonical position.
+The catalog and ownership table belong to the same immutable image.
+Empty and singleton upper sets use lightweight specializations.
+% 中文：每个图像包含紧凑类表和局部来源目录。每个类有两个候选反射桶，
+% 每桶四槽；槽标签和桶位置恢复类身份，局部句柄经目录解析为文件及规范
+% 位置。目录与所有权表属于同一不可变图像。空上层和单来源上层采用轻量特例。
+
+Insertion uses bounded relocation and a small stash. If exact evidence
+cannot be retained, the affected bucket becomes dirty and the reader
+withdraws the corresponding navigation privilege. Resizing may change
+physical capacity or handle width without changing class identity.
+If dirty coverage cannot be transferred safely within the resize work
+limit, the optional projection is disabled. Changing class width
+requires the fuller persisted identities; it cannot recover lost bits
+from folded classes. We configure class width offline.
+% 中文：插入使用有界搬移和小 stash。无法保留精确证据时，受影响桶变脏，
+% 读取撤销相应导航权限。扩容可以改变物理容量或句柄位宽，而不改变类身份。
+% 若不能在工作限额内安全转移脏覆盖，则禁用可选投影。改变类位宽需要
+% 更完整的持久化身份，不能从折叠类恢复丢失位；本文离线配置类位宽。
+
+\subsection{Evidence and Conditional Ownership}
+
+Each upper file stores a \emph{capsule} containing scoped identities
+and binding information: namespace, protocol generation, file identity,
+logical scope, and coverage state. The capsule supplies evidence for
+source reconstruction; it is not the record dictionary. Newly built
+capsules can be handed directly to publication. Expanding a singleton
+to multiple sources additionally requires the old file's membership
+evidence.
+% 中文：每个上层文件保存 capsule，包含作用域内身份及命名空间、协议代际、
+% 文件身份、逻辑作用域和覆盖状态。capsule 为来源重建提供证据，不是记录
+% 字典。新建 capsule 可直接交给发布流程；单来源扩展到多来源还需要旧
+% 文件的成员证据。
+
+A flush introduces sources at the front of the applicable canonical
+order. The editor creates a private image, copies its small catalog,
+shares unchanged class chunks, and installs owners in canonical order.
+Shared chunks use copy-on-write. Small edits can reside in a bounded
+overlay; larger changes update the packed table. Capacity growth and
+handle widening may migrate existing classes as well as insert new ones,
+so publication cost is accounted explicitly.
+% 中文：Flush 在适用规范顺序的前端引入新来源。编辑器建立私有图像，复制小
+% 目录，共享未变类块，并按规范顺序安装所有者。共享块采用写时复制。
+% 小修改可留在有界 overlay，大修改更新紧凑表。容量增长和句柄加宽除了
+% 插入新类，也可能迁移已有类，因此显式测量发布成本。
+
+For compaction with consumed-source set \(I\), an output class replaces
+an existing owner only while that owner belongs to \(I\).
+The editor then revisits consumed-input identities. Any entry still
+owned by a consumed source becomes a \marker rather than an empty
+slot. The marker preserves uncertainty about aliases in surviving
+sources. First-source authority additionally requires a contiguous
+replacement at the same canonical position and, for classes shared
+by multiple outputs, ownership by the earliest output in final
+canonical order. Processing output evidence in that order satisfies
+the latter requirement. If these conditions cannot be certified,
+the affected privilege is revoked.
+% 中文：对于消费来源集合 I 的归并，只有当前所有者仍属于 I 时，输出类才
+% 替换已有所有者。随后重新检查消费输入身份：仍归属于已消费来源的条目
+% 变为 Marker 而非空槽，保留对存活来源中碰撞成员的不确定性。只有最终
+% 顺序认证输入在同一规范位置被连续替换，且多个输出共享的类归属于最终
+% 规范顺序中最早的输出时，才保留首来源权限。按该顺序处理输出证据可
+% 满足后一条件；无法认证这些条件时撤销受影响权限。
+% EVIDENCE: E5-OWNER-001 exercises both output orders and checks the old image.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/ownership_example.pdf}
+\caption{Conditional ownership under a delayed sink.
+A flush installed after planning owns class \(c\) before the sink
+is installed, so consuming \(I=\{S_1,S_2\}\) preserves that owner.
+The unrelated source \(U\) survives. A remaining consumed owner
+becomes a marker without deleting the live bottom record;
+class aliases still require complete-key validation.}
+% 中文：延迟 sink 下的条件所有权示例。规划后安装的 Flush 在 sink 安装前
+% 已拥有类 c，所以消费 I={S1,S2} 时保留新所有者。无关来源 U 保持存活；
+% 仍属于已消费来源的归属变为 marker，而不删除底层活记录。
+% 类碰撞仍需完整键验证。
+\Description{A before-and-after compaction example in which a new flush
+retains ownership of a colliding class and another consumed class
+becomes a conservative marker while its record moves to the bottom.}
+\label{fig:ownership}
+\end{figure}
+
+Figure~\ref{fig:ownership} illustrates why both conditions are needed.
+Overwriting an owner acquired by a newer flush could select stale data.
+Clearing a retired entry could incorrectly exclude an unconsumed alias.
+Conditional remapping preserves owners acquired by newer flushes.
+Markers prevent unresolved retired ownership from being mistaken for
+class absence, but can reduce negative exclusion after keys migrate
+to the bottom. We measure this precision loss and
+the benefit of reconstructing complete evidence in
+Section~\ref{sec:partial}.
+% 中文：示例说明两项条件为何都必要。覆盖更新 Flush 取得的所有权可能选择
+% 陈旧数据；清空失效条目可能错误排除未消费的碰撞成员。条件 remap 保留
+% 更新 Flush 获得的所有权；marker 防止把未解决的退休归属误当作类缺失，
+% 但键迁到底层后可能降低负排除能力。后文测量该精度损失及重建完整证据
+% 的收益。
+
+\subsection{Publication and Recovery}
+
+The editor finalizes the source catalog and canonical positions before
+publishing the new image with its file-set change. Readers retain the
+immutable image belonging to their pinned view. Old local handles are
+reused only after all their references in the new image have been
+replaced or converted to markers. If missing evidence prevents safe
+reference removal, the optional class state is discarded. Old readers
+continue to resolve handles against their own catalogs.
+% 中文：编辑器在随文件集合变化发布新图像前，固定来源目录和规范位置。
+% 读者保留所属固定视图的不可变图像。只有新图像中的旧句柄引用都已替换
+% 或转为 marker，才复用局部句柄；缺少证据导致不能安全清除引用时，
+% 丢弃可选类状态。旧读者继续使用自己的目录解释句柄。
+
+Recovery reconstructs source images from committed file placement and
+validated capsules. Missing optional evidence removes navigation
+privileges rather than authorizing a negative answer. Corruption of
+required placement, AMQ, directory, or record metadata follows the
+engine's error path. Copy-on-write reduces redundant copying, while
+long-lived readers may retain multiple images, readers, and memtables;
+their retained memory is measured separately from the current image.
+% 中文：恢复根据已提交文件位置和通过校验的 capsule 重建来源图像。
+% 缺少可选证据会撤销导航权限，不能授权不存在答案。必要的位置、AMQ、
+% 目录或记录元数据损坏沿引擎错误路径处理。写时复制减少冗余复制，但长读者
+% 可能保留多个图像、reader 和内存表；保留内存与当前图像分开测量。
+
+\subsection{Correctness Argument}
+
+Assume a correct canonical reader and the following invariants:
+file-view consistency; valid coverage and first-source authorization;
+complete record validation; conditional updates preserving newer owners;
+reference removal before handle reuse; and private updates followed by
+consistent publication. Range deletions and historical snapshots retain
+their canonical handling. Under these conditions, source navigation
+preserves the result of canonical lookup.
+% 中文：假设规范 reader 正确，并满足以下不变量：文件视图一致、覆盖和
+% 首来源授权有效、完整记录验证、条件更新保护更新所有者、引用清除先于
+% 句柄复用，以及私有更新后的一致发布。范围删除和历史快照保留规范处理。
+% 在这些条件下，来源导航保持规范读取结果。
+
+For \cleanmiss, complete class coverage proves that no upper point
+source contains \(k\), so skipping those sources is safe after
+applicable range state is handled. For a multisource \proven
+candidate \(S_j\), the certificate gives \(j=g_V(c_b(k))\).
+If \(k\) is present, Equation~\ref{eq:conservative} gives
+\(j\le h_V(k)\). If \(S_j\) itself contains \(k\), then
+\(h_V(k)\le j\), establishing \(j=h_V(k)\).
+The preferred reader may return only a record satisfying the original
+visibility rules. A nonterminal probe resumes the complete canonical
+sequence; other states use that sequence directly. A singleton has
+no preceding source and is safe under the same record checks.
+% 中文：对于 CleanMiss，完整类覆盖证明所有上层点来源都不含 k，处理适用
+% 范围删除状态后可以安全跳过。多来源 Proven 候选 S_j 的证据给出
+% j=g_V(c_b(k))；若 k 存在，不等式给出 j≤h_V(k)。若 S_j 自身含 k，
+% 则 h_V(k)≤j，故 j=h_V(k)。优先 reader 只能返回符合原可见性规则的
+% 记录。非终结探测恢复完整规范序列，其他状态直接使用该序列。
+% 单来源没有前驱，在相同记录检查下也安全。
+
+File replacement preserves these conditions by retaining newer owners,
+converting unresolved consumed ownership to markers, revoking
+unsupported authority, and publishing the catalog with the file set.
+Old readers cannot combine a new catalog with an old file set.
+The argument concerns the navigation layer relative to the engine's
+ordering, visibility, and installation contracts; the correctness
+tests in Section~\ref{sec:correctness} exercise these boundaries.
+% 中文：文件替换通过保留更新所有者、将未解决的消费归属转为 marker、
+% 撤销缺乏依据的权限，以及将目录随文件集合发布，保持这些条件。
+% 旧读者不会混用新目录和旧文件集合。此论证针对导航层，并以引擎的顺序、
+% 可见性和安装契约为前提；后文的正确性测试检验这些边界。
+
+\section{Evaluation}
+\label{sec:eval}
+
+We evaluate navigation benefits across candidate counts and request
+mixes, the complete read path under concurrent maintenance, and the
+design's precision and resource costs.
+% 中文：评估考察不同候选数和请求组合下的导航收益、并发维护下的完整读取
+% 路径，以及设计的精度和资源成本。
+
+\subsection{Experimental Setup}
+\label{sec:method}
+
+Experiments use a dual-socket Intel Xeon Gold 5218R host (20 physical
+cores per socket, two hardware threads per core) and Linux 6.8. The
+standard-workload host exposes 78\,GiB of RAM and stores databases on
+a KIOXIA EXCERIA PRO NVMe SSD with ext4. The controlled
+experiments use a GCC 11.4 Release build with 16-byte keys,
+256-byte values, 8\,KiB DATA blocks, no compression, and a class
+width of 22. Reads use warm buffered I/O with no user
+DATA block cache; OS page cache is uncapped. Writes enable the WAL
+with \code{sync=false}. Threads are CPU-affinitized on a shared host.
+The controlled continuous-update experiments use one reader, one
+writer, and four CPUs for background and coordinator work.
+The standard workloads in Sections~\ref{sec:standard} and
+\ref{sec:natural-ablation} use eight workers and charge the page cache
+against a fixed memory budget.
+% 中文：实验使用 Intel Xeon Gold 5218R、Linux 6.8 和 GCC 11.4 Release。
+% 受控实验记录为 16 B 键和 256 B 值，DATA 块为 8 KiB，无压缩，类位宽 22。
+% 读取采用暖缓存 buffered I/O，无用户态 DATA block cache，OS 页缓存未
+% 限额。写入开启 WAL、sync=false。线程在共享主机上绑定 CPU。
+% 受控持续更新实验采用一个读者、一个写者和四个后台/协调 CPU。标准负载使用八线程并限制总内存。
+% 中文：双路每路 20 物理核，开启 SMT；标准负载机器可用物理内存为约 78 GiB，数据盘为 KIOXIA EXCERIA PRO NVMe/ext4。
+
+Unless otherwise specified, each configuration uses three seeds. We compute a ratio
+within each matched seed and report its median; reported ranges and
+error bars are observed minima and maxima, not confidence intervals.
+Absolute throughputs are medians of completed operations per elapsed
+second. Frozen-read windows retain status/length checks and consume
+returned values; complete verification and exact branch counting run
+separately. Continuous-update windows retain the driver's generation
+checks. Reader CPU/Get measures CPU spent by the reader per completed
+Get, while process CPU includes the driver and background execution.
+% 中文：除另行说明外，每个配置使用三个种子。先在匹配种子内计算比值，再报告中位数；
+% 范围和误差条是观测最小值与最大值，不是置信区间。绝对吞吐是每实际秒
+% 完成操作数的中位数。冻结读取计时保留状态/长度检查并消费返回值，完整
+% 校验和精确分支计数另行运行。持续更新窗口保留驱动的代际检查。
+% Reader CPU/Get 为读线程每完成 Get 的 CPU，进程 CPU 包含驱动和后台执行。
+
+\begin{table*}[t]
+\centering
+\caption{Evaluation controls. Query-only source bypass retains the
+projection. Lifecycle-off omits its in-memory construction,
+maintenance, recovery, and lookup; SST capsules remain in all modes.}
+% 中文：评估控制。仅查询绕过仍保留投影；生命周期关闭省去内存投影的构建、
+% 维护、恢复和查询，各模式仍保留 SST capsule。
+\label{tab:setup}
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+Experiment & Data and layout & Window & Controlled factor \\
+\midrule
+Candidate navigation & 64k upper + 192k bottom; 1/2/4/8 sources & 10\,s & Source query off/on; direct off \\
+Continuous updates & 256k initial keys; four routes & 5\,s warmup + 30\,s & Source lifecycle $\times$ direct \\
+Reader sensitivity & 64k upper + 192k bottom; four sources & 5\,s & Value size; one/eight readers \\
+Maintenance & 64k keys; eight update/delete cycles & Full workflow & Source lifecycle; retained readers \\
+Native backends & 64k initial keys; four-route prototype & 5\,s warmup + 120\,s & Route / fork-native / RocksDB 8.1.1 \\
+Standard workloads & 1M keys; 256\,MiB total; eight workers & Fixed operations; warm reads & Whole engine; tuned RocksDB 8.1.1 \\
+Same-file attribution & 1M keys; matching SSTs and request streams & 36 timed windows & Source query $\times$ reader shortcut \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:setup} summarizes the controls. Frozen experiments share
+SSTs and query pools between query modes. Lifecycle comparisons build
+independent databases under matched input trajectories and include
+maintenance. Counter and profiling runs explain mechanisms but do not
+contribute throughput samples. All workloads are synthetic; the fixed
+overlap and high-negative configurations identify mechanism endpoints,
+without assuming their prevalence in production traces.
+% 中文：表中概括控制条件。冻结实验的查询模式共享 SST 和查询池；生命周期
+% 对照按匹配输入轨迹分别建库，并包含维护。计数和剖析运行用于解释机制，
+% 不计入吞吐样本。全部负载为合成负载；固定重叠和高负比例配置用于刻画
+% 机制端点，不假定它们在生产轨迹中的出现频率。
+
+\subsection{Candidate Count and Request Mix}
+\label{sec:candidates}
+
+We hold the total upper and bottom populations at 64,000 and 192,000
+keys, respectively, and vary the upper-source count from one to eight.
+The layout uses one route and a 4\,MiB target SST size; background
+compaction is paused while each frozen view is measured.
+One reader accesses newest-source, oldest-source, age-uniform upper,
+bottom, and never-written negative keys. Mixed pools contain
+\(0\%\), \(10\%\), \(50\%\), or \(90\%\) negatives, with remaining hits
+split bottom:upper in a \(5:4\) ratio. Both modes disable direct and
+retain the same projection. Each 9,000-request pool is warmed before
+the 10\,s window.
+% 中文：固定上层和底层键数分别为 64,000 和 192,000，改变上层来源数为
+% 一至八。布局使用一条 route 和 4 MiB 目标 SST，在测量冻结视图期间暂停
+% 后台归并。单读者分别查询最新来源、最旧来源、来源年龄均匀的上层、底层和
+% 从未写入负键。混合池含 0%、10%、50% 或 90% 负请求，剩余命中按
+% bottom:upper=5:4 分配。两模式都关闭 direct，并保留同一投影。
+% 每个 9,000 请求池在十秒测量窗口前预热。
+% EVIDENCE: READ-CANDIDATE-MOTIVATION-001, seeds 202/303/404.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/candidate_navigation.pdf}
+\caption{Effect of candidate overlap and request mix.
+Throughput is normalized to source query bypass at the same geometry;
+direct is off. Each point is a median of three paired ratios.
+(a) Lookup position and source count. (b) Mixed-request negative fraction,
+with remaining hits split bottom:upper \(5:4\).
+The \(10\%\) pool uses periodic request ordering; the other mixed pools
+are shuffled.}
+% 中文：候选重叠和请求组合的影响。吞吐相对相同几何布局下绕过来源查询的
+% 配置归一化，direct 关闭。每点为三个配对比值的中位数。(a) 命中位置和
+% 来源数；(b) 混合请求负比例，剩余命中按 bottom:upper=5:4。
+% 10% 混合池采用周期请求顺序，其余混合池打乱。
+\Description{Two line charts showing throughput ratios across one, two,
+four, and eight sources, and across zero, ten, fifty, and ninety percent
+negative requests. The eight-source negative case reaches 2.162 times
+and the ninety-percent-negative mixture reaches 1.689 times.}
+\label{fig:candidates}
+\end{figure*}
+
+Figure~\ref{fig:candidates}(a) shows the largest gain where canonical
+lookup has the most candidates to reject. Eight-source negative
+throughput reaches \(2.162\times\ [2.156,2.178]\), with the
+\(53.9\%\) reader-CPU reduction shown in Figure~\ref{fig:motivation}.
+Oldest-source and bottom hits reach \(1.217\times\ [1.206,1.261]\)
+and \(1.199\times\ [1.188,1.204]\). Successful lookups continue to
+pay for data access and record validation after navigation.
+The one-source negative ratio is \(1.005\times\), while eight-source
+newest hits reach \(0.967\times\): an extra navigation step has little
+work to remove when the first source already answers.
+% 中文：图(a)中，规范读取需要排除最多候选时收益最大。八来源负查询吞吐
+% 达到 2.162 [2.156,2.178] 倍，对应动机图中 53.9% 的读线程 CPU 降低。
+% 最旧来源和底层命中分别达到 1.217 [1.206,1.261] 和
+% 1.199 [1.188,1.204] 倍。成功查询在导航后仍需数据访问和记录验证。
+% 单来源负查询比为 1.005，八来源最新命中为 0.967；第一来源已能回答时，
+% 额外导航几乎没有可省去的工作。
+
+The benefit extends to mixed requests
+(Figure~\ref{fig:candidates}(b)). With eight sources, \(10\%\),
+\(50\%\), and \(90\%\) negative mixtures achieve \(1.157\times\),
+\(1.246\times\), and \(1.689\times\), respectively.
+The high-negative point has an observed range of
+\([1.677,1.706]\) and reduces reader CPU/Get by \(40.6\%\).
+Changing source count also changes file size and metadata; changing
+mixture can change request ordering. The matched off/on contrast
+within each configuration isolates the navigation effect.
+% 中文：收益也适用于混合请求。八来源下，10%、50% 和 90% 负查询组合
+% 分别达到 1.157、1.246 和 1.689 倍。高负比例点的观察范围为
+% [1.677,1.706]，reader CPU/Get 降低 40.6%。改变来源数也会改变文件
+% 大小和元数据，改变混合配方可能改变请求顺序；每个配置内部的匹配
+% off/on 对照隔离来源导航效果。
+
+\subsection{Complete Read Path under Concurrent Updates}
+\label{sec:concurrent}
+
+We next cross source lifecycle off/on (\(S_0/S_1\)) with direct
+off/on (\(D_0/D_1\)). The database starts with 192,000 fixed keys and
+64,000 mutable keys. Reads comprise \(80\%\) fixed-domain requests,
+\(10\%\) mutable-domain requests, and \(10\%\) never-written keys.
+The writer updates, deletes, and reinserts mutable keys.
+Fixed-domain requests are not cold-cache requests or guaranteed
+bottom hits. The default configuration uses four routes, 1\,MiB
+target SSTs, and one synchronous flush per 1,000 writes.
+Source-off is set before Open and removes the in-memory projection
+lifecycle; all four modes retain capsules, AMQs, and exact directories.
+% 中文：随后将来源生命周期关闭/开启 S0/S1 与 direct 关闭/开启 D0/D1
+% 交叉。初始数据库含 192,000 个固定键和 64,000 个可变键；读取为
+% 80% 固定域、10% 可变域和 10% 从未写入键。写者更新、删除并重插可变键。
+% 固定域请求不表示冷缓存，也不保证命中底层。默认使用四条 route、
+% 目标 SST 1 MiB，每 1,000 次写同步 Flush。Source-off 在 Open 前设置，
+% 省去内存投影生命周期；四模式均保留 capsule、AMQ 和精确目录。
+% EVIDENCE: P2-MIXED-001, P2-RATE8K-001, P2-RATE32K-001.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/concurrent_update.pdf}
+\caption{Concurrent source maintenance and reader optimization.
+(a) Lifecycle/direct factorial at 16k offered writes/s.
+(b) Complete configuration \(S_1D_1/S_0D_0\) at three write rates.
+(c) Reader CPU/Get and window process CPU for the same comparison.
+Flush batch is 1,000 writes. Points are three-seed paired medians;
+throughput whiskers show observed min--max ranges.
+The complete configuration's median throughput is 291k, 281k, and
+266k Gets/s at 8k, 16k, and 32k writes/s.}
+% 中文：并发来源维护与 reader 优化。(a) 16k 提供写速率下生命周期/direct
+% 四格；(b) 三个写速率下完整配置 S1D1/S0D0；(c) 同一对照的 reader
+% CPU/Get 和窗口进程 CPU。Flush 批量为 1,000 次写。点为三种子配对
+% 中位数，吞吐误差线为观察 min–max。完整配置在 8k、16k、32k 写入/秒
+% 下的中位数吞吐分别约为 291k、281k、266k Gets/秒。
+\Description{A central factorial comparison, a three-point write-load
+throughput curve, and corresponding reader and process CPU ratios.
+Combined throughput gains range from 10.3 to 14.7 percent.}
+\label{fig:concurrent}
+\end{figure*}
+
+At 16k writes/s, source alone improves throughput by
+\(1.063\times\ [1.060,1.072]\), and direct alone by
+\(1.052\times\ [1.040,1.056]\).
+Together they achieve \(1.121\times\ [1.101,1.126]\)
+(Figure~\ref{fig:concurrent}(a)).
+Adding direct with source already enabled yields \(1.046\times\);
+adding source with direct enabled yields \(1.061\times\).
+These measured combinations show complementary benefits despite
+ongoing source construction, updates, and reclamation.
+% 中文：16k 写入/秒时，单独 source 达到 1.063 [1.060,1.072] 倍，
+% 单独 direct 达到 1.052 [1.040,1.056] 倍；组合达到
+% 1.121 [1.101,1.126] 倍。在 source 已开时增加 direct 为 1.046 倍，
+% 在 direct 已开时增加 source 为 1.061 倍。这些实测组合说明两项收益互补，
+% 并且包含持续来源构建、更新和回收。
+
+Across 8k, 16k, and 32k offered writes/s, the combined throughput
+ratios are \(1.103\times\), \(1.121\times\), and \(1.147\times\)
+(Figure~\ref{fig:concurrent}(b)). At 32k, the range is
+\([1.141,1.152]\); reader CPU/Get falls by \(12.9\%\), while process
+CPU rises by \(2.1\%\). Absolute read throughput decreases as the
+offered write rate increases. Because the flush batch is fixed,
+the sweep also increases flush frequency. The ratios describe the
+benefit at each pressure point, not an increase in absolute capacity.
+% 中文：8k、16k、32k 提供写入/秒下，组合吞吐比分别为 1.103、1.121
+% 和 1.147。32k 的范围为 [1.141,1.152]，reader CPU/Get 降低
+% 12.9%，进程 CPU 增加 2.1%。提供写速率提高时，绝对读取吞吐下降；
+% 固定 Flush 批量也使刷盘频率随之提高。这些比值描述各压力点上的收益，
+% 而不是绝对处理容量提高。
+
+Independent request-path samples at the central configuration connect
+the gain to candidate exclusion. With both optimizations enabled,
+fixed-domain requests have about \(4.396\) canonical upper candidates
+but only \(0.016\) actual upper attempts per Get.
+Mutable-domain requests average \(2.637\) attempts and encounter
+retired class state in \(58.22\%\) of sampled paths.
+Retired class state indicates unavailable navigation authority,
+not that every complete key in that class has moved to the bottom.
+% 中文：中心配置的独立请求路径采样将收益与候选排除联系起来。两项优化均
+% 开启时，固定域每 Get 约有 4.396 个规范上层候选，但实际只尝试 0.016
+% 个上层来源。可变域平均尝试 2.637 次，在 58.22% 的采样路径中遇到
+% retired 类状态。这表示缺少导航授权，不表示该类每个完整键都已下沉。
+% EVIDENCE: P2-DIAG-001, independent from timed performance runs.
+
+We also track service costs. At 32k writes/s, the combined
+configuration's mutable-domain sampled Get p99 ratio is
+\(1.070\), with an observed range of \([0.999,1.088]\).
+Its three runs complete 960,000--960,001 writes within the window.
+One source-only run completes 726,000 writes and carries 234,000
+writes beyond the deadline. This shortfall belongs to \(S_1D_0\),
+not to the complete-configuration comparison in
+Figure~\ref{fig:concurrent}(b). Throughput is therefore reported
+together with CPU, tail latency, and write progress.
+% 中文：同时记录服务代价。32k 写入/秒时，组合配置可变域采样 Get p99
+% 比为 1.070 [0.999,1.088]；三个运行在窗口内完成 960,000–960,001
+% 次写。一个 source-only 运行只完成 726,000 次写，截止时欠 234,000。
+% 该不足属于 S1D0，不属于图(b)的完整配置对照。因此吞吐与 CPU、尾延迟
+% 和写入进度共同报告。
+
+\subsection{Configuration Sensitivity}
+\label{sec:sensitivity}
+
+\paragraph{Flush batching.}
+At 16k writes/s, increasing the flush batch from 1,000 to 8,000
+reduces nominal flush frequency from 16/s to 2/s.
+The combined optimization's throughput ratio remains similar:
+\(1.117\times\ [1.099,1.122]\), versus \(1.121\times\) with the
+default batch. For \(S_1D_1\), the larger batch uses \(0.755\times\)
+the window process CPU and achieves \(0.982\times\) the absolute
+read throughput. Median compaction SST output falls from 2.192\,GB
+to 0.391\,GB. These bytes exclude WAL and flush output.
+After idle, the larger batch retains six upper files whereas the
+default retains none. Batching therefore changes memtable residence
+and the terminal file layout as well as maintenance work.
+% 中文：16k 写入/秒时，Flush 批量从 1,000 增至 8,000，使名义频率从
+% 每秒 16 次降至 2 次。组合优化吞吐比仍接近：1.117 [1.099,1.122]，
+% 默认批量为 1.121。对 S1D1，较大批量的窗口进程 CPU 为 0.755 倍，
+% 绝对读取吞吐为 0.982 倍；归并 SST 输出中位数从 2.192 GB 降至
+% 0.391 GB，该字节数不含 WAL 和 Flush 输出。空闲后较大批量保留六个
+% 上层文件，默认批量则没有。因此批量同时改变内存表驻留、终态文件布局
+% 和维护工作。
+% EVIDENCE: P2-FLUSH8K-001 and P2-FLUSH-COMPARE-001.
+
+\begin{table}[t]
+\centering
+\caption{Leaf-group sensitivity at 32k writes/s in an independent
+paired experiment. Ratios are medians [min, max]. The \(g=2\)
+on/off comparison has unequal window write work.}
+% 中文：独立配对实验中 32k 写入/秒的 leaf 分组敏感性。比值为中位数
+% [最小值,最大值]；g=2 的开关对照具有不同窗口写入工作量。
+\label{tab:grouping}
+\small
+\begin{tabular}{@{}lc@{}}
+\toprule
+Comparison & Read throughput ratio \\
+\midrule
+$S_1D_1/S_0D_0$, default $g=1$ & 1.128 [1.111, 1.140] \\
+$S_1D_1/S_0D_0$, $g=2$ & 1.171 [1.110, 1.184] \\
+$g=2/g=1$, $S_1D_1$ fixed & 1.006 [1.001, 1.009] \\
+$g=2/g=1$, $S_0D_0$ fixed & 0.979 [0.962, 1.001] \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Leaf grouping.}
+Table~\ref{tab:grouping} varies the existing leaf-group option
+without changing the source algorithm. The \(g=2\) configuration
+has the highest observed within-group combination ratio,
+\(1.171\times\). However, two of its disabled runs perform approximately
+76k and 89k additional writes while catching up from warmup.
+Holding \(S_1D_1\) fixed, changing \(g=1\) to \(g=2\) improves reads
+by only \(0.61\%\), with fixed-domain p99 increasing by \(2.25\%\).
+Mutable-domain p99 rises by \(5.16\%\) at the median and by
+\(21.46\%\) in the worst observed seed.
+The independent default-group ratio is \(1.128\times\), compared
+with \(1.147\times\) in the write-rate experiment.
+We retain \(g=1\) as the default and distinguish the highest
+configuration ratio from the effect of changing grouping.
+% 中文：表中改变已有 leaf 分组选项，不修改来源算法。g=2 的组内组合
+% 观测比最高，为 1.171；但其两个关闭模式运行在追赶预热欠账时分别额外
+% 执行约 76k 和 89k 次写。固定 S1D1，g=1 改为 g=2 的读取增益仅
+% 0.61%，固定域 p99 增加 2.25%；可变域 p99 中位数增加 5.16%，
+% 最差观察种子增加 21.46%。独立批次默认分组比为 1.128，写速率
+% 实验则为 1.147。继续采用 g=1 为默认，并区分最高配置比和修改分组的效果。
+% EVIDENCE: P2-LEAF-001 and P2-LEAF-COMPARE-001.
+
+\begin{table}[t]
+\centering
+\caption{Frozen-reader sensitivity with four upper sources.
+Both source and direct are enabled. CPU/Get and QPS ratios are paired
+medians against both disabled; QPS is in thousands/s.}
+% 中文：四上层来源的冻结 reader 敏感性，source 和 direct 均开启。
+% CPU/Get 与 QPS 比是相对两者关闭的配对中位数，QPS 单位为千次每秒。
+\label{tab:reader}
+\small
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+Value (B) & Readers & QPS & QPS ratio & CPU/Get \\
+\midrule
+256 & 1 & 396.3 & 1.133 & 0.905 \\
+256 & 8 & 2928.8 & 1.118 & 0.895 \\
+32 & 1 & 481.3 & 1.156 & 0.871 \\
+32 & 8 & 3547.3 & 1.130 & 0.885 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Value size and read concurrency.}
+Table~\ref{tab:reader} evaluates a separate frozen four-source layout
+with \(50\%\) bottom hits, \(40\%\) age-uniform upper hits, and
+\(10\%\) negatives. Both optimizations improve 256-byte-value
+throughput by \(1.133\times\ [1.100,1.146]\) with one reader and
+\(1.118\times\ [1.101,1.130]\) with eight readers on distinct
+physical cores. The combined path scales by \(7.376\times\) from
+one to eight readers. Smaller values increase absolute throughput,
+but do not substantially amplify the relative gain. These results
+test read concurrency separately from the single-reader update study.
+% 中文：表中另测冻结四来源布局，含 50% 底层命中、40% 年龄均匀上层命中
+% 和 10% 负请求。256 B 值下，两项优化在单读者中达到
+% 1.133 [1.100,1.146] 倍，八个不同物理核读者中达到
+% 1.118 [1.101,1.130] 倍；组合路径从一到八读者扩展 7.376 倍。
+% 小值提高绝对吞吐，但未明显放大相对收益。这些结果独立于单读者更新
+% 实验检验读取并发。
+% EVIDENCE: READ-SHAPE-CONFIRM-001; timing uses actual latest completion,
+% with deadline checks every 64 reads. No latency percentile in this family.
+
+\subsection{Maintenance Cost and Retained Views}
+\label{sec:lifecycle}
+
+We isolate incremental projection lifecycle cost over 64,000 keys and
+eight update cycles with direct disabled. Each cycle issues one
+operation per key, deleting a rotating \(20\%\) and putting the
+remainder, with four flushes and sequentially drained compactions.
+The off mode omits in-memory source construction, updates, and
+recovery, but still generates and stores capsules.
+% 中文：在 64,000 个键和八个更新周期中关闭 direct，隔离来源投影生命周期
+% 增量成本。每周期每键操作一次，轮转 20% 执行 Delete，其余 Put，
+% 并进行四次 Flush、顺序排空归并。关闭模式省去内存来源构建、更新和恢复，
+% 仍生成和保存 capsule。
+% EVIDENCE: M5-DECISION-001.
+
+\begin{table}[t]
+\centering
+\caption{Incremental source lifecycle cost. CPU covers the measured
+write-batch, flush, and compaction workflow. Ratios are paired
+medians [min, max]; reopen times are warm-cache medians.}
+% 中文：来源生命周期增量成本。CPU 覆盖写批、Flush、归并测量流程；
+% 比值为配对中位数及最小最大范围，重开时间为暖缓存中位数。
+\label{tab:maintenance}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Metric & No old iterators & Up to four \\
+\midrule
+Workflow CPU on/off & 1.075 [1.054, 1.089] & 1.069 [1.055, 1.086] \\
+Warm open off/on (ms) & 8.997 / 20.530 & 9.517 / 20.511 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:maintenance} reports \(7.45\%\) additional workflow CPU
+without retained iterators and \(6.87\%\) with up to four.
+The workflow includes driver write generation, rather than only
+engine instructions. A separate retention census at a three-upper
+checkpoint accounts for about 364\,kB of current-view components and
+1.45\,MB with four old iterators retained. Releasing old readers
+reduces source-arena live bytes from 406,248 to 408; memtable retention
+also falls independently. This component census explains retention,
+but does not measure whole-engine memory under a fixed RAM budget.
+% 中文：表中无旧迭代器时流程 CPU 增加 7.45%，最多保留四个时增加 6.87%。
+% 流程包含驱动生成写入，不仅是引擎指令。另一次三上层检查点核算中，
+% 当前视图组件约 364 kB，保留四个旧迭代器后约 1.45 MB。
+% 释放旧读者使来源 arena 活字节从 406,248 降至 408，内存表保留量也独立
+% 下降。组件核算解释保留成本，但不构成固定 RAM 预算下的整引擎内存测量。
+% EVIDENCE: M45 and M5 valid formal batches from the earlier summary.
+
+\subsection{Precision through Partial Compaction}
+\label{sec:partial}
+
+We exercise partial upper consumption using the real planner and
+installation path. An eager schedule drains ready work after each
+flush; an interleaved schedule installs additional flushes between
+planning and execution. Updates, point deletion, and reinsertion
+preserve canonical replacement conditions across 276 route transitions.
+Table~\ref{tab:partial} compares projection use with query bypass in
+each schedule's frozen views, with direct disabled.
+% 中文：通过真实规划器和安装路径测试部分消费上层。eager 调度在每次 Flush
+% 后排空就绪工作；interleaved 在规划和执行间安装额外 Flush。
+% 更新、点删除和重插在 276 次 route 转换中保持规范替换条件。
+% 表中在各调度自身的冻结视图比较使用投影与查询绕过，direct 关闭。
+% EVIDENCE: M6-PARTIAL-002; schedules are sequential interleavings.
+
+\begin{table}[t]
+\centering
+\caption{Projection-use/bypass throughput after partial compaction.
+Entries are paired medians [min, max]. Each schedule uses its own
+frozen layouts.}
+% 中文：部分归并后使用/绕过投影的吞吐比。条目为配对中位数和观察范围，
+% 每种调度使用自身冻结布局。
+\label{tab:partial}
+\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Request & Eager & Interleaved \\
+\midrule
+Bottom value & 1.044 [1.032, 1.046] & 0.954 [0.953, 0.960] \\
+Deleted & 1.018 [1.013, 1.019] & 1.082 [1.079, 1.088] \\
+Never written & 1.167 [1.166, 1.187] & 1.944 [1.928, 1.960] \\
+Upper value & 0.989 [0.979, 0.993] & 1.111 [1.101, 1.113] \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All checked upper members retain legal preferred candidates.
+However, after interleaved partial sinks, \(99.860\%\) of sampled
+bottom-value requests enter a state without navigation authority,
+and both query modes average 4.500 upper attempts. Upper-value
+attempts still fall from about 4.602 to 1.009. Thus, conservative
+maintenance preserves correctness while negative exclusion can
+degrade, producing the \(0.954\times\) bottom-hit result in the table.
+% 中文：全部受检上层成员仍具有合法优先候选。但交错部分 sink 后，
+% 99.860% 的采样底层值请求进入无导航授权状态，两模式均平均尝试 4.500
+% 个上层来源；上层值尝试仍从约 4.602 降至 1.009。因此保守维护保持正确性，
+% 负排除却可能退化，产生表中底层命中的 0.954 倍结果。
+
+On one selected partial-sink view, a private reconstruction from all
+remaining capsules restores complete evidence without changing SSTs,
+sequences, or requests. Upper attempts per bottom hit fall from 3.000
+to 0.001465, and clean misses rise from zero to \(99.951\%\).
+Bottom-hit throughput improves by \(1.126\times\) over the current
+image and \(1.081\times\) over query bypass.
+Rebuilding 15 capsules costs a median 10.468\,ms of warm-cache
+thread CPU. This experiment measures recoverable precision;
+online triggering, publication interference, and benefit lifetime
+are separate policy questions.
+% 中文：在一个选定部分 sink 视图中，读取全部剩余 capsule 的私有重建在
+% 不改变 SST、序列和请求的条件下恢复完整证据。每次底层命中的上层尝试
+% 从 3.000 降至 0.001465，CleanMiss 从零升至 99.951%。
+% 底层命中吞吐相对当前图像为 1.126 倍，相对查询绕过为 1.081 倍。
+% 重建 15 个 capsule 的暖缓存线程 CPU 中位数为 10.468 ms。
+% 此实验衡量可恢复精度；在线触发、发布干扰和收益寿命属于独立策略问题。
+% EVIDENCE: M7-REBUILD-001.
+
+\subsection{Correctness Coverage}
+\label{sec:correctness}
+
+The regression suite contains 152 distinct tests covering source and
+direct modes, lifecycle-off reopening, snapshots, point and range
+deletions, visibility callbacks, and retained readers.
+Validation under partial compaction additionally checks legal preferred
+candidates, false clean misses, consumed files, and frozen-view answers;
+35.8 million non-timed Get checks pass. Eight additional ownership-editor
+cases place two distinct identities from one class into two compaction
+outputs. We vary output order, agreement with the installed file order,
+and the presence of a newer flush. Each check retained the newer flush
+owner, selected the first permitted output, or revoked the preferred
+probe as required. The pinned old image kept its original owner in
+all eight cases.
+% 中文：回归套件含 152 个不同测试，覆盖 source/direct 组合、生命周期
+% 关闭后的重开、快照、点与范围删除、可见性回调和旧读者。部分归并验证另
+% 检查合法优先候选、错误 CleanMiss、消费文件及冻结视图答案，3,580 万次非计时 Get 检查通过。
+% 中文：补充八组双输出同类碰撞编辑器检查，覆盖较新 flush、输出顺序及与最终顺序一致性；旧图均保留原所有者。
+
+We also interrupt a process while a partial compaction replaces six
+files in a 24-file view. Each of three independent histories has
+2,755--2,849 keys resolving to a retirement marker and a synchronized
+WAL. We exit either immediately before the MANIFEST transaction or
+after it succeeds but before the next SuperVersion is installed.
+At first reopen, before new compactions start, all three early exits
+recover the original 24 files byte-for-byte. All three later exits
+recover 19 files, preserving the untouched 18 and installing one new
+output. The durable sequence is 37,000 in every case. At this reopen
+and a subsequent normal start, we check all 16,000 inserted keys
+(including point deletions) and 2,048 never-inserted keys with source
+lookup both enabled and disabled. All 433,152 full Gets match the
+logical reference. These cuts cover process termination on the local
+filesystem after WAL synchronization. Device power loss remains untested.
+% 中文：在 WAL 已同步且仍有活动退役标记的部分归并上，三种子各测试 MANIFEST 前后两种进程中断。
+% 事务前重开为旧的 24 文件视图，事务后重开为新的 19 文件视图；两个开关和两次重开共 433,152 次核对通过。
+% EVIDENCE: E5-LIVE-MARKER-CRASH-001.
+
+\subsection{Comparison with Native Backends}
+\label{sec:native}
+
+We compare the Route backend with native BlockBasedTable and leveling
+in the same fork, and with official RocksDB 8.1.1. These experiments
+use 64,000 initial keys and a read mix with \(80\%\) fixed-domain,
+\(10\%\) mutable-domain, and \(10\%\) negative requests. They share
+the API driver, durability, CPU placement, and explicit
+flush schedule across backends. Native configurations use three
+levels, a 4\,MiB base, a size multiplier of four, dynamic level sizing,
+10-bit Bloom filters, and L0 thresholds 4/20/36.
+Route uses four routes with source enabled and direct disabled.
+Each backend builds and warms its own layout. These are whole-backend
+comparisons, separate from the lifecycle ablations above.
+% 中文：将 Route 后端与同分支原生 BlockBasedTable 加 leveling，以及
+% 官方 RocksDB 8.1.1 比较。该组使用 64,000 个初始键，读取按
+% 固定/可变/负请求=80/10/10，后端共享 API 驱动、持久性、CPU 放置和
+% 显式 Flush 调度。原生配置为三级、4 MiB 基层、大小倍率四、动态层级、
+% 10 位 Bloom 和 L0 阈值 4/20/36。Route 为四条 route，开启 source、
+% 关闭 direct。各后端构建和预热自身布局，属于整体后端比较，独立于前述
+% 生命周期消融。
+% EVIDENCE: SYS2-LONG-001 and SYS2-RATE-001.
+% Upstream release v8.1.1 at 6a436150417120a3f9732d65a2a5c2b8d19b60fc.
+
+\begin{table*}[t]
+\centering
+\caption{Backend throughput and resource costs in 120\,s windows.
+Values are three-seed medians. Compaction bytes are SST output,
+excluding WAL and flush output. Route enables source navigation
+and disables direct. Rates refer to offered writes/s.}
+% 中文：120 秒窗口中的后端吞吐和资源成本，均为三种子中位数。
+% 归并字节是 SST 输出，不含 WAL 和 Flush 输出。Route 开启来源导航，
+% 关闭 direct。速率为提供写入/秒。
+\label{tab:native}
+\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{Read throughput (k/s)}
+& \multicolumn{2}{c}{Process CPU (s)}
+& \multicolumn{2}{c}{Compaction output (MiB)} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(l){6-7}
+Backend & 16k & 32k & 16k & 32k & 16k & 32k \\
+\midrule
+Same-fork native & 249.6 & 236.9 & 179.9 & 222.9 & 1714.5 & 3428.9 \\
+RocksDB 8.1.1 & 260.2 & 244.5 & 178.9 & 221.0 & 1714.4 & 3428.9 \\
+Route, source only & 323.4 & 306.0 & 204.5 & 271.2 & 2421.7 & 4843.4 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+At 16k and 32k writes/s, paired read-throughput ratios against
+RocksDB are \(1.238\times\ [1.236,1.260]\) and
+\(1.244\times\ [1.231,1.289]\).
+Against same-fork native they are \(1.296\times\) and
+\(1.284\times\). Table~\ref{tab:native} also shows higher process
+CPU and compaction output. At 16k, sampled peak process RSS is
+60.4\,MiB for Route, 51.3\,MiB for fork-native, and 50.6\,MiB
+for RocksDB. The read advantage is therefore accompanied by
+layout and resource trade-offs, rather than representing an isolated
+projection speedup or a fixed-total-memory comparison.
+% 中文：16k 和 32k 写入/秒时，相对 RocksDB 的配对读取吞吐比分别为
+% 1.238 [1.236,1.260] 和 1.244 [1.231,1.289]；相对同分支原生为
+% 1.296 和 1.284。表中同时显示更高进程 CPU 和归并输出。16k 时，
+% Route、同分支原生和 RocksDB 的采样峰值 RSS 分别为 60.4、51.3、
+% 50.6 MiB。因此读取优势伴随布局和资源取舍，不是投影独立加速，也不
+% 构成固定总内存对照。
+
+\subsection{Standard Workloads under a Total Memory Limit}
+\label{sec:standard}
+
+We load one million unique 32-byte keys with 80-byte values on NVMe
+and ext4. Each engine runs alone in a fresh cgroup v2 with 256\,MiB
+of total memory and swap disabled from load onward. The budget covers
+the engine, driver, and charged filesystem pages. Both engines use
+4\,KiB data blocks, a 4\,MiB write buffer, mmap, no compression, and
+WAL with asynchronous acknowledgments (\code{sync=false}).
+After load, we flush, drain normal background work, and warm the read
+path. \sys uses 16 routes, restart interval 4, and no data-block cache.
+For official RocksDB 8.1.1 with leveling, we screen cache sizes and
+restart intervals on separate seeds. Its confirmed interval/cache
+(MiB) are 16/0 for uniform hits, misses, and YCSB B, 4/64 for C, and
+16/64 for A. We use a 10-bit/key Bloom filter after also screening
+14 bits/key on the miss workload.
+% 中文：百万 K32/V80 从建库起同受 256 MiB cgroup 限制，含客户端和文件缓存，禁用 swap。
+% 两端采用 4 KiB 块和 mmap，官方依负载筛选块缓存及重启间隔，筛选与复核用不同种子。
+
+\code{db\_bench} loads unique keys in random order with one writer.
+Read workers sample uniformly from either that domain or a tenfold
+larger domain using identical-length keys. The latter generates
+approximately 90\% misses. Of the nine million distinct
+absent keys, 99.9756\% lie between the smallest and largest loaded key
+of their route. We also run the C++ YCSB CoreWorkload and Client, with a single
+80-byte field, scrambled Zipfian requests (\(\theta=0.99\)), and
+the standard C/B/A operation mixes~\cite{cooper2010ycsb}.
+Each pair uses the same logical requests. We check hit counts and
+returned lengths, and validate request streams separately. YCSB
+read/update latencies cover each synchronous client transaction. The
+merged histograms round up to whole microseconds.
+% 中文：db_bench 单线程不重复随机装载；扩域产生等长缺失。YCSB 为热点 C/B/A，单个 80 B 字段。
+% YCSB 在闭环线程内计完整同步事务，读写分别合并直方图，向上取整至微秒。
+
+\begin{table*}[t]
+\centering\small
+\caption{Warm whole-engine throughput under 256\,MiB total memory.
+R is \sys and U is upstream RocksDB 8.1.1. Throughputs and P99s are
+medians over independently loaded pairs. Ratios are medians of the
+within-seed ratios with their observed ranges.}
+\label{tab:standard}
+\begin{tabular}{@{}lrrrrl@{}}
+\toprule
+Workload & Pairs & R (Mops/s) & U (Mops/s) & R/U [range] & Read P99 (\(\mu\)s), R/U \\
+\midrule
+Uniform hits & 6 & 4.639 & 3.178 & 1.458 [1.358, 1.629] & 2.73 / 3.81 \\
+YCSB C (all reads) & 6 & 4.194 & 2.761 & 1.506 [1.427, 1.656] & 3 / 5 \\
+Uniform, 90\% misses & 3 & 14.796 & 6.787 & 2.148 [1.698, 2.565] & 1.89 / 2.96 \\
+YCSB B (5\% updates) & 3 & 3.301 & 2.840 & 1.157 [1.137, 1.171] & 5 / 6 \\
+YCSB A (50\% updates) & 3 & 0.961 & 0.972 & 0.989 [0.968, 1.006] & 9 / 9 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+The two fully successful read workloads improve throughput by
+45.8\%--50.6\% (Table~\ref{tab:standard}). The same six uniform-hit
+pairs load at a median 0.323/0.327 million puts/s (R/U), with a paired
+ratio of 0.997 [0.898, 1.074] before the final flush and drain.
+The high-miss workload reaches \(2.148\times\) upstream throughput with 80 million
+Gets per engine and seed. It measures sensitivity to misses with
+overlapping ranges at a specified miss frequency.
+The benefit contracts as updates increase. B and A update P99s are
+19/20 and 24/24\(\,\mu\)s. Including the post-window flush and drain
+gives B and A throughput ratios of 1.165 and 0.977.
+% 中文：均匀全命中与 YCSB C 提高 45.8% 和 50.6%，单线程装载 0.997 倍。
+% 高缺失是压力点；B/A 计入排空后的整机吞吐比分别为 1.165 和 0.977。
+% EVIDENCE: SYS4-STANDARD-TUNE-001 (six-seed matched configurations;
+% independent high-miss confirmation; B/A fresh pairs).
+
+\subsection{Full-Value Lookups against Disco}
+\label{sec:disco}
+
+Disco indexes multiple sorted runs using discriminative bits
+and partial keys~\cite{zhong2025disco}. We build the authors' DiscoDB
+implementation at revision \code{a2c6e0f} and use its full Get operation.
+All three engines link the same compiled client object. For each seed,
+they load the same permutation of one million 32-byte keys and 80-byte
+values, drain background work, reopen, and warm every key. Eight
+workers issue the same request streams. We compile the shared client
+with GCC 13.3, \code{-O3}, and \code{-march=native}. Every hit returns all 80 bytes
+and is checked byte-for-byte. Each fresh cgroup has a 256\,MiB limit
+from load onward. Independent screening favors zero cache over
+64\,MiB for Disco on both streams. Its files retain d-bits and tags.
+The authors' original build emits zero on-disk Bloom-filter bytes.
+The three on-disk sizes are 123.4, 118.0, and 119.6\,MiB for \sys,
+RocksDB, and Disco, respectively.
+% 中文：对 Disco 作者实现使用返回完整值的接口；三端共用同一已编译客户端，逐次检查整个 80 B 返回值。
+
+\begin{table}[t]
+\centering\small
+\caption{Full-value Gets per second (millions), and paired ratios over
+three independent loads. The miss stream also includes 10\% hits.}
+\label{tab:disco}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & Uniform hits & 90\% misses \\
+\midrule
+\sys & 4.089 & 16.464 \\
+RocksDB 8.1.1 & 2.771 & 6.808 \\
+DiscoDB & 4.724 & 4.260 \\
+\midrule
+\sys / RocksDB & 1.475 & 2.406 \\
+\sys / DiscoDB & 0.865 & 3.884 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On hits, \sys reaches 0.845--0.926 of Disco's throughput in the three
+pairs (Table~\ref{tab:disco}). When about 90\% of requests
+are absent, the paired ratio reverses to 3.81--3.90. Sampled P99s
+for \sys, RocksDB, and Disco are 4/6/3\(\,\mu\)s on hits and
+3/4/4\(\,\mu\)s on the miss stream. Windows contain 28 and 56 million
+queries per engine and seed. The relative advantage therefore depends
+on the proportion of successful lookups.
+This comparison covers reads after loading and draining. Measuring
+recovery or mixed updates would also require aligning durability semantics.
+% 中文：全命中时三个种子均为 Disco 更快，Route/Disco 的配对中位为 0.865；约 90% 缺失时为 3.884。
+% EVIDENCE: E2-DISCO-FULL-GET-001 (fresh02).
+
+As a sensitivity check, we forward Disco's existing Bloom settings
+to its table builder. The resulting files physically contain
+1,265,664 filter bytes per database. Full-Get throughput is
+0.984 and 0.982 of stock Disco on hits and the miss stream. The
+corresponding \sys/variant ratios are 0.898 and 3.894.
+% 中文：将原有 Bloom 选项传入建表器后，页脚证实三库各有 1,265,664 B 过滤数据，完整取值的相对排序相同。
+% EVIDENCE: E2-DISCO-BLOOM-001 (bloom02).
+
+\subsection{Source Attribution on Naturally Loaded Files}
+\label{sec:natural-ablation}
+
+The whole-engine measurements include different files, filters, and
+readers. To isolate the prototype's query choices, let \(T_{sd}\)
+be its throughput with source lookup \(s\) and the in-file shortcut
+\(d\) switched off or on. The projection remains resident in all
+four modes. For each workload and three fresh loads we hold the
+SSTs and requests fixed across modes, rotate execution order, and
+rewarm. Each uniform-hit, YCSB C, and high-miss window completes 52.0,
+56.36, and 160.0 million requests, respectively (3.220 billion
+requests across 36 windows). Instrumented replays separately measure
+source attempts, actual file-filter probes, logical DATA requests,
+and shortcut completions.
+% 中文：固定相同物理文件、读流和常驻投影，按三个种子交叉开关来源查询与 reader 短路径。
+% 三种负载共 36 个正式窗口、32.20 亿次请求；详细计数为独立重放。
+
+\begin{table*}[t]
+\centering\small
+\caption{Paired throughput ratios on the same \sys files, with observed
+three-seed ranges. CPU is measured around the worker read loop for
+\code{db\_bench} and the transaction loop for YCSB.}
+\label{tab:natural-ablation}
+\begin{tabular}{@{}llllr@{}}
+\toprule
+Workload & Source, shortcut off & Source, shortcut on & Both / neither &
+Worker ns/op, \(T_{00}\!\to T_{11}\) \\
+ & \(T_{10}/T_{00}\) & \(T_{11}/T_{01}\) & \(T_{11}/T_{00}\) & \\
+\midrule
+Uniform hits & 0.993 [0.978, 1.002] & 1.063 [1.030, 1.085] & 1.064 [1.022, 1.110] & 1835.1 $\to$ 1721.9 \\
+YCSB C & 1.038 [1.019, 1.087] & 1.101 [1.090, 1.111] & 1.122 [1.086, 1.140] & 2134.5 $\to$ 1963.2 \\
+Uniform, 90\% misses & 1.317 [1.254, 1.423] & 1.406 [1.326, 1.446] & 1.354 [1.354, 1.452] & 748.3 $\to$ 532.7 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Source lookup has the largest independent effect on the negative-heavy
+stream. Throughput rises by 31.7\% even with the shortcut
+off (Table~\ref{tab:natural-ablation}). On uniform hits it is
+\(0.993\times\) with the shortcut off and \(1.063\times\) with it on.
+The corresponding effects on YCSB C are \(1.038\times\) and
+\(1.101\times\). The multiplicative interaction
+\(T_{11}T_{00}/(T_{10}T_{01})\) is 1.083 for uniform hits, 1.050 for
+C, and 1.006 for the high-miss stream. Source proof can make an
+upper hit eligible for the shortcut, so the two changes need not
+contribute independent percentage gains.
+% 中文：短路径关闭时，来源对高缺失单独有效；开启短路径后，全命中与 Zipfian 读取也有增益。
+
+All 6144 sampled requests per workload had three canonical upper
+candidates. Among uniform hits, 89.91\% found their key in the second
+or third file. From \(T_{01}\) to \(T_{11}\), actual filter probes
+fell from 2.349 to 1.010 per uniform hit and from 2.379 to 1.021
+per YCSB C read. Logical DATA requests stayed near one in both
+workloads. Direct upper completions increased from zero to 6109/6144
+uniform hits and to 99.0\% of C samples. In the high-miss replay,
+5394 of 5469 true misses excluded the upper set. Across all
+requests, filter probes fell from 2.932 to 0.152 and logical DATA
+requests from 0.100153 to 0.099976. These observations locate the
+work saved before block access even on naturally produced files.
+% 中文：三类负载的样本都有三个规范候选，两个全读负载每次约少查 1.3 个过滤器，
+% 逻辑数据块请求约为一。高缺失全流的过滤探测从 2.932 降至 0.152 次/Get。
+% EVIDENCE: E1-STANDARD-FOUR-WAY-001.
+
+\paragraph{Read addresses from two Twitter cache traces.}
+We replay the GET/GETS addresses in file order from two one-million-record
+March 2020 samples, preserving the published anonymized keys and their
+namespaces.\footnote{Twitter cache traces, CC BY 4.0. Juncheng Yang,
+Yao Yue, and K. V. Rashmi, \href{https://www.usenix.org/conference/osdi20/presentation/yang}{OSDI 2020}.}
+Cluster 017 has 996,770 reads over 99,997 keys, and cluster 052 has
+921,543 over 246,291. The most popular 1\% of keys account for
+52.4\% and 40.1\% of reads, respectively. For each of three shuffled
+loads per cluster we prepopulate every read key with an 80-byte value.
+Each request checks the full value with source lookup on and off on
+the same files, with the in-file shortcut off. All 017 reads map to
+route 3 with one upper candidate, so source lookup saves no visits.
+All 052 reads map to route 7 with two candidates. Source lookup saves
+one upper-file attempt on 49.2\% of reads (48.3\%--50.9\% across
+loads, 47.7\%--51.3\% across consecutive 250,000-read windows and
+their final partial windows). This single-threaded replay measures
+source visits under the observed key order. It omits cache writes,
+TTL, original misses, client concurrency, and arrival timing.
+% 中文：017/052 各一百万条原始记录，原样保留匿名键及命名空间与文件内读序列；
+% 每个序列三次独立建库，预装全部读键与 80 B 值，逐请求配对并核验完整值。
+% 017 全部落在分区 3，仅一个上层候选；052 全部落在分区 7，有两个候选，
+% 49.2% 的请求省下一次上层尝试。此项计数不测生产命中率、时延或吞吐。
+% EVIDENCE: E6-TWITTER-READ-ADDRESSES-001.
+
+\subsection{What Does Storing Only the First Source Save?}
+\label{sec:position-comparison}
+
+We compare the production projection editor with a second representation
+on the same flushes, partial compactions, and SST readers. For each
+22-bit class, the alternative records all upper files containing that
+class in a 16-bit mask. It uses 64 sorted copy-on-write shards and
+supports up to 16 file slots per route. Both editors consume the same
+file evidence. At a fixed checkpoint we switch only the directory
+lookup inside the same full Get, disable the in-file shortcut, and
+verify returned values and deletions. This experiment compares two
+representations within one engine.
+% 中文：同一文件证据、同一 reader 和物理轨迹上，比较首来源与 22 位类到所有文件位置的 16 位掩码。
+
+We load 32,000 keys (16-byte keys, 256-byte values) across four
+routes, then overwrite or delete keys over two full cycles. Each of
+three seeds runs under both the eager and interleaved scheduling
+policies of Section~\ref{sec:partial}. Every run has 51 checkpoints.
+In eager order, the first-source representation uses 45.4\% less peak
+allocated projection state than the file mask. Interleaving flush and
+compaction reduces that saving to 25.8\%. The compact editor spends
+\(2.47\times\) and \(1.60\times\) as much thread CPU on edits,
+respectively. These paired medians measure the instrumented editors,
+including allocation and release inside each editor. Reading the
+shared evidence and rewriting SSTs are outside the CPU interval.
+The mask's temporary update buffer is accounted for separately from
+the immutable images.
+% 中文：顺序与交错调度下首来源分别节省 45.4% 和 25.8% 的投影峰值状态，但编辑 CPU 分别为较完整表示的 2.47 和 1.60 倍。
+
+Precision depends on where the newest record resides. At the selected
+interleaved checkpoint, bottom-only hits incur a median of 3.000 upper
+attempts with the first-source representation and fewer than 0.001
+with the mask. For never-inserted keys the two representations each
+average 0.010 attempts. Upper hits average 1.003 with either.
+Across six runs, 10.42 million comparisons to physical upper records
+and absence probes find no unsafe exclusion or preferred probe past
+the first matching file. Compact state thus has a measurable space
+benefit and can sacrifice both precision and edit CPU.
+% 中文：受退役标记影响的底层命中最能体现精度损失；未插入键和上层命中在该检查点的尝试次数接近。
+% EVIDENCE: E2-FIRST-ALL-POSITIONS-001.
+
+\paragraph{Net cost under updates.}
+We also switch the in-memory projection on or off from the start of
+separate YCSB B loads. Both configurations emit the same type of on-disk
+evidence and enable the reader shortcut. With one million keys,
+44.89 million transactions per window and three fresh pairs, the
+on/off throughput ratio is 1.024 [0.979, 1.080], or 1.026
+[0.983, 1.085] including flush and drain. Read P99 is 6\(\,\mu\)s in both
+arms. The on configuration uses about 7.96\,MiB of peak projection
+arena memory. Both start with 4,004,052 bytes of capsule evidence.
+One pair slows down with the projection enabled. The positive
+whole-engine result on B in Section~\ref{sec:standard} includes
+additional differences between the two storage engines.
+% 中文：从建库即开关内存投影，B 净吞吐中位提高 2.4%，三个种子中有一个下降；两边都写 capsule。
+% EVIDENCE: E1-YCSB-B-LIFE-001.
+
+\paragraph{Who incurs reads under YCSB A?}
+We replayed the same 6.88 million reads and 6.88 million updates
+on one fresh pair of databases under the 256\,MiB limit. We counted
+storage bytes charged to each foreground Get and Put and to each
+named background job, reconciling their sum with the process counter.
+During the transaction window, \sys incurred 405.95\,MB of reads.
+Foreground Gets accounted for 236.17\,MB (58.2\%) and compaction leaf
+tasks for 169.78\,MB (41.8\%). These groups also accounted for all
+98,529 major page faults. Upstream RocksDB incurred zero read bytes
+and zero major faults in its paired window. Both engines incurred
+zero additional read bytes during the final flush and drain.
+% 中文：A 的一对独立诊断将进程读字节与线程及具名任务对账。Route 的 405.95 MB 中，
+% 前台 Get 占 236.17 MB，归并叶任务占 169.78 MB；官方同一请求流的计时读字节为零。
+% EVIDENCE: E4-YCSB-A-IO-001.
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Filtering and source information.}
+Bloom filters and succinct AMQs such as Ribbon answer approximate
+membership queries~\cite{bloom1970,dillinger2022ribbon}.
+Monkey optimizes filter allocation analytically, while Mnemosyne
+uses workload statistics for dynamic
+tuning~\cite{dayan2017monkey,zhu2025mnemosyne}.
+Chucky associates fingerprints with compressed run identifiers,
+reducing independent-filter probing~\cite{dayan2021chucky}.
+GRF combines global range filtering with shape encoding to maintain
+routing across concurrent file versions~\cite{wang2024grf}.
+Its deterministically inferable run-ID trace supports partitioned
+merge configurations that preserve this property; general partial
+merges need not do so. \sys retains class-level first-source
+information for overlapping upper files and explicitly ties exclusion
+and preferred probing to coverage and ordering evidence.
+% 中文：Bloom 和 Ribbon 等简洁 AMQ 回答近似成员查询。Monkey 分析优化
+% 过滤器分配，Mnemosyne 使用工作负载统计动态调优。Chucky 将指纹与压缩
+% 运行段标识关联，减少独立过滤器探测。GRF 结合全局范围过滤与 shape
+% encoding，跨并存文件版本维护路由；确定可推导的运行段标识轨迹支持
+% 保持该性质的分区归并，一般部分归并未必满足。RouteLSM 为重叠上层文件
+% 保留类级首来源，并将排除和优先探测显式关联到覆盖及顺序证据。
+
+\paragraph{Indexes across sorted runs.}
+REMIX constructs a globally ordered view over sorted runs to
+accelerate range access~\cite{zhong2021remix}.
+Disco uses compact partial keys and incremental maintenance
+for multi-run indexing~\cite{zhong2025disco}.
+Both retain information for navigation across runs.
+\sys deliberately leaves class ambiguity to file membership and
+record checks, concentrating on point lookups without supplying
+their global ordered-access functionality.
+% 中文：REMIX 为多个有序运行段构建全局有序视图，加速范围访问；
+% Disco 使用紧凑部分键并增量维护多运行段索引。两者均保留跨运行段导航
+% 信息。RouteLSM 将类歧义留给文件成员和记录检查，专注点查询，不提供
+% 这类全局有序访问功能。
+
+\paragraph{Relaxed ordering and heterogeneous levels.}
+SlimDB combines semi-sorted keys, multi-level cuckoo filtering, and
+different indexing and compaction choices across
+levels~\cite{ren2017slimdb}. UniKV combines hash-oriented and sorted
+components~\cite{zhang2023unikv}.
+LSM-trie uses a hash-based hierarchy for small
+items~\cite{wu2015lsmtrie}; the CompassDB preprint explores
+hash organization and perfect hashing~\cite{jiang2024compassdb}.
+Sphinx develops a succinct dynamic perfect-hash index mapping keys
+to locations in an append-only log~\cite{maghrebi2025sphinx}.
+Our object is conservative source information for overlapping SSTs.
+The current prefix-derived partitioner is independent of the
+projection's hashed classes.
+% 中文：SlimDB 结合半有序键、多级 Cuckoo 过滤及跨层不同索引和归并选择；
+% UniKV 结合面向哈希与有序的组件；LSM-trie 为小对象采用哈希层次，
+% CompassDB 预印本探索哈希组织及完美哈希。Sphinx 构建简洁动态完美
+% 哈希索引，将键映射到追加日志位置。本文对象是重叠 SST 的保守来源信息，
+% 当前前缀派生分区器与投影的哈希类独立。
+
+\paragraph{Compaction and in-file lookup.}
+Dostoevsky and subsequent structural optimization work examine
+merging, read amplification, and space
+trade-offs~\cite{dayan2018dostoevsky,moose2024}.
+RocksDB's development also emphasizes CPU and operational costs
+beyond I/O~\cite{dong2021rocksdb}.
+Its data-block hash index accelerates lookup inside a
+block~\cite{wu2018blockhash}. \sys operates at source selection,
+while its separately controlled direct shortcut changes reader
+setup. These stages can be optimized independently.
+% 中文：Dostoevsky 及后续结构优化研究归并、读放大和空间取舍。
+% RocksDB 的发展也强调 I/O 之外的 CPU 和运行成本；其数据块哈希索引
+% 加速块内查找。RouteLSM 作用于来源选择，独立控制的 direct 短路径
+% 改变 reader 初始化，这些阶段可以分别优化。
+
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{Workload scope.}
+Benefits depend on candidate count, hit position, and whether CPU
+dominates the lookup. In the warm 256\,MiB experiments, late upper
+hits and absent keys often avoided file probes. The 50\%-update A
+workload gave near parity. In the original A runs, process-level
+storage reads were 371--395\,MB for \sys and 0.26--0.50\,MB for
+upstream. In a separate instrumented replay, foreground Gets and
+compaction leaf tasks both incurred reads on \sys. This split measures
+the issuing threads in one workload window. An independent size experiment with four million
+16-byte keys and 256-byte values, roughly 1.1\,GiB of SSTs, and
+512\,MiB total memory yielded a \(1.042\times\) uniform-hit ratio.
+A 256\,MiB load attempt at that size exhausted memory during final
+drain. Key and value sizes also differ from the million-key workload.
+Our measurements leave long mixed-workload steady states, cold-device
+behavior, and production miss frequencies open.
+% 中文：热工作集里的迟命中、缺失得益，50% 更新的 A 接近持平。原有 A 三组记录进程物理读；
+% 独立诊断将该窗口内 Route 的读取归到前台 Get 与归并叶任务。400 万 K16/V256、
+% 约 1.1 GiB SST、512 MiB 总内存的独立点为 1.042 倍；
+% 同规模 256 MiB 建库曾在排空 OOM。该点还改变了键值尺寸，不能单归因于规模。
+
+\paragraph{Precision and maintenance policy.}
+Conservative retirement preserves safety at the expense of exclusion
+precision. An online reconstruction policy must amortize publication
+cost and account for concurrent interference and the lifetime of
+recovered savings. Class width, bucket capacity, and routing are
+independent choices; full-key hash routing also changes compression
+and locality and requires its own evaluation.
+% 中文：保守退休保证安全，但会损失排除精度。在线重建策略必须摊销发布
+% 成本，并纳入并发干扰和恢复收益的持续时间。类位宽、桶容量和路由是
+% 独立选择；全键哈希路由还会改变压缩与局部性，需要独立评估。
+
+\paragraph{Physical layout.}
+The sink's range closure can select untouched files between distant
+updates. Reducing this rewrite work requires changes to input selection,
+partial-input consumption, and publication. Source navigation leaves
+these choices unchanged, which helps explain why the measured read
+gains coexist with greater compaction output.
+% 中文：sink 的范围闭包可能选中远距离更新之间未触及的文件。减少这类重写
+% 需要改变输入选择、部分输入消费和发布。来源导航不改变这些选择，这有助
+% 解释为何观察到的读取收益与更大的归并输出同时存在。
+% EVIDENCE: M3-MOTIVATION-001, random keys, 1 MiB target SSTs.
+
+\section{Conclusion}
+
+\sys reduces overlapping-SST enumeration through compact class-level
+first-source information. Conditional ownership and immutable
+publication maintain exclusion and preferred-probe privileges,
+while full-record validation preserves lookup semantics. An eight-source
+negative lookup gains \(2.162\times\) from navigation alone. Warm
+uniform hits and YCSB C gain \(1.458\times\) and \(1.506\times\)
+over RocksDB 8.1.1 under a common total memory limit. On the
+same naturally loaded files, source lookup with the shortcut enabled
+gives \(1.063\times\) and \(1.101\times\). Exclusion of absent classes,
+authorization of upper hits, and the cost of updating the projection
+explain why this trade-off depends on request mix and file history.
+% 中文：RouteLSM 利用紧凑类级首来源信息减少重叠 SST 间的枚举。
+% 条件所有权及不可变发布维护排除与优先探测权限，完整记录验证保持查询
+% 语义。八来源负查询在来源消融中为 2.162 倍；256 MiB 公平预算下全命中和 C 的整机吞吐为
+% 官方的 1.458 和 1.506 倍。同库且短路径开启时，来源查询为 1.063 和 1.101 倍。
+
+\balance
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{route_lsm}
+\end{document}
