@@ -107,3 +107,33 @@ build/
 clsm_*
 *.log
 docs/bench*
+
+# Python caches from the benchmark and plotting scripts
+__pycache__/
+*.pyc
+*.pyo
+
+# RouteLSM manuscript outputs. Keep the figure PDFs and measurement inputs.
+/paper/RouteLSM.pdf
+/paper/RouteLSM_zh.pdf
+/paper/RouteLSM_Overleaf_revised.zip
+/paper/RouteLSM_typesetting.zip
+/paper/RouteLSM_zh_source.zip
+/paper/main.pdf
+/paper/main_zh.pdf
+/paper/controls.pdf
+/paper/experiments/controls.pdf
+/paper/**/*.aux
+/paper/**/*.bbl
+/paper/**/*.blg
+/paper/**/*.fdb_latexmk
+/paper/**/*.fls
+/paper/**/*.synctex.gz
+/paper/**/*.toc
+/paper/**/*.xdv
+/paper/.venv/
+/docs/RouteLSM_revised.pdf
+/docs/RouteLSM_revised_overleaf.zip
+
+# A fixed replay fixture read by the ArceKV preflight verifier.
+!/paper/experiments/arce/preflight/same_files.log
