@@ -1,0 +1,81 @@
+--- a/table/epoch_slab/read_head_directory.cc
++++ b/table/epoch_slab/read_head_directory.cc
+@@ -126,8 +126,36 @@
+   fences_.shrink_to_fit();
+   physical_anchors_.shrink_to_fit();
+   head_anchors_.shrink_to_fit();
++  Status status = PackPhysicalAnchors();
++  if (!status.ok()) return status;
+   finished_ = true;
+   return BuildFastLookup();
++}
++
++Status ReadHeadDirectory::PackPhysicalAnchors() {
++  static_assert(kPhysicalGroup == 4, "four ends per 64-bit word");
++  // The on-disk format and physical_ stay unchanged. Replace a group's
++  // restart offset only after every frame in that group qualifies.
++  for (size_t g = 0; g < physical_anchors_.size(); ++g) {
++    auto& anchor = physical_anchors_[g];
++    if (anchor.packed()) continue;  // Repeated Finish().
++    const uint32_t offset = anchor.byte_offset();
++    Slice src(physical_.data() + offset, physical_.size() - offset);
++    const size_t n = std::min<size_t>(kPhysicalGroup, blocks_ - g * kPhysicalGroup);
++    uint64_t end = 0, layout = 0;
++    for (size_t i = 0; i < n; ++i) {
++      uint64_t gap;
++      uint32_t size;
++      if (!GetVarint64(&src, &gap) || !GetVarint32(&src, &size) || size == 0) {
++        return Status::Corruption("physical directory anchor");
++      }
++      end += size;
++      if (gap != 0 || end > UINT16_MAX) break;
++      layout |= end << (16 * i);
++      if (i + 1 == n) anchor.layout = layout;
++    }
++  }
++  return Status::OK();
+ }
+ 
+ Status ReadHeadDirectory::BuildFastLookup() {
+@@ -312,8 +340,17 @@
+     return Status::InvalidArgument("physical directory block");
+   }
+   const auto& anchor = physical_anchors_[block / kPhysicalGroup];
+-  Slice input(physical_.data() + anchor.byte_offset,
+-              physical_.size() - anchor.byte_offset);
++  if (anchor.packed()) {
++    const unsigned shift = 16 * (block % kPhysicalGroup);
++    // The low lane of the shifted word is zero for the first frame.
++    const uint32_t begin = ((anchor.layout << 16) >> shift) & 0xffff;
++    const uint32_t end = (anchor.layout >> shift) & 0xffff;
++    result->offset = anchor.previous_end + begin;
++    result->size = end - begin;
++    return Status::OK();
++  }
++  Slice input(physical_.data() + anchor.byte_offset(),
++              physical_.size() - anchor.byte_offset());
+   uint64_t previous = anchor.previous_end;
+   for (uint32_t i = 0; i <= block % kPhysicalGroup; ++i) {
+     uint64_t delta;
+--- a/table/epoch_slab/read_head_directory.h
++++ b/table/epoch_slab/read_head_directory.h
+@@ -44,10 +44,18 @@
+  private:
+   static constexpr uint32_t kHeadGroup = 16;
+   static constexpr uint32_t kPhysicalGroup = 4;
++  // The anchor stays at two words per four physical blocks. The second
++  // word is either four cumulative 16-bit frame ends or a byte offset
++  // into the validated varints (low 16 bits zero). A frame is nonempty.
+   struct PhysicalAnchor {
++    PhysicalAnchor(uint64_t base, uint32_t offset)
++        : previous_end(base), layout(uint64_t{offset} << 32) {}
+     uint64_t previous_end;
+-    uint32_t byte_offset;
++    uint64_t layout;
++    uint32_t byte_offset() const { return static_cast<uint32_t>(layout >> 32); }
++    bool packed() const { return (layout & 0xffff) != 0; }
+   };
++  Status PackPhysicalAnchors();
+   Status ReadHead(Slice* input, std::string* key, uint32_t* block) const;
+   Status BuildFastLookup();
+   const Comparator* comparator_;

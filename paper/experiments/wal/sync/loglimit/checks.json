@@ -1,0 +1,556 @@
+{
+  "build": {
+    "parent": {
+      "parent": {
+        "parent": {
+          "script": "6bb6f6155b006f2d42ae1bfb9b65bed3a61c294f387e2d094759c009458892b7",
+          "input_adapter": "fec1bb9ad7cc272baba6d9bf96c7996c3df70201ee811d8f01bb7777a31be59a",
+          "compiler": "13.3.0",
+          "libraries": {
+            "route": "8582061e3f6f175933ebcd302d3e7b86c139f21dc36661161b81ab05d6b44032",
+            "upstream": "06884c17a5d1da0ec20c00c354a904efdb302cf2a52b50cbfce66254ecb13d7d"
+          },
+          "adapters": {
+            "route": "53a61421437dad44ef93126a92f69e2fe101da272a0a466ea4341c1cde55bbbc",
+            "upstream": "91f72b956278374093437150bee21daaaca3bc21a476f1c016ad6822be81f9c9"
+          },
+          "clients": {
+            "route_get": [
+              "42241f7d72a9ec5637b4cf896af7898d77405db88886ae088f1cfb9ddf6c4b6f"
+            ],
+            "route_mix": [
+              "5708c52b6f26591301cdddee8b8bdeafa545f87f478706dcc2086a462118692f"
+            ],
+            "route_load": [
+              "c7f4fe3295e520713ac9c52c44828241387825f17675979972142936cc44fbf3"
+            ],
+            "route_read": [
+              "4a6640c1fefd9772c3e09b8f4d4e77809b64b063ae3941f99031e8dffbaf5188",
+              "635961aed18efbc3df75b2d58f31fda17fdbedaf2e5268b6cc2cd14c95b3b683",
+              "d45e0bc85328a396d06706a3cee15691674750bd50e9bfac46479daeb8b7b599"
+            ],
+            "upstream_get": [
+              "42241f7d72a9ec5637b4cf896af7898d77405db88886ae088f1cfb9ddf6c4b6f"
+            ],
+            "upstream_mix": [
+              "5708c52b6f26591301cdddee8b8bdeafa545f87f478706dcc2086a462118692f"
+            ],
+            "upstream_load": [
+              "c7f4fe3295e520713ac9c52c44828241387825f17675979972142936cc44fbf3"
+            ],
+            "upstream_read": [
+              "4a6640c1fefd9772c3e09b8f4d4e77809b64b063ae3941f99031e8dffbaf5188",
+              "fb5829f6ec20ed0084b028f2a55bb2c381d93262699697a999e4a53fc1ad2aef",
+              "d27b8ccf5c68cf6e22630e07f209fbc31cea0f0c17cd2823351995e00e7dd65e"
+            ]
+          },
+          "binaries": {
+            "route_get": "335c4fe8168537f12a963f9b92e1806d2c4c06e22769e21e9cb5dac36932c8c3",
+            "route_mix": "e15f150fac4bc7f0cc4077ecd61ad9893e5ad822a216e1bf32a52a93ee4c4de6",
+            "route_load": "c0426123fe9f6a0f7033ae5f1bb87727b239ea592663ccded65109704d4f97de",
+            "route_read": "93e3b41129b45487d488804c9ad5ce7fd57e4f7c74feb022152a99c4999ca391",
+            "upstream_get": "1b46aa16d24b8e78ac9472385e999c2fd8fbb7efce1fd87811f27f5cecd1916a",
+            "upstream_mix": "f62abf13a9d4e343fb6018a02a51832115e8e721ae0ac74f15cee899b025cada",
+            "upstream_load": "2821941a837323d1b8953e0f6f4cdf43401ed10d10c8b5ba1c1049cd0936b5d5",
+            "upstream_read": "0b9ca2984015f6f60b37b7641a3dc3e0e7d7da3e6df8dc77d395011f59017d6a",
+            "disco_get": "21513eaa795a3fea472c495d0edc2eec112032d5f9bace94b982a733d948a952",
+            "remix_get": "1fca686c40f105c2a93f4597ba6da7af40d0449a7d52a043990d8923abfc3e58",
+            "disco.so": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+            "disco_mix": "86455950a32d51867339039213185621b02f9bdfa92ef1de3b8b5813f7bb88f3",
+            "remix_mix": "3461bf9b9806cc9bac4ae3a75118f377ebb11c36e961329a41761eddf3d28d62",
+            "disco_load": "2a18f1c6099a289127f1a8a64511a8e20f12bd6e92b320e36024fe9d11157b0f",
+            "disco_read": "65b7d2f38e43eae46a67005f1f0be3257d4a39f4048aede58e99b5312e37c2ae",
+            "remix_load": "79f8719624a6dac93cbc3b666f9b160b21d34c061c63e52bfe869ace9069e6d1",
+            "remix_read": "6787339f19206389f3ebe9557c85c07060d6bf093bc835b60d8306db20de3cdd",
+            "oracle": "58784663efe23f3cb451fe670567c858bcdfaa7e7f4e4da436e095bc3eb7b143"
+          },
+          "author": "a2c6e0fa6c1c2ab12c590a5dceef98265d3006b6",
+          "source": "f1f381d397afda9aec4467483f94e0ac14790aae01193e9388c40413fd594565"
+        },
+        "sources": {
+          "matched/execute.py": "8fc5b0435eea722c676fa43e4ca6134e919efa5d2ef1ecf3dafa6006840883b2",
+          "matched/build.py": "6bb6f6155b006f2d42ae1bfb9b65bed3a61c294f387e2d094759c009458892b7",
+          "dbbench/run.py": "073006e11a2322f2f23327ebe4019a1c62898428557e1a11fc9f8e0dbcfb316d",
+          "peers/run.py": "d847370e585cd9ba8316fd561a2fabd843cc2baf4bfcc8e962d9e21e2949cbb9",
+          "peers/mixed/suite.py": "ba75150df1eb3fcea693a34958cf9e52c494f1a58aa5c4c6ef0efcdbea266bda",
+          "tuning/worker.py": "d02a6e6444b7093182153e3ff764cbf4f975f499769b7ac8115d1a87b73591a8",
+          "native_large.py": "f72b0fa7202cb89cdd7468c2071f8ec5e40afb32b7671aa848b4f02948e1d2e2",
+          "point/rocks_adapter.cc": "2a9e48c417fab02a098d2d80fc684385dd8b075682a4e62dd5a7d61615e7e269",
+          "peers/client.cc": "8e54cb9f3eb22be8a8a8ce6e7603717c787cfd3eb11f71b87cfd3376068489bc",
+          "peers/mixed/client.cc": "53fa4f815fa85dc5d6a6129e446fedaf84ea2caa702e7e86fc994b0bc14e3dfb",
+          "dbbench/binding.h": "9a86ffb1346483e561e2c31becb91de90d6f1b3b7a674b851c18165d44a18ff3",
+          "dbbench/build.py": "fd06070c4f81a4bd5fb0c2f1fbc54ad1d2d14d4d4eea9b9f81b940cc07b2e1c7",
+          "ycsb/compiler.json": "591775ae5c6c2a4f8ea2d45cae7d675e9d88d7f7951a7cd748503626f8221f23",
+          "ordered/single/flush.patch": "8d416e7aa909abc6f4b3f9f9607872ceda6701fa5669e499eb9f876083ef7a0e",
+          "ordered/single/validation/snapshot.patch": "b16e6aa83410ed51a44d64e7c637c8301d3719f480d4acd6ab2e6aebde111731",
+          "scale/run_scale.py": "ecb3e5053a3a3f4895c53c6f09f048aa192db33d875fa2bf48fed6705452371e",
+          "scale/workers.py": "df56c5de6a107b97319a23af8cf9be3000cbf4067d7d58ee5abc22c5d98b552a",
+          "point/remix_open.c": "bce88e715b69c9c747e33cda901fe24dc3b08e37138361d3cab7a1b9f0dd41e6",
+          "point/disco_adapter.c": "68374faf75d75d5bf81a515b4ee492ec768c86197e8026c91ce65c0dcd8246a7",
+          "uniform/bounded.py": "802a225fce3d82a5ac59202409af633d87cf3f1d6e358612f72f59fc1fca6238",
+          "matched/check.py": "7faf463dea046355e280357505eceb402b1305b645e985e188f164076eacf65f",
+          "scale/capacity/build_capacity.py": "b484867ca2fab911dd92cea65a634712c2fa04fbd8406aad170dec68f27c9519"
+        },
+        "generated": {
+          "mix.cc": "6bf87bbf04569833bb4ba3688d76ff12b9e54c853714e5216847115b3da32acf",
+          "adapter.cc": "62ce4cc5f6c469f788b160205fba79a9600fdab94b01ae8af359ddee4eba5f90",
+          "remix.c": "bb6d1d03b5b76b8ac4b9b3dc31a8e0346c951449f5a4366a8d9d76dae9f14773",
+          "disco.c": "b8f9ce9864725298ed2bf83159d8ba8c6cf46590cd7d1af93e48426ff2e64472"
+        },
+        "adapters": {
+          "route": "4938319e447cbaadfc38439b048efd70c5391fe8af97e88549e3e85eda9297a7",
+          "upstream": "64935524eab80e6fe854294775307139a6a37dbe378dfc2c88dfd1faa5ed6672",
+          "remix": "7ce2e838b2074e9766b30dbfa6efef2596ad522f0a735bf183bcc3c9f85d9650",
+          "disco": "2650828c514b1c6b5cfdad362bf9cee5c46c37d584ff67a6dc7c7c33543d1262"
+        },
+        "loader": "42241f7d72a9ec5637b4cf896af7898d77405db88886ae088f1cfb9ddf6c4b6f",
+        "core": "802b841fbf0ed64fab9759e8cd193fa35f8d147ddbef58244d70ca12b1d0c5b1",
+        "client": "a128d0e984772317127fe325aa25a2d59d30a9bd2bfd20acd9a60ac31d200cd5",
+        "compiler": "13.3.0",
+        "binaries": {
+          "disco.so": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+          "route_get": "aa72ff7042df9e04c5a3a6684dd7775001d4c86d725b82528738167ddc469fd5",
+          "route_mix": "87854d6cef1597e3e4378b2c9d7282891c30c8c85bcbd2653e30dcd2d2cdcef2",
+          "upstream_get": "cafa31476eb3142ec8b6336ac27052e4ff31a58c373a54cac662dd92d939e8df",
+          "upstream_mix": "9fa8fc9df6e82666530d5dd2312a01b7663df52a0e7ea049d430957cf440368a",
+          "remix_get": "ca8087a5fa07a3a7a531d28dc7a3a9f700ff4b48d59a4d604861893dee5dba9b",
+          "remix_mix": "1a2487000c090e847bd90c8128263ec7418c43a48f96b2fdad7004cfae7284a2",
+          "disco_get": "283c6a5ca1c2cba87ae6161c4732d8eb62d896008f55be7bf00d8a929ffd8392",
+          "disco_mix": "e4ed029f730c7a72d5e17f6dd4c97955aca81bba2266387ac0aedd22bb719df4"
+        }
+      },
+      "sources": {
+        "matched/execute.py": "8fc5b0435eea722c676fa43e4ca6134e919efa5d2ef1ecf3dafa6006840883b2",
+        "matched/build.py": "6bb6f6155b006f2d42ae1bfb9b65bed3a61c294f387e2d094759c009458892b7",
+        "dbbench/run.py": "073006e11a2322f2f23327ebe4019a1c62898428557e1a11fc9f8e0dbcfb316d",
+        "peers/run.py": "d847370e585cd9ba8316fd561a2fabd843cc2baf4bfcc8e962d9e21e2949cbb9",
+        "peers/mixed/suite.py": "ba75150df1eb3fcea693a34958cf9e52c494f1a58aa5c4c6ef0efcdbea266bda",
+        "tuning/worker.py": "d02a6e6444b7093182153e3ff764cbf4f975f499769b7ac8115d1a87b73591a8",
+        "native_large.py": "f72b0fa7202cb89cdd7468c2071f8ec5e40afb32b7671aa848b4f02948e1d2e2",
+        "point/rocks_adapter.cc": "2a9e48c417fab02a098d2d80fc684385dd8b075682a4e62dd5a7d61615e7e269",
+        "peers/client.cc": "8e54cb9f3eb22be8a8a8ce6e7603717c787cfd3eb11f71b87cfd3376068489bc",
+        "peers/mixed/client.cc": "53fa4f815fa85dc5d6a6129e446fedaf84ea2caa702e7e86fc994b0bc14e3dfb",
+        "dbbench/binding.h": "9a86ffb1346483e561e2c31becb91de90d6f1b3b7a674b851c18165d44a18ff3",
+        "dbbench/build.py": "fd06070c4f81a4bd5fb0c2f1fbc54ad1d2d14d4d4eea9b9f81b940cc07b2e1c7",
+        "ycsb/compiler.json": "591775ae5c6c2a4f8ea2d45cae7d675e9d88d7f7951a7cd748503626f8221f23",
+        "ordered/single/flush.patch": "8d416e7aa909abc6f4b3f9f9607872ceda6701fa5669e499eb9f876083ef7a0e",
+        "ordered/single/validation/snapshot.patch": "b16e6aa83410ed51a44d64e7c637c8301d3719f480d4acd6ab2e6aebde111731",
+        "scale/run_scale.py": "ecb3e5053a3a3f4895c53c6f09f048aa192db33d875fa2bf48fed6705452371e",
+        "scale/workers.py": "df56c5de6a107b97319a23af8cf9be3000cbf4067d7d58ee5abc22c5d98b552a",
+        "point/remix_open.c": "bce88e715b69c9c747e33cda901fe24dc3b08e37138361d3cab7a1b9f0dd41e6",
+        "point/disco_adapter.c": "68374faf75d75d5bf81a515b4ee492ec768c86197e8026c91ce65c0dcd8246a7",
+        "uniform/bounded.py": "802a225fce3d82a5ac59202409af633d87cf3f1d6e358612f72f59fc1fca6238",
+        "matched/check.py": "7faf463dea046355e280357505eceb402b1305b645e985e188f164076eacf65f",
+        "scale/capacity/build_capacity.py": "b484867ca2fab911dd92cea65a634712c2fa04fbd8406aad170dec68f27c9519",
+        "wal/sync/build_sync.py": "f436ff4c65d0de694d092e9869a63627c4115fbafc1629e5163cd809dbd49086",
+        "wal/sync/commit.cc": "03c54b77b746203edf6e9fea0ea760b1ce228ed3af23cabbc0685497470cf5b3",
+        "wal/exit.cc": "7c22d147937679dea4e8899881ee385ec684f5a6e1c7690c02d5eb86932f04e2"
+      },
+      "compiler": "13.3.0",
+      "generated": {
+        "mix.cc": "d8da0132a1f8bd7fb06b4168b18d15e5ef606588941d4397a2f4d5f08d9700da",
+        "exit.cc": "de90c659fb46c242557212d3b98d107b441e82863c720d408642446c5e596dad",
+        "adapter.cc": "94b1a33ad97f7b116af6aef8e22a43f0446d4c53ed71a0394321c754fc349982"
+      },
+      "objects": {
+        "mix.o": "2b4610f012251187a5f8b7d7bc3759b57dda591799fcb867e9267fec6d4bee26",
+        "exit.o": "b2bf84700a9de4d7b874c91b5fa93880bc16f279c9453ccccb433fb6c20b31c8",
+        "route.o": "bfd73c66150b2ae989dc1e9c541683256bc18c7fe66dabdbaad2c398fa870cea",
+        "upstream.o": "f20d7f02dbca508c1c5afcddeec606d22e86500be6cc15857d05a482b66bf14e",
+        "remix.o": "903b1637bc3a6a861a71e5f69ec0fe7ccc2c1b728c7652a315908aeb4fcad230",
+        "disco.o": "903b1637bc3a6a861a71e5f69ec0fe7ccc2c1b728c7652a315908aeb4fcad230"
+      },
+      "binaries": {
+        "disco.so": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+        "route_get": "aa72ff7042df9e04c5a3a6684dd7775001d4c86d725b82528738167ddc469fd5",
+        "upstream_get": "cafa31476eb3142ec8b6336ac27052e4ff31a58c373a54cac662dd92d939e8df",
+        "remix_get": "ca8087a5fa07a3a7a531d28dc7a3a9f700ff4b48d59a4d604861893dee5dba9b",
+        "disco_get": "283c6a5ca1c2cba87ae6161c4732d8eb62d896008f55be7bf00d8a929ffd8392",
+        "route_mix": "228060c2d4b78f509918add25a699d1421d649fae0b3e069644eb4693dfa7b4b",
+        "route_exit": "7bdc1f017f276bf59ce0eeff858fa2fbee19615b64acaabb89f5dd44a5c3027a",
+        "upstream_mix": "47e3a5a5ca09ad27089e5527c3c3da46417237be158f46b518e68357700866a7",
+        "upstream_exit": "67eaeccc02f7a66115f3c5fbc9a28fb40f0b3194a2af9ecb21c57cfdd1b7af19",
+        "remix_mix": "62dadb49d0a2b3095abea3cabaa44a08d13d42f8f0b51078a640bd6597b85624",
+        "remix_exit": "9b752833f3038e761979d2953f8aa62802036476e15938bf2ce09a55ebd68b39",
+        "disco_mix": "98a9c391ba3369acc67c37b2607f994d3fe018e1f734a88804f09bb2dfcde6bf",
+        "disco_exit": "f5e388db2b3320dbd834d80566694d592a803ce5ab5f2336b8fc2ecb464bf6a8"
+      }
+    },
+    "sources": {
+      "matched/execute.py": "8fc5b0435eea722c676fa43e4ca6134e919efa5d2ef1ecf3dafa6006840883b2",
+      "matched/build.py": "6bb6f6155b006f2d42ae1bfb9b65bed3a61c294f387e2d094759c009458892b7",
+      "dbbench/run.py": "073006e11a2322f2f23327ebe4019a1c62898428557e1a11fc9f8e0dbcfb316d",
+      "peers/run.py": "d847370e585cd9ba8316fd561a2fabd843cc2baf4bfcc8e962d9e21e2949cbb9",
+      "peers/mixed/suite.py": "ba75150df1eb3fcea693a34958cf9e52c494f1a58aa5c4c6ef0efcdbea266bda",
+      "tuning/worker.py": "d02a6e6444b7093182153e3ff764cbf4f975f499769b7ac8115d1a87b73591a8",
+      "native_large.py": "f72b0fa7202cb89cdd7468c2071f8ec5e40afb32b7671aa848b4f02948e1d2e2",
+      "point/rocks_adapter.cc": "2a9e48c417fab02a098d2d80fc684385dd8b075682a4e62dd5a7d61615e7e269",
+      "peers/client.cc": "8e54cb9f3eb22be8a8a8ce6e7603717c787cfd3eb11f71b87cfd3376068489bc",
+      "peers/mixed/client.cc": "53fa4f815fa85dc5d6a6129e446fedaf84ea2caa702e7e86fc994b0bc14e3dfb",
+      "dbbench/binding.h": "9a86ffb1346483e561e2c31becb91de90d6f1b3b7a674b851c18165d44a18ff3",
+      "dbbench/build.py": "fd06070c4f81a4bd5fb0c2f1fbc54ad1d2d14d4d4eea9b9f81b940cc07b2e1c7",
+      "ycsb/compiler.json": "591775ae5c6c2a4f8ea2d45cae7d675e9d88d7f7951a7cd748503626f8221f23",
+      "ordered/single/flush.patch": "8d416e7aa909abc6f4b3f9f9607872ceda6701fa5669e499eb9f876083ef7a0e",
+      "ordered/single/validation/snapshot.patch": "b16e6aa83410ed51a44d64e7c637c8301d3719f480d4acd6ab2e6aebde111731",
+      "scale/run_scale.py": "ecb3e5053a3a3f4895c53c6f09f048aa192db33d875fa2bf48fed6705452371e",
+      "scale/workers.py": "df56c5de6a107b97319a23af8cf9be3000cbf4067d7d58ee5abc22c5d98b552a",
+      "point/remix_open.c": "bce88e715b69c9c747e33cda901fe24dc3b08e37138361d3cab7a1b9f0dd41e6",
+      "point/disco_adapter.c": "68374faf75d75d5bf81a515b4ee492ec768c86197e8026c91ce65c0dcd8246a7",
+      "uniform/bounded.py": "802a225fce3d82a5ac59202409af633d87cf3f1d6e358612f72f59fc1fca6238",
+      "matched/check.py": "7faf463dea046355e280357505eceb402b1305b645e985e188f164076eacf65f",
+      "scale/capacity/build_capacity.py": "b484867ca2fab911dd92cea65a634712c2fa04fbd8406aad170dec68f27c9519",
+      "wal/sync/build_sync.py": "f436ff4c65d0de694d092e9869a63627c4115fbafc1629e5163cd809dbd49086",
+      "wal/sync/commit.cc": "03c54b77b746203edf6e9fea0ea760b1ce228ed3af23cabbc0685497470cf5b3",
+      "wal/exit.cc": "7c22d147937679dea4e8899881ee385ec684f5a6e1c7690c02d5eb86932f04e2",
+      "wal/sync/loglimit/build_limit.py": "f2681669df7f921d02134ba5a083edc769bff26d7d3437da31864f512cb69cd4"
+    },
+    "client": "ed010ca1b1d6a7ca884cbd5d82c8d1449f78e67a88eeb8adf4fff529e3b9a46c",
+    "object": "502c31fee841014096695534309d9ff3c4095a5ce79e210a5282bed7d52d3422",
+    "profiles": {
+      "8": {
+        "binaries": {
+          "disco.so": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+          "route_get": "aa72ff7042df9e04c5a3a6684dd7775001d4c86d725b82528738167ddc469fd5",
+          "upstream_get": "cafa31476eb3142ec8b6336ac27052e4ff31a58c373a54cac662dd92d939e8df",
+          "route_mix": "228060c2d4b78f509918add25a699d1421d649fae0b3e069644eb4693dfa7b4b",
+          "route_exit": "7bdc1f017f276bf59ce0eeff858fa2fbee19615b64acaabb89f5dd44a5c3027a",
+          "upstream_mix": "47e3a5a5ca09ad27089e5527c3c3da46417237be158f46b518e68357700866a7",
+          "upstream_exit": "67eaeccc02f7a66115f3c5fbc9a28fb40f0b3194a2af9ecb21c57cfdd1b7af19",
+          "disco_get": "ad8a60385611ff2a52bfd6dca1e841792b268598691321dc4a6e7d04bdd0448f",
+          "disco_mix": "0dad100f6e5b9aad339dc74e14d92ca173385740cc21146959f2b37c3564fd68",
+          "disco_exit": "15deea69a1ac891e0b7c14cb33468b09f8d85ffb52e01ef9058b03df02b95da1",
+          "remix_get": "7bf5da96ddc2a1eb3478cfe1d25ad86cef9a11ec06dfc3ce6393b56b91c504dc",
+          "remix_mix": "bf18b86ba06e9c05c406c23f8cf5fd4b6ff417c503a4bd65a90c0cd909118b84",
+          "remix_exit": "1bbd6dea3bdff21f051bccc799e1693d152842c4d452cbe339d92ab5751f011b"
+        },
+        "source": {
+          "disco": "6dd6eb46385bd866617200c923aae87cb09a1c3105787a808c669ff13060a48d",
+          "remix": "b73aa2108e477075b29e7d8d1b378ed2aa6534c7dd1759ec82daee14ad529eca"
+        },
+        "adapters": {
+          "disco": "f75b3ca302207b0fbb5868bd35212a577074ec7d4eddf8d0cf6ed1f3f63e5f9b",
+          "remix": "9883d5a2223adce376a8be9866f58ee067fbb0cfbc3730fda4b51c4f21ca78a3"
+        }
+      },
+      "64": {
+        "binaries": {
+          "disco.so": "e4bb266c62e8d67f1e42f6d8be18fde6fd97a384307e09dc84b76f9c663d48e4",
+          "route_get": "aa72ff7042df9e04c5a3a6684dd7775001d4c86d725b82528738167ddc469fd5",
+          "upstream_get": "cafa31476eb3142ec8b6336ac27052e4ff31a58c373a54cac662dd92d939e8df",
+          "route_mix": "228060c2d4b78f509918add25a699d1421d649fae0b3e069644eb4693dfa7b4b",
+          "route_exit": "7bdc1f017f276bf59ce0eeff858fa2fbee19615b64acaabb89f5dd44a5c3027a",
+          "upstream_mix": "47e3a5a5ca09ad27089e5527c3c3da46417237be158f46b518e68357700866a7",
+          "upstream_exit": "67eaeccc02f7a66115f3c5fbc9a28fb40f0b3194a2af9ecb21c57cfdd1b7af19",
+          "disco_get": "d8d97b04a62fa9ac731cffd9574be23a3913be4effa1f1bbee06230c37c47daa",
+          "disco_mix": "137d9321cd6ad229de630b1e974e513194da13675097ae25c674524f1729a753",
+          "disco_exit": "f01f46a156d0270629e0555c19d118259a2eea15cc7d2d582e8257fc7b25bdb7",
+          "remix_get": "27895d49925aa4f917c483335083fd0f4fe1d5d65e43074453740bcfc6d6aec3",
+          "remix_mix": "9517a0a0aac0d6cc67a18adf81e2aceb746d71687fe96d3450fffab1c23b0364",
+          "remix_exit": "58611944060bd67f49e808a3596f1bea19347aba70847f973815d45f7705e0c7"
+        },
+        "source": {
+          "disco": "d986911be723b5db756d1c04600b10aa699312a312087c381fb885a2658d9780",
+          "remix": "5b1ad1344b070e31ff8db4fda46df4bd8cdeaca5669a188aef91ab9b4317ee63"
+        },
+        "adapters": {
+          "disco": "83e42dce5a0f597e4f9d19ba0f19c8ec182331058d19228512ec41a78d707526",
+          "remix": "bd25b9e13209261cad05b3a25c07204385a43204e0a60421518399cb09595d53"
+        }
+      }
+    }
+  },
+  "results": {
+    "8": [
+      {
+        "engine": "route",
+        "acknowledged": 1,
+        "put": {
+          "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=1\nsetting=small block=1024 interval=4 manual=0 hash=1\nper_update=1 completions=1\nacked=1 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=small block=1024 interval=4 manual=0 hash=1\nrecovered=1 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "upstream",
+        "acknowledged": 1,
+        "put": {
+          "log": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=1\nsetting=small block=1024 interval=4 manual=0 hash=1\nper_update=1 completions=1\nacked=1 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=small block=1024 interval=4 manual=0 hash=1\nrecovered=1 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "remix",
+        "acknowledged": 1,
+        "put": {
+          "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0 mt_mib=4 wal_mib=8\nper_update=1 completions=1\nacked=1 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=1 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "disco",
+        "acknowledged": 1,
+        "put": {
+          "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nper_update=1 completions=1\nacked=1 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=1 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "route",
+        "acknowledged": 513,
+        "put": {
+          "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=1\nsetting=small block=1024 interval=4 manual=0 hash=1\nper_update=1 completions=513\nacked=513 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=small block=1024 interval=4 manual=0 hash=1\nrecovered=513 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "upstream",
+        "acknowledged": 513,
+        "put": {
+          "log": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=1\nsetting=small block=1024 interval=4 manual=0 hash=1\nper_update=1 completions=513\nacked=513 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=small block=1024 interval=4 manual=0 hash=1\nrecovered=513 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "remix",
+        "acknowledged": 513,
+        "put": {
+          "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0 mt_mib=4 wal_mib=8\nper_update=1 completions=513\nacked=513 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=513 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "disco",
+        "acknowledged": 513,
+        "put": {
+          "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nper_update=1 completions=513\nacked=513 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=513 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "route",
+        "acknowledged": 2049,
+        "put": {
+          "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=1\nsetting=small block=1024 interval=4 manual=0 hash=1\nper_update=1 completions=2049\nacked=2049 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=small block=1024 interval=4 manual=0 hash=1\nrecovered=2049 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "upstream",
+        "acknowledged": 2049,
+        "put": {
+          "log": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=1\nsetting=small block=1024 interval=4 manual=0 hash=1\nper_update=1 completions=2049\nacked=2049 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=small block=1024 interval=4 manual=0 hash=1\nrecovered=2049 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "remix",
+        "acknowledged": 2049,
+        "put": {
+          "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0 mt_mib=4 wal_mib=8\nper_update=1 completions=2049\nacked=2049 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=2049 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "disco",
+        "acknowledged": 2049,
+        "put": {
+          "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nper_update=1 completions=2049\nacked=2049 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=8\nrecovered=2049 missing=0\n",
+          "status": 0
+        }
+      }
+    ],
+    "64": [
+      {
+        "engine": "route",
+        "acknowledged": 1,
+        "put": {
+          "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=1\nsetting=small block=1024 interval=4 manual=0 hash=1\nper_update=1 completions=1\nacked=1 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=small block=1024 interval=4 manual=0 hash=1\nrecovered=1 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "upstream",
+        "acknowledged": 1,
+        "put": {
+          "log": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=1\nsetting=small block=1024 interval=4 manual=0 hash=1\nper_update=1 completions=1\nacked=1 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=small block=1024 interval=4 manual=0 hash=1\nrecovered=1 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "remix",
+        "acknowledged": 1,
+        "put": {
+          "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0 mt_mib=4 wal_mib=64\nper_update=1 completions=1\nacked=1 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0 mt_mib=4 wal_mib=64\nrecovered=1 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "disco",
+        "acknowledged": 1,
+        "put": {
+          "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=64\nper_update=1 completions=1\nacked=1 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=64\nrecovered=1 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "route",
+        "acknowledged": 513,
+        "put": {
+          "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=1\nsetting=small block=1024 interval=4 manual=0 hash=1\nper_update=1 completions=513\nacked=513 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=small block=1024 interval=4 manual=0 hash=1\nrecovered=513 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "upstream",
+        "acknowledged": 513,
+        "put": {
+          "log": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=1\nsetting=small block=1024 interval=4 manual=0 hash=1\nper_update=1 completions=513\nacked=513 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=small block=1024 interval=4 manual=0 hash=1\nrecovered=513 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "remix",
+        "acknowledged": 513,
+        "put": {
+          "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0 mt_mib=4 wal_mib=64\nper_update=1 completions=513\nacked=513 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0 mt_mib=4 wal_mib=64\nrecovered=513 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "disco",
+        "acknowledged": 513,
+        "put": {
+          "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=64\nper_update=1 completions=513\nacked=513 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=64\nrecovered=513 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "route",
+        "acknowledged": 2049,
+        "put": {
+          "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=1\nsetting=small block=1024 interval=4 manual=0 hash=1\nper_update=1 completions=2049\nacked=2049 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "E2 index=RouteReadTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=small block=1024 interval=4 manual=0 hash=1\nrecovered=2049 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "upstream",
+        "acknowledged": 2049,
+        "put": {
+          "log": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=1\nsetting=small block=1024 interval=4 manual=0 hash=1\nper_update=1 completions=2049\nacked=2049 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0\nsetting=small block=1024 interval=4 manual=0 hash=1\nrecovered=2049 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "remix",
+        "acknowledged": 2049,
+        "put": {
+          "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0 mt_mib=4 wal_mib=64\nper_update=1 completions=2049\nacked=2049 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "registry=remixdb fs=bt suffix=.remix tags=1 dbits=0 cache_mib=0 mt_mib=4 wal_mib=64\nrecovered=2049 missing=0\n",
+          "status": 0
+        }
+      },
+      {
+        "engine": "disco",
+        "acknowledged": 2049,
+        "put": {
+          "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=64\nper_update=1 completions=2049\nacked=2049 shared=0\n",
+          "status": 85
+        },
+        "read": {
+          "log": "disco dbits=1 bt_bloom=0 cache_mib=0 mt_mib=4 wal_mib=64\nrecovered=2049 missing=0\n",
+          "status": 0
+        }
+      }
+    ]
+  }
+}

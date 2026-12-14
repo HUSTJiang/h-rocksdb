@@ -1,0 +1,143 @@
+--- a/table/epoch_slab/read_table.cc
++++ b/table/epoch_slab/read_table.cc
+@@ -3,6 +3,9 @@
+ #include "table/epoch_slab/read_table.h"
+ 
+ #include <atomic>
++#include <cstring>
++#include <memory>
++#include <new>
+ #include <limits>
+ #include <optional>
+ 
+@@ -153,6 +156,48 @@
+   return 0;
+ }
+ 
++
++// Per-thread direct map for latest point reads. One 64-byte record holds
++// an exact user key and file-local coordinates. It owns neither a value nor
++// a reference to a reader. The reader generation is never reused.
++struct PointPosition {
++  uint64_t reader;
++  uint64_t tag;
++  uint32_t block;
++  uint32_t offset;
++  uint32_t checksum;
++  uint16_t length;
++  uint8_t size;
++  char key[32];
++
++  bool Matches(uint64_t generation, const Slice& target) const {
++    return reader == generation && size == target.size() &&
++           std::memcmp(key, target.data(), size) == 0;
++  }
++
++  void Save(uint64_t generation, const Slice& target, uint32_t id,
++            uint64_t footer, const Slice& data, const Slice& value,
++            uint32_t crc) {
++    if (value.size() > UINT16_MAX || data.size() > UINT32_MAX) return;
++    reader = generation;
++    block = id;
++    tag = footer;
++    offset = static_cast<uint32_t>(value.data() - data.data());
++    checksum = crc;
++    length = static_cast<uint16_t>(value.size());
++    size = static_cast<uint8_t>(target.size());
++    std::memcpy(key, target.data(), size);
++  }
++
++  static PointPosition* Slot(uint32_t identity) {
++    constexpr size_t entries = 2048;
++    static_assert(sizeof(PointPosition) == 64, "one cache line per position");
++    static thread_local std::unique_ptr<PointPosition[]> slots(
++        new (std::nothrow) PointPosition[entries]());
++    return slots ? &slots[identity & (entries - 1)] : nullptr;
++  }
++};
++
+ constexpr size_t kFooterSize = 64;
+ constexpr uint32_t kFormat = 2;
+ constexpr size_t kTrailerSize = 5;
+@@ -1069,7 +1114,8 @@
+   Status LoadDataContents(const ReadOptions& ro, uint32_t id,
+                           BlockContents* contents, char* scratch = nullptr,
+                           size_t scratch_size = 0,
+-                          bool borrow_mapped = false) {
++                          bool borrow_mapped = false,
++                          uint32_t* checksum = nullptr) {
+     ReadHeadDirectory::Block e;
+     Status s = directory_.PhysicalBlock(id, &e);
+     if (!s.ok()) return s;
+@@ -1078,7 +1124,7 @@
+       return Status::Incomplete("Route SST data requires IO");
+     if (options_.counters) ++options_.counters->data_block_requests;
+     return ReadFrameContents(file_.get(), ioptions_, ro, {e.offset, e.size},
+-                             contents, nullptr, scratch, scratch_size,
++                             contents, checksum, scratch, scratch_size,
+                              borrow_mapped);
+   }
+   Status LoadFrame(const ReadOptions& ro, Extent e,
+@@ -1202,24 +1248,50 @@
+     *result = LatestPointResult::kAbsent;
+     if (!AmqMatches(key, query) || directory_.block_count() == 0)
+       return Status::OK();
++    const bool borrow = !callback && comparator == BytewiseComparator();
++    PointPosition* slot = nullptr;
++    if (borrow && ro.verify_checksums && ro.fill_cache && !key.empty() &&
++        key.size() <= sizeof(PointPosition::key)) {
++      slot = PointPosition::Slot(query->Hash(protocol_, key).identity());
++    }
+     uint32_t id;
+-    Status s = directory_.FindHeadBlock(key, &id);
+-    if (!s.ok()) return s;
++    PointPosition saved;
++    const bool reuse = slot && slot->Matches(admission_identity_, key);
++    if (reuse) {
++      // A filesystem callback can re-enter this thread. No field of the
++      // thread-local slot is read again after the I/O starts.
++      saved = *slot;
++      id = saved.block;
++    } else {
++      Status lookup = directory_.FindHeadBlock(key, &id);
++      if (!lookup.ok()) return lookup;
++    }
+     char frame_scratch[8192 + 256];
+     BlockContents contents;
+-    const bool borrow = !callback && comparator == BytewiseComparator();
+-    s = LoadDataContents(ro, id, &contents, frame_scratch,
+-                         sizeof(frame_scratch), borrow);
++    uint32_t checksum = 0;
++    Status s = LoadDataContents(ro, id, &contents, frame_scratch,
++                                sizeof(frame_scratch), borrow,
++                                slot ? &checksum : nullptr);
+     if (!s.ok()) return s;
+-    char key_scratch[256];
+-    IterKey decoded;
+-    decoded.UseScratchBuffer(key_scratch, sizeof(key_scratch));
+     Slice found_value;
+     uint64_t tag;
+-    bool matched;
+-    s = FindReadTablePoint(contents.data, key, &decoded, &found_value, &tag,
+-                           &matched, comparator);
+-    if (!s.ok() || !matched) return s;
++    if (reuse && saved.checksum == checksum &&
++        uint64_t{saved.offset} + saved.length <= contents.data.size()) {
++      found_value = Slice(contents.data.data() + saved.offset, saved.length);
++      tag = saved.tag;
++    } else {
++      char key_scratch[256];
++      IterKey decoded;
++      decoded.UseScratchBuffer(key_scratch, sizeof(key_scratch));
++      bool matched;
++      s = FindReadTablePoint(contents.data, key, &decoded, &found_value, &tag,
++                             &matched, comparator);
++      if (!s.ok() || !matched) return s;
++      if (slot) {
++        slot->Save(admission_identity_, key, id, tag, contents.data,
++                   found_value, checksum);
++      }
++    }
+     const ValueType type = static_cast<ValueType>(tag & 255);
+     if ((tag >> 8) > sequence ||
+         (type != kTypeValue && type != kTypeDeletion &&

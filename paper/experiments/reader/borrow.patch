@@ -1,0 +1,89 @@
+--- a/table/epoch_slab/read_table.cc
++++ b/table/epoch_slab/read_table.cc
+@@ -422,7 +422,8 @@
+                          const ReadOptions& ro, Extent e,
+                          BlockContents* contents,
+                          uint32_t* checksum = nullptr,
+-                         char* scratch = nullptr, size_t scratch_size = 0) {
++                         char* scratch = nullptr, size_t scratch_size = 0,
++                         bool borrow_mapped = false) {
+   if (e.size < kTrailerSize || e.size > std::numeric_limits<size_t>::max())
+     return Status::Corruption("Route SST frame size");
+   // Read fills the entire frame before any byte is examined. Value-initialized
+@@ -442,28 +443,37 @@
+   if (!s.ok()) return s;
+   if (result.size() != e.size)
+     return Status::Corruption("Route SST truncated frame");
+-  if (result.data() != bytes)
+-    memcpy(bytes, result.data(), result.size());
++  // Only a synchronous point read can borrow the immutable mapping.
++  // The reader and file stay pinned until the value is copied. Metadata,
++  // iterators, callbacks and the full reader keep their existing buffers.
++  const char* frame = bytes;
++  if (result.data() != bytes) {
++    if (borrow_mapped && ioptions.allow_mmap_reads && !owned) {
++      frame = result.data();
++    } else {
++      memcpy(bytes, result.data(), result.size());
++    }
++  }
+   const size_t payload_size = static_cast<size_t>(e.size) - kTrailerSize;
+   if (checksum)
+-    *checksum = crc32c::Unmask(DecodeFixed32(bytes + payload_size + 1));
++    *checksum = crc32c::Unmask(DecodeFixed32(frame + payload_size + 1));
+   if (ro.verify_checksums &&
+-      crc32c::Unmask(DecodeFixed32(bytes + payload_size + 1)) !=
+-          crc32c::Value(bytes, payload_size + 1)) {
++      crc32c::Unmask(DecodeFixed32(frame + payload_size + 1)) !=
++          crc32c::Value(frame, payload_size + 1)) {
+     return Status::Corruption("Route SST frame checksum");
+   }
+   CompressionType type = static_cast<CompressionType>(
+-      static_cast<unsigned char>(bytes[payload_size]));
++      static_cast<unsigned char>(frame[payload_size]));
+   if (type == kNoCompression) {
+     *contents = owned ? BlockContents(std::move(owned), payload_size) :
+-                        BlockContents(Slice(bytes, payload_size));
++                        BlockContents(Slice(frame, payload_size));
+ #ifndef NDEBUG
+     contents->has_trailer = true;
+ #endif
+   } else {
+     UncompressionContext context(type);
+     UncompressionInfo info(context, UncompressionDict::GetEmptyDict(), type);
+-    s = UncompressSerializedBlock(info, bytes, payload_size, contents, 5,
++    s = UncompressSerializedBlock(info, frame, payload_size, contents, 5,
+                                   ioptions);
+     if (!s.ok()) return s;
+   }
+@@ -1058,7 +1068,8 @@
+   }
+   Status LoadDataContents(const ReadOptions& ro, uint32_t id,
+                           BlockContents* contents, char* scratch = nullptr,
+-                          size_t scratch_size = 0) {
++                          size_t scratch_size = 0,
++                          bool borrow_mapped = false) {
+     ReadHeadDirectory::Block e;
+     Status s = directory_.PhysicalBlock(id, &e);
+     if (!s.ok()) return s;
+@@ -1067,7 +1078,8 @@
+       return Status::Incomplete("Route SST data requires IO");
+     if (options_.counters) ++options_.counters->data_block_requests;
+     return ReadFrameContents(file_.get(), ioptions_, ro, {e.offset, e.size},
+-                             contents, nullptr, scratch, scratch_size);
++                             contents, nullptr, scratch, scratch_size,
++                             borrow_mapped);
+   }
+   Status LoadFrame(const ReadOptions& ro, Extent e,
+                    std::unique_ptr<Block>* block,
+@@ -1195,8 +1207,9 @@
+     if (!s.ok()) return s;
+     char frame_scratch[8192 + 256];
+     BlockContents contents;
++    const bool borrow = !callback && comparator == BytewiseComparator();
+     s = LoadDataContents(ro, id, &contents, frame_scratch,
+-                         sizeof(frame_scratch));
++                         sizeof(frame_scratch), borrow);
+     if (!s.ok()) return s;
+     char key_scratch[256];
+     IterKey decoded;

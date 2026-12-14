@@ -7,6 +7,9 @@ experiments/** -text
 *.spec whitespace=-blank-at-eol
 experiments/arce/preflight/same_files.log whitespace=-blank-at-eol
 
+# Four reader build manifests hash the trailing empty line in this script.
+experiments/reader/build_reader.py whitespace=-blank-at-eof
+
 # These are supplied TeX files and exported vector graphics.
 acmart.cls whitespace=-blank-at-eol
 ACM-Reference-Format.bst whitespace=-blank-at-eol

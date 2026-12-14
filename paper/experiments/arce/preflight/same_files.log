@@ -1,0 +1,45 @@
+E2 index=BlockBasedTable mmap=1 bloom_native=10 cache_mib=0 wb_mib=4 wal=1 sync=0
+setting=small block=1024 interval=4 manual=0 hash=1
+verified_warm=300000
+request_digest tid=6 hash=9802214985965870587
+point_audit tid=6 found=29470 reads=32768 bytes=3300640
+request_digest tid=3 hash=4767903681993092368
+point_audit tid=3 found=29455 reads=32768 bytes=3298960
+request_digest tid=7 hash=9435621901416540937
+point_audit tid=7 found=29586 reads=32768 bytes=3313632
+request_digest tid=5 hash=5902314193088211908
+point_audit tid=5 found=29542 reads=32768 bytes=3308704
+request_digest tid=1 hash=5972965085194935509
+point_audit tid=1 found=29502 reads=32768 bytes=3304224
+request_digest tid=4 hash=13099355943205187435
+point_audit tid=4 found=29495 reads=32768 bytes=3303440
+request_digest tid=2 hash=7618514054367563985
+point_audit tid=2 found=29539 reads=32768 bytes=3308368
+request_digest tid=0 hash=8230784459229784168
+point_audit tid=0 found=29474 reads=32768 bytes=3301088
+readrandom   :      18.370 micros/op 418387 ops/sec 0.627 seconds 262144 operations;   40.2 MB/s (29474 of 32768 found)
+
+Microseconds per read:
+Count: 262144 Average: 18.8660  StdDev: 587.29
+Min: 0  Median: 1.9919  Max: 42225
+Percentiles: P50: 1.99 P75: 2.50 P99: 2.99 P99.9: 9.07 P99.99: 21071.42
+------------------------------------------------------
+[       0,       1 ]    25806   9.844%   9.844% ##
+(       1,       2 ]   106122  40.482%  50.327% ########
+(       2,       3 ]   129458  49.384%  99.711% ##########
+(       3,       4 ]      104   0.040%  99.751% 
+(       4,       6 ]      252   0.096%  99.847% 
+(       6,      10 ]      182   0.069%  99.916% 
+(      10,      15 ]        2   0.001%  99.917% 
+(      15,      22 ]        5   0.002%  99.919% 
+(      22,      34 ]        1   0.000%  99.919% 
+(     170,     250 ]        1   0.000%  99.920% 
+(    2900,    4400 ]        1   0.000%  99.920% 
+(    4400,    6600 ]        1   0.000%  99.920% 
+(    6600,    9900 ]        3   0.001%  99.921% 
+(    9900,   14000 ]        3   0.001%  99.923% 
+(   14000,   22000 ]      200   0.076%  99.999% 
+(   22000,   33000 ]        2   0.001% 100.000% 
+(   33000,   50000 ]        1   0.000% 100.000% 
+
+v11 style=arce task=db load=0 reads=100 updates=0 weights=0,0,37449 m=100 c=2000 flush=0 merge=0 files=9 runs=1 labeled=9

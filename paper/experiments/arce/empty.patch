@@ -1,0 +1,25 @@
+--- a/db/version_set.cc
++++ b/db/version_set.cc
+@@ -3004,7 +3004,12 @@
+   ScopedArenaPtr<InternalIterator> iter(merge_iter_builder.Finish());
+   ParsedInternalKey parsed_key;
+   bool matched = false;
+-  for (iter->Seek(ikey); iter->Valid(); iter->Next()) {
++  // No file may survive range and Bloom checks. In this case Finish()
++  // returns null. Leave the ordinary GetContext finalization in charge.
++  if (iter) {
++    iter->Seek(ikey);
++  }
++  for (; iter && iter->Valid(); iter->Next()) {
+     *status = ParseInternalKey(iter->key(), &parsed_key,
+                                /*log_err_key=*/true);
+     if (!status->ok()) {
+@@ -3021,7 +3026,7 @@
+       break;
+     }
+   }
+-  if (status->ok() && !iter->status().ok()) {
++  if (status->ok() && iter && !iter->status().ok()) {
+     *status = iter->status();
+   }
+   if (!status->ok()) {

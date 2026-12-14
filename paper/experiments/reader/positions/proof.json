@@ -1,0 +1,17 @@
+{
+  "sources": {
+    "probe.py": "37434c62a6222dce278cca727b0dd89bf20149c5d3c89d0cd05f2f5727271488",
+    "probe.cc": "b356b969c7a9338990065e113b9bdd02b54c737585b14d3fdb66fb461ceb4b88"
+  },
+  "build": "890a47f0d8d7a8ba0749a8f4918849582979440354ac68aa9d86e2d4afd61708",
+  "executables": {
+    "stream": "a06f72bc2ffbc055839028473d308c220508d4563dc7752643874dcbe75d0181",
+    "reuse": "d43dcf0b7142e11421d929cb30908c44c95529ed4ab7bbf0b27b516843da4c9a",
+    "trace": "c4a506e18826a496b5b294f7b449ac0fe0741b7e7d37b89af740f2ec7788261b"
+  },
+  "cases": {
+    "stream": "checks=602968 absent=100552\n",
+    "reuse": "checks=602968 absent=100552\n",
+    "trace": "checks=602968 absent=100552\nhits=182400 conflicts=67356 readers=91200\n"
+  }
+}
