@@ -113,12 +113,18 @@ __pycache__/
 *.pyc
 *.pyo
 
-# RouteLSM manuscript outputs. Keep the figure PDFs and measurement inputs.
-/paper/RouteLSM.pdf
-/paper/RouteLSM_zh.pdf
-/paper/RouteLSM_Overleaf_revised.zip
-/paper/RouteLSM_typesetting.zip
-/paper/RouteLSM_zh_source.zip
+# RouteLSM review copies and local experiment deliveries. Keep source files
+# outside these named outputs visible, including future TeX and test code.
+/docs/RouteLSM_*_20[0-9][0-9][01][0-9][0-3][0-9]/
+/docs/RouteLSM_revised.pdf
+/docs/RouteLSM_revised_overleaf.zip
+/docs/*.docx
+/docs/*.pptx
+/paper/RouteLSM*.pdf
+/paper/RouteLSM*.zip
+/paper/RouteLSM_P0*_Codex_zh.md
+/paper/RouteLSM_ch*_experiment_results.md
+/paper/pro_reply.md
 /paper/main.pdf
 /paper/main_zh.pdf
 /paper/controls.pdf
@@ -132,8 +138,7 @@ __pycache__/
 /paper/**/*.toc
 /paper/**/*.xdv
 /paper/.venv/
-/docs/RouteLSM_revised.pdf
-/docs/RouteLSM_revised_overleaf.zip
 
-# A fixed replay fixture read by the ArceKV preflight verifier.
-!/paper/experiments/arce/preflight/same_files.log
+# Local copies of the two server transfer artifacts (normally under build/).
+/RouteLSM-quiet5-inputs.tar.zst
+/RouteLSM-mix-final.bundle
